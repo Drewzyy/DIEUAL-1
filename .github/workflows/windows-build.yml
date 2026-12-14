@@ -136,7 +136,7 @@ jobs:
   build-mac:
     # macOS, one universal app (Apple chip and Intel). Not signed with an Apple developer ID and not notarized:
     # the first open needs right-click > Open. The in-app updater still works, it uses Tauri's own signature.
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: claude-trader/app
@@ -250,7 +250,9 @@ jobs:
   publish:
     # One job makes the release from both builds, so two jobs never race to create it.
     needs: [build, build-mac]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/claude/trader-build-prompt-v2-9pmbsi' && needs.build.outputs.key_present == 'true'
+    # Runs even when the Mac job failed or got no runner (GitHub macOS capacity runs out at times): then the release has the
+    # Windows files only, and a warning says so, so Windows updates are never held back by the Mac build.
+    if: always() && needs.build.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/claude/trader-build-prompt-v2-9pmbsi' && needs.build.outputs.key_present == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -259,6 +261,7 @@ jobs:
           name: release-windows
           path: ${{ runner.temp }}/release
       - uses: actions/download-artifact@v4
+        if: needs.build-mac.result == 'success'
         with:
           name: release-mac
           path: ${{ runner.temp }}/release
@@ -275,16 +278,26 @@ jobs:
           MAC="Claude-Trader_${VERSION}_universal.app.tar.gz"
           DMG="Claude-Trader_${VERSION}_universal.dmg"
           ls -l "$OUT"
-          for f in "$WIN" "$WIN.sig" "$MAC" "$MAC.sig" "$DMG" claude-trader-chrome-extension.zip; do test -f "$OUT/$f" || { echo "::error::missing release file $f"; exit 1; }; done
+          for f in "$WIN" "$WIN.sig" claude-trader-chrome-extension.zip; do test -f "$OUT/$f" || { echo "::error::missing release file $f"; exit 1; }; done
           git log -1 --format=%B > "$OUT/notes.txt"
-          node claude-trader/scripts/make-latest-json.mjs --version "$VERSION" --notes-file "$OUT/notes.txt" --repo "${{ github.repository }}" --tag "$TAG" \
-            --entry windows "$OUT/$WIN.sig" "$WIN" --entry mac "$OUT/$MAC.sig" "$MAC" > "$OUT/latest.json"
+          if [ "${{ needs.build-mac.result }}" = "success" ]; then
+            for f in "$MAC" "$MAC.sig" "$DMG"; do test -f "$OUT/$f" || { echo "::error::missing release file $f"; exit 1; }; done
+            node claude-trader/scripts/make-latest-json.mjs --version "$VERSION" --notes-file "$OUT/notes.txt" --repo "${{ github.repository }}" --tag "$TAG" \
+              --entry windows "$OUT/$WIN.sig" "$WIN" --entry mac "$OUT/$MAC.sig" "$MAC" > "$OUT/latest.json"
+            FILES=("$OUT/$WIN" "$OUT/$WIN.sig" "$OUT/$MAC" "$OUT/$MAC.sig" "$OUT/$DMG")
+            echo "mac_asset=$MAC" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=No Mac files in this release::The Mac build did not succeed (${{ needs.build-mac.result }}), so this release has the Windows files only."
+            node claude-trader/scripts/make-latest-json.mjs --version "$VERSION" --notes-file "$OUT/notes.txt" --repo "${{ github.repository }}" --tag "$TAG" \
+              --entry windows "$OUT/$WIN.sig" "$WIN" > "$OUT/latest.json"
+            FILES=("$OUT/$WIN" "$OUT/$WIN.sig")
+            echo "mac_asset=" >> "$GITHUB_OUTPUT"
+          fi
           cat "$OUT/latest.json"
-          gh release create "$TAG" "$OUT/$WIN" "$OUT/$WIN.sig" "$OUT/$MAC" "$OUT/$MAC.sig" "$OUT/$DMG" "$OUT/latest.json" "$OUT/claude-trader-chrome-extension.zip" \
+          gh release create "$TAG" "${FILES[@]}" "$OUT/latest.json" "$OUT/claude-trader-chrome-extension.zip" \
             --target "${{ github.sha }}" --title "Claude Trader $VERSION" --notes-file "$OUT/notes.txt" --latest
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "asset=$WIN" >> "$GITHUB_OUTPUT"
-          echo "mac_asset=$MAC" >> "$GITHUB_OUTPUT"
       - name: Check what the app will download (latest.json, signatures, urls)
         if: steps.release.outcome == 'success'
         env:
@@ -292,7 +305,8 @@ jobs:
         run: |
           set -uo pipefail
           VERSION="0.1.${{ github.run_number }}"
-          if ! node claude-trader/scripts/updater-verify.mjs remote --repo "${{ github.repository }}" --tag "${{ steps.release.outputs.tag }}" --version "$VERSION" --asset "${{ steps.release.outputs.asset }}" --mac-asset "${{ steps.release.outputs.mac_asset }}"; then
+          MAC="${{ steps.release.outputs.mac_asset }}"
+          if ! node claude-trader/scripts/updater-verify.mjs remote --repo "${{ github.repository }}" --tag "${{ steps.release.outputs.tag }}" --version "$VERSION" --asset "${{ steps.release.outputs.asset }}" ${MAC:+--mac-asset "$MAC"}; then
             # a broken release must not stay "latest": the apps would offer an update that cannot install
             gh release delete "${{ steps.release.outputs.tag }}" --cleanup-tag --yes || true
             echo "::error title=Release removed::The release failed the updater check, so it was deleted. The previous release is the latest again."
