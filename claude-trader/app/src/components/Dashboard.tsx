@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { sameSlices } from "../widgetSlices";
 import { api } from "../source";
 import type { Config } from "../types";
 import type { EngineState } from "../useEngine";
@@ -18,28 +19,10 @@ import { MarketChip } from "./Market";
 
 const label = (id: string) => WIDGETS.find((w) => w.id === id)?.label ?? id;
 
-export default function Dashboard({ engine, config, openSettings }: { engine: EngineState; config: Config; openSettings: () => void }) {
-  const [layout, setLayout] = useState<Layout>(defaultLayout());
-  const [editing, setEditing] = useState(false);
-  const [note, setNote] = useState("");
-  const [live, setLive] = useState("");
-  const [drag, setDrag] = useState<string | null>(null);
-  const [over, setOver] = useState<string | null>(null);
-  const loaded = useRef(false);
+const MarketChipView = memo(MarketChip, (a, b) => a.engine.market === b.engine.market);
 
-  useEffect(() => {
-    let dead = false;
-    api.layoutGet().then((t) => { if (!dead) setLayout(parseLayout(t)); }).catch(() => {}).finally(() => { loaded.current = true; });
-    return () => { dead = true; };
-  }, []);
-
-  const apply = useCallback((next: Layout, say?: string) => {
-    setLayout(next);
-    if (say) setLive(say);
-    api.layoutSet(JSON.stringify(next)).then(() => setNote("")).catch(() => setNote("Could not save the layout. It will reset when the app restarts."));
-  }, []);
-
-  const render = (id: string): ReactNode => {
+const WidgetView = memo(
+  function WidgetView({ id, engine, config, openSettings }: { id: string; engine: EngineState; config: Config; openSettings: () => void }) {
     switch (id) {
       case "graph": return <Graph engine={engine} config={config} openSettings={openSettings} />;
       case "feed": return <Feed items={engine.activity} />;
@@ -60,7 +43,48 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
       case "settings": return <SettingsSummary config={config} openSettings={openSettings} />;
       default: return null;
     }
-  };
+  },
+  // redraw only when the widget's own parts of the state (or the config) changed; the callbacks always do the same thing
+  (a, b) => a.id === b.id && a.config === b.config && sameSlices(a.id, a.engine, b.engine)
+);
+
+export default function Dashboard({ engine, config, openSettings }: { engine: EngineState; config: Config; openSettings: () => void }) {
+  const [layout, setLayout] = useState<Layout>(defaultLayout());
+  const [editing, setEditing] = useState(false);
+  const [note, setNote] = useState("");
+  const [live, setLive] = useState("");
+  const [drag, setDrag] = useState<string | null>(null);
+  const [over, setOver] = useState<string | null>(null);
+  const loaded = useRef(false);
+
+  useEffect(() => {
+    let dead = false;
+    api.layoutGet().then((t) => { if (!dead) setLayout(parseLayout(t)); }).catch(() => {}).finally(() => { loaded.current = true; });
+    return () => { dead = true; };
+  }, []);
+
+  const pending = useRef<string | null>(null);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveNow = useCallback(() => {
+    saveTimer.current = null;
+    const json = pending.current;
+    if (json === null) return;
+    pending.current = null;
+    api.layoutSet(json).then(() => setNote("")).catch(() => setNote("Could not save the layout. It will reset when the app restarts."));
+  }, []);
+  // leaving the dashboard (or closing) must not lose the last change
+  useEffect(() => () => { if (saveTimer.current) { clearTimeout(saveTimer.current); saveNow(); } }, [saveNow]);
+
+  const apply = useCallback((next: Layout, say?: string) => {
+    setLayout(next);
+    if (say) setLive(say);
+    // quick clicks (arrows, drags) save once, in order, 300 ms after the last one
+    pending.current = JSON.stringify(next);
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(saveNow, 300);
+  }, [saveNow]);
+
+  const render = (id: string): ReactNode => <WidgetView id={id} engine={engine} config={config} openSettings={openSettings} />;
 
   const shown = visible(layout);
   const hidden = hiddenItems(layout);
@@ -75,7 +99,7 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
 
   return (
     <>
-      <MarketChip engine={engine} />
+      <MarketChipView engine={engine} />
       <div className="dash-bar">
         {editing ? (
           <>

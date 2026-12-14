@@ -68,9 +68,9 @@ export function useEngine(): EngineState {
       buf.current = [];
       setState((prev) => {
         const next: EngineState = {
-          agents: { ...prev.agents },
+          agents: prev.agents,
           activity: prev.activity,
-          decisions: { ...prev.decisions },
+          decisions: prev.decisions,
           pulses: prev.pulses,
           watchlist: prev.watchlist,
           shield: prev.shield,
@@ -96,10 +96,14 @@ export function useEngine(): EngineState {
         let watch: Map<string, WatchRow> | null = null;
         const w = () => (watch ??= new Map(prev.watchlist.map((r) => [r.mint, r])));
         for (const e of batch) {
-          if (e.type === "status") next.agents[e.agent] = { color: e.color, line: e.line };
+          if (e.type === "status") {
+            if (next.agents === prev.agents) next.agents = { ...prev.agents };
+            next.agents[e.agent] = { color: e.color, line: e.line };
+          }
           else if (e.type === "activity")
             next.activity = [{ ts: e.ts, agent: e.agent, text: e.text, mint: e.mint, sourceUrl: e.sourceUrl ?? null }, ...next.activity].slice(0, 200);
           else if (e.type === "decision") {
+            if (next.decisions === prev.decisions) next.decisions = { ...prev.decisions };
             const list = next.decisions[e.agent] ?? [];
             next.decisions[e.agent] = [{ ts: e.ts, text: e.text }, ...list].slice(0, 10);
           } else if (e.type === "token") {

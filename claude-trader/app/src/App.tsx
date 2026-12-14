@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { source, isDemo } from "./source";
 import { useEngine } from "./useEngine";
 import type { Config } from "./types";
@@ -12,6 +12,11 @@ import { Walkthrough, markWalkthroughSeen, walkthroughSeen } from "./tips/Tips";
 import { UpdaterProvider } from "./updater";
 import UpdateOverlay from "./components/UpdateUi";
 import { ExtensionMovedBar, FirstRunPrompt } from "./components/Storage";
+
+// redrawn only when their own props change (a flush of engine events used to redraw all of them)
+const TopBarM = memo(TopBar);
+const KillBannerM = memo(KillBanner);
+const FeedWarningBarM = memo(FeedWarningBar);
 
 export type Page = "dashboard" | "settings";
 
@@ -46,10 +51,12 @@ export default function App() {
     };
   }, []);
 
-  const go = (p: Page) => {
+  const go = useCallback((p: Page) => {
     window.location.hash = p === "settings" ? "#/settings" : "#/";
     setPage(p);
-  };
+  }, []);
+  const askKill = useCallback(() => setAsk("kill"), []);
+  const askResume = useCallback(() => setAsk("resume"), []);
 
   // ?demo=1&upd=confirm pretends one position is open, to show the warning dialog
   const demoOpen = isDemo() && new URLSearchParams(window.location.search).get("upd") === "confirm" ? 1 : 0;
@@ -57,9 +64,9 @@ export default function App() {
 
   return (
     <UpdaterProvider openPositions={openPositions}>
-      <TopBar page={page} go={go} mode={config.mode} bankroll={config.paper.bankrollSol} stats={engine.stats} kill={engine.kill} extension={engine.extension} askKill={() => setAsk("kill")} askResume={() => setAsk("resume")} />
-      <KillBanner kill={engine.kill} />
-      <FeedWarningBar feed={engine.feed} />
+      <TopBarM page={page} go={go} mode={config.mode} bankroll={config.paper.bankrollSol} stats={engine.stats} kill={engine.kill} extension={engine.extension} askKill={askKill} askResume={askResume} />
+      <KillBannerM kill={engine.kill} />
+      <FeedWarningBarM feed={engine.feed} />
       <ExtensionMovedBar />
       <KillUi ask={ask} close={() => setAsk(null)} killed={!!engine.kill?.killed} />
       <main className="page">
