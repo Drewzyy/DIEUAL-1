@@ -1126,6 +1126,7 @@ export const META: Record<string, Explain> = {
   "learningMode.explorer.holderSamplePct": e("Explorer: share with deep holder checks (%)", "Share of entries that also get the heavy wallet balance and funding reads. The rest use cheap signals. Each deep check costs node calls.", "10.", "Lower is lighter on the node."),
   "xMonitor.follow.maxAccounts": e("Followed X accounts: most accounts", "How many accounts you can follow. Each one uses part of the hourly X budget.", "30.", "Lower uses less of the budget."),
   "xMonitor.follow.maxPostAgeMins": e("Followed X accounts: post age limit (min)", "A post older than this no longer counts as a signal for a coin.", "30.", "Lower only trusts fresher posts."),
+  "learning.labExtraExitSets": e("Learning: extra exit tests in the Lab", "When on, the Strategy Lab exit comparison also replays three experimental ways out: sell if still under +10% after 5 minutes, a trailing stop that tightens over 5 minutes, and a sell when buying dries up. They only add rows to the comparison and never change a lane. Each one is another full replay, so it uses more CPU while a comparison runs.", "Off.", "Switch on to see them. Treat results as a hint: the ideas come from public guides, not from studies."),
 };
 
 export interface Row {

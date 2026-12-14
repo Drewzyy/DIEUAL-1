@@ -92,6 +92,7 @@
     "promotionMinTrades": 20,
     "bootstrapResamples": 4000,
     "laneReviewEveryTrades": 20,
+    "labExtraExitSets": false,
     "explore": { "enabled": true, "idleHours": 6, "stepPct": 5, "stepEveryMins": 60, "targetTradesPerDay": 30 }
   },
   "recorder": { "enabled": true, "retentionDays": 14, "maxMegabytes": 2000 },

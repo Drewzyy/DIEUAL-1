@@ -155,6 +155,32 @@ pub fn evaluate_r(pos: &mut Position, m: &Market, cfg: &Config, reserve: Option<
         }
     }
 
+    // 3c. Opt-in research rules (Lab replays only; None in every shipped lane).
+    if let Some(s) = &ex.stale_exit {
+        if pos.tranches_done == 0 && hold >= s.after_seconds as f64 && pct < s.below_pct {
+            return Some(ExitAction::all("stale"));
+        }
+    }
+    if let Some(d) = &ex.decay_trail {
+        if pos.peak_price > pos.entry_price && d.over_seconds > 0 {
+            let f = (hold / d.over_seconds as f64).clamp(0.0, 1.0);
+            let trail = d.start_pct + (d.end_pct - d.start_pct) * f;
+            if price <= pos.peak_price * (1.0 - trail / 100.0) {
+                return Some(ExitAction::all("decay-trail"));
+            }
+        }
+    }
+    if let Some(v) = &ex.volume_dry {
+        let w = v.window_seconds as i64 * 1000;
+        if w > 0 && hold >= v.min_hold_seconds as f64 && m.now_ms - m.feed_ok_since_ms >= w && pos.entry_ms - m.feed_ok_since_ms >= w {
+            let base = buy_sol(m.trades, pos.entry_ms - w, pos.entry_ms);
+            let recent = buy_sol(m.trades, m.now_ms - w, m.now_ms + 1);
+            if base > 0.0 && recent < base * v.below_pct / 100.0 {
+                return Some(ExitAction::all("volume-dry"));
+            }
+        }
+    }
+
     // 4. Take-profit ladder, then the trailing stop on the last piece.
     let done = pos.tranches_done as usize;
     if done < ex.tranches.len() {
@@ -342,6 +368,80 @@ mod tests {
     /// A steady stream of buys so the fade exits stay quiet: one buy every 2 s from T0 on.
     fn busy(until_s: i64) -> Vec<Trade> {
         (0..until_s / 2).map(|i| tr(&format!("w{i}"), true, T0 + i * 2000, 0.5, 20.0)).collect()
+    }
+
+    /// The shipped exits with the percent stops, ladder and fades out of the way, so only the rule under test can fire.
+    fn quiet_cfg() -> Config {
+        let mut c = cfg();
+        let e = &mut c.exits;
+        e.max_hold_seconds = 3000;
+        e.tranches = vec![];
+        e.trailing_stop_pct = 100.0;
+        e.soft_stop_pct = -100.0;
+        e.hard_stop_pct = -100.0;
+        e.stall_exit.from_seconds = 1_000_000;
+        e.stall_exit.to_seconds = 1_000_001;
+        e.bleeder_exit.after_seconds = 1_000_000;
+        e.volume_taper.last_below_baseline_pct = 0.0;
+        e.momentum_death.min_buys_per_minute = 0.0;
+        c
+    }
+
+    fn run_with_cfg(c: &Config, p: &mut Position, secs: f64, pct: f64, trades: &[Trade]) -> Option<ExitAction> {
+        let m = Market { now_ms: T0 + (secs * 1000.0) as i64, price: p.entry_price * (1.0 + pct / 100.0), real_sol: 20.0, trades, feed_ok_since_ms: 0, migrated: false };
+        evaluate(p, &m, c)
+    }
+
+    #[test]
+    fn the_research_rules_are_off_in_the_shipped_config() {
+        let c = cfg();
+        assert!(c.exits.stale_exit.is_none() && c.exits.decay_trail.is_none() && c.exits.volume_dry.is_none());
+        assert!(!c.learning.lab_extra_exit_sets);
+    }
+
+    #[test]
+    fn stale_exit_sells_a_position_that_is_still_under_the_gain_after_the_time() {
+        let mut c = quiet_cfg();
+        c.exits.stale_exit = Some(crate::config::StaleExit { after_seconds: 300, below_pct: 10.0 });
+        let tr = busy(400);
+        let mut p = pos();
+        assert_eq!(run_with_cfg(&c, &mut p, 299.0, 5.0, &tr), None);
+        assert_eq!(run_with_cfg(&c, &mut p, 300.0, 5.0, &tr).unwrap().reason, "stale");
+        let mut q = pos();
+        assert_eq!(run_with_cfg(&c, &mut q, 301.0, 12.0, &tr), None, "a position that is up enough is kept");
+        let mut z = pos();
+        assert_eq!(run_with_cfg(&quiet_cfg(), &mut z, 301.0, 5.0, &tr), None, "off by default");
+    }
+
+    #[test]
+    fn decay_trail_tightens_with_the_hold_time() {
+        let mut c = quiet_cfg();
+        c.exits.decay_trail = Some(crate::config::DecayTrail { start_pct: 40.0, end_pct: 10.0, over_seconds: 100 });
+        let tr = busy(200);
+        // peak +100% at 10 s, then a 20% fall from the peak (price +60%)
+        let mut early = pos();
+        assert_eq!(run_with_cfg(&c, &mut early, 10.0, 100.0, &tr), None);
+        assert_eq!(run_with_cfg(&c, &mut early, 11.0, 60.0, &tr), None, "40% to 31% allowed early on, a 20% fall is fine");
+        let mut late = pos();
+        assert_eq!(run_with_cfg(&c, &mut late, 10.0, 100.0, &tr), None);
+        assert_eq!(run_with_cfg(&c, &mut late, 100.0, 60.0, &tr).unwrap().reason, "decay-trail");
+    }
+
+    #[test]
+    fn volume_dry_sells_when_buying_fades_against_the_entry_window() {
+        let mut c = quiet_cfg();
+        c.exits.volume_dry = Some(crate::config::VolumeDry { window_seconds: 30, min_hold_seconds: 30, below_pct: 25.0 });
+        // 30 SOL of buying in the 30 s before entry, then almost nothing
+        let mut tr: Vec<Trade> = (0..15).map(|i| tr("a", true, T0 - 30_000 + i * 2000, 2.0, 20.0)).collect();
+        tr.push(tr_at(T0 + 40_000, 0.1));
+        let mut p = pos();
+        assert_eq!(run_with_cfg(&c, &mut p, 20.0, 0.0, &tr), None, "too early in the hold");
+        assert_eq!(run_with_cfg(&c, &mut p, 50.0, 0.0, &tr).unwrap().reason, "volume-dry");
+        // buying that keeps up is left alone
+        let mut busy_tr = tr.clone();
+        busy_tr.extend((0..20).map(|i| tr_at(T0 + 25_000 + i * 1500, 2.0)));
+        let mut q = pos();
+        assert_eq!(run_with_cfg(&c, &mut q, 50.0, 0.0, &busy_tr), None);
     }
 
     #[test]

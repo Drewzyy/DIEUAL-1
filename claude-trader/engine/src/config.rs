@@ -1575,6 +1575,10 @@ pub struct Learning {
     /// Review trigger for every lane except momentum: a review after every N closed trades of THAT lane (low-volume lanes, 20).
     #[serde(default = "default_lane_review_every")]
     pub lane_review_every_trades: u32,
+    /// Strategy Lab only: the exit comparison also replays three experimental exit sets (stale cut, decaying trail, volume dry-up).
+    /// Off by default (each one is another full replay). They change no lane; they only add rows to the comparison.
+    #[serde(default)]
+    pub lab_extra_exit_sets: bool,
     /// The paper exploration budget (SPEC 6h) and the soft trades-per-day goal.
     #[serde(default)]
     pub explore: Explore,
@@ -1874,6 +1878,44 @@ pub struct Exits {
     /// price falls `trailPct` from its peak. The highest step reached applies. Empty = off.
     #[serde(default)]
     pub ladder_trails: Vec<LadderStep>,
+    /// Opt-in research rules, all off (None) in every shipped lane. Only the Strategy Lab's extra exit sets turn them on, in replays.
+    /// Sell a position that is still not up enough after a while (stale).
+    #[serde(default)]
+    pub stale_exit: Option<StaleExit>,
+    /// Trailing stop that gets tighter the longer the position is held.
+    #[serde(default)]
+    pub decay_trail: Option<DecayTrail>,
+    /// Sell when buying dries up compared with the buying that was going on when we entered.
+    #[serde(default)]
+    pub volume_dry: Option<VolumeDry>,
+}
+
+/// Sell everything when the position has been held `afterSeconds` and is still under `belowPct` (percent of the entry price).
+/// Idea from public sniper guides (for example "held 5 minutes with under 10% gain"): ANECDOTAL, no study behind the numbers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StaleExit {
+    pub after_seconds: u32,
+    pub below_pct: f64,
+}
+
+/// The allowed fall from the peak goes from `startPct` at entry linearly to `endPct` after `overSeconds` and stays there.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecayTrail {
+    pub start_pct: f64,
+    pub end_pct: f64,
+    pub over_seconds: u32,
+}
+
+/// After `minHoldSeconds`, sell everything when the buy volume (SOL) of the last `windowSeconds` is under `belowPct` percent of the buy
+/// volume of the same-length window just before entry. Reads the absence of trades, so it only runs with the feed connected the whole window.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumeDry {
+    pub window_seconds: u32,
+    pub min_hold_seconds: u32,
+    pub below_pct: f64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]

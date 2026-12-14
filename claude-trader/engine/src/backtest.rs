@@ -55,12 +55,15 @@ pub struct BtOpts {
     pub sell_fail_pct: f64,
     /// Replace the lane's exits with one of the Lab's comparison sets (the entries stay the same). None = the lane's own exits.
     pub exit_set: Option<ExitSet>,
+    /// Also replay the experimental exit sets in the comparison (from `learning.labExtraExitSets`).
+    pub extra_exit_sets: bool,
 }
 
 impl BtOpts {
     pub fn new(lane: &str, cfg: Config) -> BtOpts {
         let size = crate::risk::RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, 0).size();
-        BtOpts { lane: lane.into(), cfg, delay_ms: 2000, size_sol: size, holdout_pct: 30.0, buy_fail_pct: 0.0, sell_fail_pct: 0.0, exit_set: None }
+        let cfg_extra = cfg.learning.lab_extra_exit_sets;
+        BtOpts { lane: lane.into(), cfg, delay_ms: 2000, size_sol: size, holdout_pct: 30.0, buy_fail_pct: 0.0, sell_fail_pct: 0.0, exit_set: None, extra_exit_sets: cfg_extra }
     }
 }
 
@@ -98,16 +101,26 @@ pub enum ExitSet {
     Ladder,
     /// No partials, a 25% trail from the start.
     TrailOnly,
+    /// Experimental (off unless `learning.labExtraExitSets`): the trail-only set plus a stale cut, 5 minutes under +10%.
+    StaleCut,
+    /// Experimental: the trail-only set with a trail that tightens from 35% to 15% over 5 minutes.
+    DecayTrail,
+    /// Experimental: the trail-only set plus a volume dry-up exit (last 30 s of buying under 25% of the 30 s before entry).
+    VolumeDry,
 }
 
 impl ExitSet {
     pub const ALL: [ExitSet; 3] = [ExitSet::HalfAt2xThenTrail, ExitSet::Ladder, ExitSet::TrailOnly];
+    pub const EXPERIMENTAL: [ExitSet; 3] = [ExitSet::StaleCut, ExitSet::DecayTrail, ExitSet::VolumeDry];
 
     pub fn label(&self) -> &'static str {
         match self {
             ExitSet::HalfAt2xThenTrail => "50% at 2x, then a 25% trail",
             ExitSet::Ladder => "25% each at 2x, 3x, 5x, 10x (-30% stop)",
             ExitSet::TrailOnly => "No partials, 25% trail",
+            ExitSet::StaleCut => "25% trail, sell if under +10% after 5 min (test)",
+            ExitSet::DecayTrail => "Trail tightening 35% to 15% over 5 min (test)",
+            ExitSet::VolumeDry => "25% trail, sell when buying dries up (test)",
         }
     }
 
@@ -130,9 +143,19 @@ impl ExitSet {
                 e.tranches = [(100.0, 25.0), (200.0, 25.0), (400.0, 25.0), (900.0, 25.0)].iter().map(|(a, s)| Tranche { at_pct: *a, sell_pct: *s }).collect();
                 e.trailing_stop_pct = 100.0;
             }
-            ExitSet::TrailOnly => {
+            ExitSet::TrailOnly | ExitSet::StaleCut | ExitSet::DecayTrail | ExitSet::VolumeDry => {
+                use crate::config::{DecayTrail, StaleExit, VolumeDry};
                 e.tranches = vec![];
                 e.trailing_stop_pct = 25.0;
+                e.stale_exit = None;
+                e.decay_trail = None;
+                e.volume_dry = None;
+                match self {
+                    ExitSet::StaleCut => e.stale_exit = Some(StaleExit { after_seconds: 300, below_pct: 10.0 }),
+                    ExitSet::DecayTrail => e.decay_trail = Some(DecayTrail { start_pct: 35.0, end_pct: 15.0, over_seconds: 300 }),
+                    ExitSet::VolumeDry => e.volume_dry = Some(VolumeDry { window_seconds: 30, min_hold_seconds: 30, below_pct: 25.0 }),
+                    _ => {}
+                }
             }
         }
     }
@@ -188,10 +211,15 @@ pub fn exit_row(set: ExitSet, trades: &[BtTrade], resamples: u32) -> ExitRow {
 /// rows differ only by the way out.
 pub fn compare_exits(rec: &Recording, base: &BtOpts, progress: &dyn Fn(u32, u32), cancel: &std::sync::atomic::AtomicBool) -> ExitCompare {
     let mut rows = vec![];
-    for (i, set) in ExitSet::ALL.iter().enumerate() {
+    let mut sets: Vec<ExitSet> = ExitSet::ALL.to_vec();
+    if base.extra_exit_sets {
+        sets.extend(ExitSet::EXPERIMENTAL);
+    }
+    let n = sets.len() as u32;
+    for (i, set) in sets.iter().enumerate() {
         let mut o = base.clone();
         o.exit_set = Some(*set);
-        let r = run_with(rec, &o, &|d, t| progress(i as u32 * t + d, 3 * t.max(1)), cancel);
+        let r = run_with(rec, &o, &|d, t| progress(i as u32 * t + d, n * t.max(1)), cancel);
         rows.push(exit_row(*set, &r.trades, base.cfg.learning.bootstrap_resamples));
     }
     ExitCompare { lane: base.lane.clone(), name: crate::lab::lane_label(&base.lane), rows, note: "Same entries, same fills, three ways out, all with a -30% stop. Replays skip the network checks, so treat the numbers as an upper bound. Expectancy is the average net result of one trade; tail capture is the share of the best gain kept on trades that reached 3x.".into() }
@@ -1412,6 +1440,12 @@ mod tests {
         assert!(cmp.note.contains("upper bound"));
         // the real path of the lane is untouched by the comparison
         assert!(o.exit_set.is_none());
+        // the experimental sets only run when asked for, and sit after the three standard rows
+        let o2 = BtOpts { extra_exit_sets: true, ..o.clone() };
+        let cmp2 = compare_exits(&rec, &o2, &|_, _| {}, &std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(cmp2.rows.len(), 6);
+        assert_eq!(cmp2.rows[..3].iter().map(|r| r.label.clone()).collect::<Vec<_>>(), cmp.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>());
+        assert!(cmp2.rows[3..].iter().all(|r| r.label.contains("(test)") && r.trades == 1));
     }
 
     #[test]
