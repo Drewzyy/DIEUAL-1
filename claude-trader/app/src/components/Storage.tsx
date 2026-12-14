@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { exampleFolder } from "../platform";
 import { api } from "../source";
 import type { MoveCheck, StorageView } from "../source";
 import { openSection } from "../nav";
@@ -119,7 +120,7 @@ function MoveDialog({ view, openPositions, onClose }: { view: StorageView; openP
             <div className="field" style={{ marginTop: 10 }}>
               <label htmlFor="mv-dest">New folder</label>
               <div className="btns">
-                <input id="mv-dest" style={{ flex: 1, minWidth: 220 }} value={dest} placeholder="D:\ClaudeTraderData" onChange={(e) => setDest(e.target.value)} onBlur={() => dest.trim() && !chk && check(dest)} spellCheck={false} />
+                <input id="mv-dest" style={{ flex: 1, minWidth: 220 }} value={dest} placeholder={exampleFolder()} onChange={(e) => setDest(e.target.value)} onBlur={() => dest.trim() && !chk && check(dest)} spellCheck={false} />
                 <button className="btn" onClick={choose}>Choose folder...</button>
               </div>
             </div>
@@ -164,7 +165,7 @@ export function StorageSection({ openPositions, compact }: { openPositions: numb
   if (!v) return <div className="acc-pad">{msg ? <div className="result bad" role="alert">{msg.text}</div> : "Loading."}</div>;
   return (
     <div className="acc-pad" data-testid="storage">
-      <p className="hint">Everything the app writes is kept in one folder, so it can live on any drive. Move it to D: and the C: drive only keeps a tiny pointer file.</p>
+      <p className="hint">Everything the app writes is kept in one folder, so it can live on any drive. Move it to another drive (D: on Windows, an external drive on a Mac) and the main drive only keeps a tiny pointer file.</p>
       <div className="kvrows">
         <div><span className="k">Data folder</span><code className="path" data-testid="data-root">{v.root}</code></div>
         <div><span className="k">Size</span>{bytesText(v.totalBytes)}, {bytesText(v.freeBytes)} free on that drive</div>
@@ -210,7 +211,7 @@ export function StorageSection({ openPositions, compact }: { openPositions: numb
         </tbody>
       </table>
       <div className="note" style={{ marginTop: 8 }}>
-        Not in this folder: the pointer file <code className="path">{v.pointerFile}</code> (a few bytes, it says where the folder is), your Helius key and webhook secrets in Windows Credential Manager (Windows controls that), the app itself in its install folder, and Chrome's own downloads. Chrome saves downloads where chrome://settings/downloads says. The app cannot change that. To change it, open that page in Chrome and press Change.
+        Not in this folder: the pointer file <code className="path">{v.pointerFile}</code> (a few bytes, it says where the folder is), your Helius key and webhook secrets in Windows Credential Manager or the Mac Keychain (the system controls that), the app itself in its install folder, and Chrome's own downloads. Chrome saves downloads where chrome://settings/downloads says. The app cannot change that. To change it, open that page in Chrome and press Change.
       </div>
 </div>}
         </div>
@@ -225,7 +226,7 @@ export function StorageSection({ openPositions, compact }: { openPositions: numb
         </tbody>
       </table>
       <div className="note" style={{ marginTop: 8 }}>
-        Not in this folder: the pointer file <code className="path">{v.pointerFile}</code> (a few bytes, it says where the folder is), your Helius key and webhook secrets in Windows Credential Manager (Windows controls that), the app itself in its install folder, and Chrome's own downloads. Chrome saves downloads where chrome://settings/downloads says. The app cannot change that. To change it, open that page in Chrome and press Change.
+        Not in this folder: the pointer file <code className="path">{v.pointerFile}</code> (a few bytes, it says where the folder is), your Helius key and webhook secrets in Windows Credential Manager or the Mac Keychain (the system controls that), the app itself in its install folder, and Chrome's own downloads. Chrome saves downloads where chrome://settings/downloads says. The app cannot change that. To change it, open that page in Chrome and press Change.
       </div>
         </>
       )}
@@ -278,7 +279,7 @@ export function FirstRunPrompt() {
         <h2>Where should Claude Trader keep its data?</h2>
         <p>Trade history, settings, logs and recordings go in one folder. The default is:</p>
         <div className="result"><code className="path" data-testid="default-root">{v.defaultRoot}</code></div>
-        <p className="small" style={{ marginTop: 8 }}>You can pick another drive, for example D:\ClaudeTraderData. You can move it later in Settings, Storage.</p>
+        <p className="small" style={{ marginTop: 8 }}>You can pick another drive, for example {exampleFolder()}. You can move it later in Settings, Storage.</p>
         {error && <div className="result bad" role="alert">{error}</div>}
         <div className="kill-actions">
           <button className="btn" onClick={choose} disabled={busy} autoFocus>Choose folder...</button>

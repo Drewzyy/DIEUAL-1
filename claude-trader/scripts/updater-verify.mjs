@@ -3,7 +3,7 @@
 //   Before the release is created (the file and its .sig, against the public key in tauri.conf.json):
 //     node scripts/updater-verify.mjs local --file setup.exe --sig setup.exe.sig --version 0.1.42
 //   After the release is created (what the app will really download):
-//     node scripts/updater-verify.mjs remote --repo owner/name --tag v0.1.42 --version 0.1.42 --asset setup.exe
+//     node scripts/updater-verify.mjs remote --repo owner/name --tag v0.1.42 --version 0.1.42 --asset setup.exe [--mac-asset app.tar.gz]
 //
 // remote: latest.json is downloadable from releases/latest/download, has the right version and platform keys,
 // its signature is exactly the uploaded .sig asset, its URL resolves and the downloaded installer verifies against
@@ -109,15 +109,27 @@ async function main() {
     const version = arg("version");
     const asset = arg("asset");
     const j = JSON.parse((await get(`https://github.com/${repo}/releases/latest/download/latest.json`)).toString("utf8"));
-    const p = checkLatestShape(j, { version });
-    console.log(`latest.json: version ${j.version}, url ${p.url}`);
-    const uploaded = (await get(`https://github.com/${repo}/releases/download/${tag}/${asset}.sig`)).toString("utf8");
-    if (uploaded.trim() !== p.signature.trim()) throw new Error("latest.json signature is not the same as the uploaded .sig file");
-    const exe = await get(p.url);
-    if (exe.length < 1_000_000) throw new Error(`the installer at the url is only ${exe.length} bytes`);
-    const s = verifyMinisign(exe, p.signature, pubkey);
-    if (s.version && s.version !== j.version) throw new Error(`the signature says version ${s.version}, latest.json says ${j.version}`);
-    console.log(`OK: latest.json downloads, its signature is the uploaded .sig, the url resolves (${exe.length} bytes) and the signature verifies against the app's public key.`);
+    // every platform in latest.json is checked (Windows: --asset; Mac: --mac-asset, the .app.tar.gz)
+    const macAsset = arg("mac-asset");
+    const checks = [{ asset, platforms: ["windows-x86_64", "windows-x86_64-nsis"] }];
+    if (macAsset) checks.push({ asset: macAsset, platforms: ["darwin-aarch64", "darwin-aarch64-app", "darwin-x86_64", "darwin-x86_64-app", "darwin-universal"] });
+    const seen = new Map(); // url -> already downloaded and verified
+    for (const c of checks) {
+      for (const platform of c.platforms) {
+        const p = checkLatestShape(j, { version, platform });
+        console.log(`latest.json ${platform}: version ${j.version}, url ${p.url}`);
+        const uploaded = (await get(`https://github.com/${repo}/releases/download/${tag}/${c.asset}.sig`)).toString("utf8");
+        if (uploaded.trim() !== p.signature.trim()) throw new Error(`latest.json signature for ${platform} is not the same as the uploaded ${c.asset}.sig file`);
+        if (!p.url.endsWith(`/${encodeURIComponent(c.asset)}`)) throw new Error(`platforms.${platform} points at ${p.url}, expected the asset ${c.asset}`);
+        if (seen.has(p.url)) continue;
+        const exe = await get(p.url);
+        if (exe.length < 1_000_000) throw new Error(`the file at the ${platform} url is only ${exe.length} bytes`);
+        const s = verifyMinisign(exe, p.signature, pubkey);
+        if (s.version && s.version !== j.version) throw new Error(`the signature says version ${s.version}, latest.json says ${j.version}`);
+        seen.set(p.url, exe.length);
+      }
+    }
+    console.log(`OK: latest.json downloads, every platform's signature is the uploaded .sig, the urls resolve (${[...seen.values()].join(", ")} bytes) and each signature verifies against the app's public key.`);
   } else {
     throw new Error("usage: updater-verify.mjs local|remote ...");
   }

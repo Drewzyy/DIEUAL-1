@@ -72,6 +72,13 @@ pub struct UpdateCheck {
 }
 
 pub fn install_steps() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        return vec![
+            "Fallback only (automatic updating failed). Press Open download page. Sign in to GitHub if it asks. Download claude-trader-macos from Artifacts at the bottom and unzip it.".into(),
+            "Close Claude Trader, open the .dmg from the zip and drag Claude Trader onto Applications. Replace the old one.".into(),
+            "Open it again. If macOS blocks it, right-click the app, choose Open, then Open. Your settings and trade history stay.".into(),
+        ];
+    }
     vec![
         "Fallback only (automatic updating failed). Press Open download page. Sign in to GitHub if it asks.".into(),
         "Scroll to Artifacts at the bottom and download claude-trader-windows. Unzip it.".into(),

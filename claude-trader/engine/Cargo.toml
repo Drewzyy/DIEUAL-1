@@ -33,6 +33,8 @@ getrandom = "0.2"
 flate2 = "1"
 
 # OS secure storage: Windows Credential Manager, macOS Keychain, Linux kernel keyring. Anything else uses the encrypted file.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 [target.'cfg(target_os = "macos")'.dependencies]

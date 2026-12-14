@@ -12,6 +12,7 @@ import { useUpdater } from "../updater";
 import { NOT_SET_UP_STEPS } from "../updaterText";
 import { ago, pagesSummary, PAGE_STATE_TEXT, updatedNotice, versionLine } from "../extStatus";
 import { OPEN_KEY } from "../nav";
+import { MAC_INSTALL_NOTE, MAC_INSTALL_STEPS, RELEASES_URL } from "../macInstall";
 import { ProgressBar, stageText, ACTIVE, FALLBACK_URL } from "./UpdateUi";
 
 export function show(v: unknown): string {
@@ -395,7 +396,7 @@ export function MinutesField({ id, label, value, min, max, disabled, onSave, chi
   );
 }
 
-/** `simple`: extension status, pairing and the install steps. `advanced`: Chrome pages, tabs and Windows start. */
+/** `simple`: extension status, pairing and the install steps. `advanced`: Chrome pages, tabs and start at sign-in. */
 export function StartupBrowser({ engine, part }: { engine: EngineState; part: "simple" | "advanced" }) {
   const [st, setSt] = useState<StartupView | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -598,12 +599,12 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
               <p><b>How to set it.</b> Type a whole number from 1 to 240.</p>
             </MinutesField>
           </div>
-          <Toggle id="su-auto" label="Start Claude Trader when Windows starts" checked={st.autostart} onChange={autostart}>
-            <p><b>What it does.</b> Opens the app by itself when you sign in to Windows, so the bot is running without you remembering.</p>
+          <Toggle id="su-auto" label="Start Claude Trader when you sign in to your computer" checked={st.autostart} onChange={autostart}>
+            <p><b>What it does.</b> Opens the app by itself when you sign in to Windows or your Mac, so the bot is running without you remembering.</p>
             <p><b>A good value.</b> Your choice. Leave it off until you trust the bot.</p>
           </Toggle>
-          <Toggle id="su-awake" label="Keep this PC awake while the bot runs" checked={st.keepAwake} onChange={(v) => change({ keepAwake: v })}>
-            <p><b>What it does.</b> Stops Windows from going to sleep while Claude Trader is open. A sleeping PC cannot watch coins or sell. The screen can still turn off. It is released when you close the app.</p>
+          <Toggle id="su-awake" label="Keep this computer awake while the bot runs" checked={st.keepAwake} onChange={(v) => change({ keepAwake: v })}>
+            <p><b>What it does.</b> Stops Windows or your Mac from going to sleep while Claude Trader is open. A sleeping computer cannot watch coins or sell. The screen can still turn off. It is released when you close the app.</p>
             <p><b>A good value.</b> On.</p>
           </Toggle>
         </>
@@ -618,10 +619,10 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
           <div className="guide" data-testid="ext-guide">
             <p className="note">Do this once. Chrome does not let apps install extensions for you, so these steps are by hand. The app keeps a copy of the extension in a folder that never moves, and updates the files in it. Load the extension from THAT folder, not from the install folder. Then the extension updates by itself with the app.</p>
             <ol>
-              <li>Press <b>Show the extension folder</b> below. A window opens with the extension files.</li>
+              <li>Press <b>Show the extension folder</b> below. A window opens with the extension files (File Explorer on Windows, Finder on a Mac).</li>
               <li>In Chrome, type <b>chrome://extensions</b> in the address bar and press Enter.</li>
               <li>Turn on <b>Developer mode</b> (switch at the top right).</li>
-              <li>Press <b>Load unpacked</b> and pick the folder from step 1 (the one that holds manifest.json).</li>
+              <li>Press <b>Load unpacked</b> and pick the folder from step 1 (the one that holds manifest.json). On a Mac, in the file window press Command, Shift and G, paste the folder path shown below, and press Open.</li>
               <li>Click the puzzle icon in Chrome and pin <b>Claude Trader</b>. Click its icon to open the side panel.</li>
               <li>Here in the app, press <b>Get pairing code</b>. Paste the code into the side panel and press Connect.</li>
             </ol>
@@ -675,6 +676,16 @@ export function About() {
         </Info>
         <div className="row-help">Installs a signed update when no position is open.</div>
       </div>
+      <details className="guide" data-testid="mac-install" style={{ marginTop: 10 }}>
+        <summary><b>Install on Mac</b></summary>
+        <ol className="steps">
+          {MAC_INSTALL_STEPS.map((x) => <li key={x}>{x}</li>)}
+        </ol>
+        <div className="btns" style={{ marginBottom: 8 }}>
+          <button className="btn" onClick={() => api.openLink(RELEASES_URL)}>Open the newest release</button>
+        </div>
+        <p className="note">{MAC_INSTALL_NOTE}</p>
+      </details>
       {phase === "uptodate" && <div className="result ok" role="status">You're up to date (version {shown}).</div>}
       {(phase === "ready" || phase === "confirm") && <div className="result" role="status"><b>Version {version} is ready.</b> Press Update and restart. Open paper positions are closed the normal way first.{u.openPositions > 0 && ` ${u.openPositions} position${u.openPositions === 1 ? " is" : "s are"} open now.`}</div>}
       {active && (

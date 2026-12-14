@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeLatestJson, assetUrl, PLATFORMS } from "./make-latest-json.mjs";
+import { makeLatestJson, makeLatestJsonMulti, assetUrl, PLATFORMS, MAC_PLATFORMS, ALL_PLATFORMS } from "./make-latest-json.mjs";
 import { setCargoVersion, setConfVersion, setManifestVersion } from "./ci-set-version.mjs";
 import crypto from "node:crypto";
 import { verifyMinisign, parsePubkey, parseSignature, checkLatestShape } from "./updater-verify.mjs";
@@ -19,6 +19,16 @@ test("latest.json has the Tauri v2 static shape", () => {
   assert.deepEqual(PLATFORMS, Object.keys(j.platforms));
   for (const k of PLATFORMS) assert.deepEqual(j.platforms[k], { signature: "dW50cnVzdGVk...", url: base.url });
   assert.deepEqual(JSON.parse(JSON.stringify(j)), j);
+});
+
+test("latest.json lists every Windows and Mac platform, each with its own file and signature", () => {
+  const mac = "https://github.com/Drewzyy/Ps5Bot/releases/download/v0.1.42/Claude-Trader_0.1.42_universal.app.tar.gz";
+  const j = makeLatestJsonMulti({ version: "0.1.42", notes: "n", pubDate: base.pubDate, entries: [{ platforms: PLATFORMS, signature: "WINSIG", url: base.url }, { platforms: MAC_PLATFORMS, signature: "MACSIG", url: mac }] });
+  assert.deepEqual(Object.keys(j.platforms), ALL_PLATFORMS);
+  for (const k of ["darwin-aarch64", "darwin-x86_64", "darwin-universal"]) assert.deepEqual(checkLatestShape(j, { version: "0.1.42", platform: k }), { signature: "MACSIG", url: mac });
+  assert.equal(checkLatestShape(j, { platform: "windows-x86_64" }).signature, "WINSIG");
+  assert.throws(() => makeLatestJsonMulti({ version: "0.1.42", pubDate: base.pubDate, entries: [{ platforms: PLATFORMS, signature: "A", url: base.url }, { platforms: PLATFORMS, signature: "B", url: base.url }] }), /listed twice/);
+  assert.throws(() => makeLatestJsonMulti({ version: "0.1.42", pubDate: base.pubDate, entries: [] }), /no platform entries/);
 });
 
 test("latest.json refuses bad input", () => {

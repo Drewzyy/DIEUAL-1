@@ -15,6 +15,8 @@ env:
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      key_present: ${{ steps.key.outputs.present }}
     defaults:
       run:
         working-directory: claude-trader/app
@@ -47,7 +49,7 @@ jobs:
         run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js tests/worker-errors.test.js
       - name: Test the app helper logic (extension chip, update messages, chart scale)
         shell: bash
-        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts
+        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts
       - name: Test the CI helper scripts
         shell: bash
         working-directory: claude-trader
@@ -109,40 +111,188 @@ jobs:
           test -f "$SETUP.sig" || { echo "::error::missing $SETUP.sig (createUpdaterArtifacts did not run)"; exit 1; }
           # the .sig must be made by the private half of the public key in tauri.conf.json, for exactly this file
           node ../scripts/updater-verify.mjs local --file "$SETUP" --sig "$SETUP.sig" --version "$VERSION"
-      - name: Create the GitHub release (signed update)
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', env.RELEASE_BRANCH) && steps.key.outputs.present == 'true'
-        id: release
+      - name: Stage the Windows release files
+        if: steps.key.outputs.present == 'true'
         shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="0.1.${{ github.run_number }}"
+          SETUP=$(ls ../target/release/bundle/nsis/*-setup.exe | head -n 1)
+          OUT="$RUNNER_TEMP/stage-windows" && rm -rf "$OUT" && mkdir -p "$OUT"
+          # a name without spaces, so the download address needs no encoding
+          ASSET="Claude-Trader_${VERSION}_x64-setup.exe"
+          cp "$SETUP" "$OUT/$ASSET"
+          cp "$SETUP.sig" "$OUT/$ASSET.sig"
+          cp "$RUNNER_TEMP/claude-trader-chrome-extension.zip" "$OUT/claude-trader-chrome-extension.zip"
+      - name: Keep the Windows release files for the publish job
+        if: steps.key.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/stage-windows/*
+          retention-days: 3
+          if-no-files-found: error
+
+  build-mac:
+    # macOS, one universal app (Apple chip and Intel). Not signed with an Apple developer ID and not notarized:
+    # the first open needs right-click > Open. The in-app updater still works, it uses Tauri's own signature.
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: claude-trader/app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: claude-trader/app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: claude-trader
+      - name: Check lockfile only uses the npm registry
+        shell: bash
+        run: |
+          if grep -o '"resolved": "[^"]*"' package-lock.json | grep -v 'https://registry.npmjs.org/'; then
+            echo "Lockfile has a non-registry URL"; exit 1
+          fi
+      - name: Install dependencies (no install scripts)
+        run: npm ci --ignore-scripts
+      - name: Check live-trade gate
+        shell: bash
+        working-directory: claude-trader
+        run: bash scripts/check-live-gate.sh
+      - name: Test the Chrome extension logic
+        shell: bash
+        working-directory: claude-trader/extension
+        run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js tests/worker-errors.test.js
+      - name: Test the app helper logic
+        shell: bash
+        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts
+      - name: Test the CI helper scripts
+        shell: bash
+        working-directory: claude-trader
+        run: node --test scripts/ci-scripts.test.mjs
+      - name: Build the web part (the Rust app needs it to compile)
+        run: npm run build
+      - name: Test the engine and compile the app on macOS
+        shell: bash
+        working-directory: claude-trader
+        run: cargo test --workspace
+      - name: Check the updater signing key
+        id: key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Updater signing key missing::The secret TAURI_SIGNING_PRIVATE_KEY is not set, so this Mac build is NOT signed and NO release is created."
+          fi
+      - name: Set the app version to 0.1.${{ github.run_number }}
+        shell: bash
+        working-directory: claude-trader
+        run: |
+          if [ "${{ steps.key.outputs.present }}" = "true" ]; then
+            node scripts/ci-set-version.mjs "0.1.${{ github.run_number }}" --updater
+          else
+            node scripts/ci-set-version.mjs "0.1.${{ github.run_number }}"
+          fi
+      - name: Build the Mac app (universal)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg
+      - name: List what was built
+        shell: bash
+        run: find ../target/universal-apple-darwin/release/bundle -maxdepth 2 \( -name '*.dmg' -o -name '*.tar.gz' -o -name '*.sig' -o -name '*.app' \) -print
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-trader-macos
+          path: claude-trader/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+      - name: Check the Mac signature before the release is created
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', env.RELEASE_BRANCH) && steps.key.outputs.present == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="0.1.${{ github.run_number }}"
+          TAR=$(ls ../target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz | head -n 1)
+          test -f "$TAR.sig" || { echo "::error::missing $TAR.sig (createUpdaterArtifacts did not run)"; exit 1; }
+          node ../scripts/updater-verify.mjs local --file "$TAR" --sig "$TAR.sig" --version "$VERSION"
+      - name: Stage the Mac release files
+        if: steps.key.outputs.present == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="0.1.${{ github.run_number }}"
+          B=../target/universal-apple-darwin/release/bundle
+          TAR=$(ls $B/macos/*.app.tar.gz | head -n 1)
+          DMG=$(ls $B/dmg/*.dmg | head -n 1)
+          OUT="$RUNNER_TEMP/stage-mac" && rm -rf "$OUT" && mkdir -p "$OUT"
+          cp "$DMG" "$OUT/Claude-Trader_${VERSION}_universal.dmg"
+          cp "$TAR" "$OUT/Claude-Trader_${VERSION}_universal.app.tar.gz"
+          cp "$TAR.sig" "$OUT/Claude-Trader_${VERSION}_universal.app.tar.gz.sig"
+      - name: Keep the Mac release files for the publish job
+        if: steps.key.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mac
+          path: ${{ runner.temp }}/stage-mac/*
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    # One job makes the release from both builds, so two jobs never race to create it.
+    needs: [build, build-mac]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/claude/trader-build-prompt-v2-9pmbsi' && needs.build.outputs.key_present == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-mac
+          path: ${{ runner.temp }}/release
+      - name: Create the GitHub release (signed update, Windows and Mac)
+        id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION="0.1.${{ github.run_number }}"
           TAG="v$VERSION"
-          SETUP=$(ls ../target/release/bundle/nsis/*-setup.exe | head -n 1)
-          OUT="$RUNNER_TEMP/release" && rm -rf "$OUT" && mkdir -p "$OUT"
-          # a name without spaces, so the download address needs no encoding
-          ASSET="Claude-Trader_${VERSION}_x64-setup.exe"
-          cp "$SETUP" "$OUT/$ASSET"
-          cp "$SETUP.sig" "$OUT/$ASSET.sig"
-          cp "$RUNNER_TEMP/claude-trader-chrome-extension.zip" "$OUT/claude-trader-chrome-extension.zip"
+          OUT="$RUNNER_TEMP/release"
+          WIN="Claude-Trader_${VERSION}_x64-setup.exe"
+          MAC="Claude-Trader_${VERSION}_universal.app.tar.gz"
+          DMG="Claude-Trader_${VERSION}_universal.dmg"
+          ls -l "$OUT"
+          for f in "$WIN" "$WIN.sig" "$MAC" "$MAC.sig" "$DMG" claude-trader-chrome-extension.zip; do test -f "$OUT/$f" || { echo "::error::missing release file $f"; exit 1; }; done
           git log -1 --format=%B > "$OUT/notes.txt"
-          node ../scripts/make-latest-json.mjs --version "$VERSION" --sig-file "$OUT/$ASSET.sig" --notes-file "$OUT/notes.txt" \
-            --repo "${{ github.repository }}" --tag "$TAG" --asset "$ASSET" > "$OUT/latest.json"
+          node claude-trader/scripts/make-latest-json.mjs --version "$VERSION" --notes-file "$OUT/notes.txt" --repo "${{ github.repository }}" --tag "$TAG" \
+            --entry windows "$OUT/$WIN.sig" "$WIN" --entry mac "$OUT/$MAC.sig" "$MAC" > "$OUT/latest.json"
           cat "$OUT/latest.json"
-          gh release create "$TAG" "$OUT/$ASSET" "$OUT/$ASSET.sig" "$OUT/latest.json" "$OUT/claude-trader-chrome-extension.zip" \
+          gh release create "$TAG" "$OUT/$WIN" "$OUT/$WIN.sig" "$OUT/$MAC" "$OUT/$MAC.sig" "$OUT/$DMG" "$OUT/latest.json" "$OUT/claude-trader-chrome-extension.zip" \
             --target "${{ github.sha }}" --title "Claude Trader $VERSION" --notes-file "$OUT/notes.txt" --latest
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
-      - name: Check what the app will download (latest.json, signature, url)
+          echo "asset=$WIN" >> "$GITHUB_OUTPUT"
+          echo "mac_asset=$MAC" >> "$GITHUB_OUTPUT"
+      - name: Check what the app will download (latest.json, signatures, urls)
         if: steps.release.outcome == 'success'
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
           VERSION="0.1.${{ github.run_number }}"
-          if ! node ../scripts/updater-verify.mjs remote --repo "${{ github.repository }}" --tag "${{ steps.release.outputs.tag }}" --version "$VERSION" --asset "${{ steps.release.outputs.asset }}"; then
+          if ! node claude-trader/scripts/updater-verify.mjs remote --repo "${{ github.repository }}" --tag "${{ steps.release.outputs.tag }}" --version "$VERSION" --asset "${{ steps.release.outputs.asset }}" --mac-asset "${{ steps.release.outputs.mac_asset }}"; then
             # a broken release must not stay "latest": the apps would offer an update that cannot install
             gh release delete "${{ steps.release.outputs.tag }}" --cleanup-tag --yes || true
             echo "::error title=Release removed::The release failed the updater check, so it was deleted. The previous release is the latest again."

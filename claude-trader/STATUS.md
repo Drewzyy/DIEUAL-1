@@ -1,5 +1,32 @@
 # Claude Trader — STATUS
 
+## M3u: Mac build (paper only, live stays locked)
+
+The user wants to run the app on a Mac. Added a macOS job to `.github/workflows/windows-build.yml` (same file, so the in-app "newest successful build" fallback still finds it) and a Mac path for everything Windows-specific.
+
+### CI
+- `build` (Windows) is unchanged except it no longer makes the release. It stages the setup exe, its .sig and the extension zip as the `release-windows` artifact.
+- `build-mac` (macos-latest): live gate, extension and app node tests, `cargo test --workspace` (engine tests and the app crate compile on macOS), then `npx tauri build --target universal-apple-darwin --bundles app,dmg` signed with the same `TAURI_SIGNING_PRIVATE_KEY`. Makes the .dmg, the updater `.app.tar.gz` and its `.sig`. Verified against the public key in tauri.conf.json before release.
+- `publish` (ubuntu, after both builds, release branch only, needs the signing key): the ONLY job that creates the release `v0.1.<run>`, so two jobs never race. Assets: `Claude-Trader_<v>_x64-setup.exe` (+.sig), `Claude-Trader_<v>_universal.app.tar.gz` (+.sig), `Claude-Trader_<v>_universal.dmg`, `claude-trader-chrome-extension.zip`, `latest.json`.
+- `latest.json` lists `windows-x86_64`, `windows-x86_64-nsis`, `darwin-aarch64`, `darwin-aarch64-app`, `darwin-x86_64`, `darwin-x86_64-app` and `darwin-universal`. The Mac keys all point at the one universal .app.tar.gz. The verify step downloads and checks every platform (signature equals the uploaded .sig, url resolves, signature verifies) and deletes the release if any check fails.
+- No Apple Developer ID: the app is NOT code signed or notarized. macOS blocks the first open (right-click > Open > Open, or System Settings > Privacy and Security > Open Anyway). The updater still works because it checks Tauri's own minisign signature, not Apple's. Later updates replace the app in place; macOS may ask once more if it re-flags the downloaded copy, the same Open steps apply.
+- Mac download: https://github.com/Drewzyy/Ps5Bot/releases/latest then the file `Claude-Trader_<version>_universal.dmg` (the page lists it under Assets).
+
+### Mac paths in the code
+- Keep awake: `caffeinate -i -w <app pid>` (stops idle sleep, exits by itself when the app exits). Windows keeps SetThreadExecutionState.
+- Chrome: `open -a "Google Chrome"` (found in /Applications or ~/Applications), else the default browser via `open <url>`.
+- Autostart: tauri-plugin-autostart with `MacosLauncher::LaunchAgent` (already set).
+- Data folder: default is `~/Library/Application Support/app.claudetrader.desktop` (Tauri app data dir). Settings > Storage "Choose folder" uses the system dialog, so an external drive (/Volumes/...) can be picked. Example paths in messages are per OS (`engine::datadir::example_folder`, `app/src/platform.ts`).
+- Stable extension folder: `chrome-extension` inside the data folder (same as Windows). In the Chrome file picker use Command+Shift+G and paste the folder path.
+- Credentials: `keyring` v3 with `apple-native` (macOS Keychain) was already configured for macOS in engine/Cargo.toml.
+- Free disk space: `statvfs` (libc) on macOS and Linux, `df` as a fallback; Windows keeps GetDiskFreeSpaceExW.
+- Show folder and open link: `open` (already existed).
+- icon.icns added to the bundle icon list.
+- Docs: Settings > About and updates > "Install on Mac" (steps in `app/src/macInstall.ts`, tested), extension README.
+
+### Not verified
+- Never run on a real Mac. Only CI compiles and tests it on macOS. The Gatekeeper steps, caffeinate, `open -a`, the Keychain prompt, the LaunchAgent, universal build behaviour and the in-app update install on macOS are unchecked until someone uses it.
+
 ## M3t: Simple and Advanced Settings, global search, daily loss limit switch (paper only, live stays locked)
 - **Settings is now short.** Simple view: Mode, Trade size, Daily loss limit (with switch), Kill switch status, Target trades per day, Appearance, Install updates by themselves, Helius key, Chrome extension pairing, Obsidian/Discord/webhook (one collapsed block), Followed X accounts, Data folder, Tips and help. Each line has a one-line explanation and its i. Everything else is under one Advanced page with 8 sections (Buying rules, Selling rules, Risk fees and paper fills, Strategies, Learning and market, X Monitor, Browser data feed and recording, Lab tools), each with Reset to recommended (it puts back only what can be changed from the screen; config.json values are already the recommended ones, and the message says so). Strategies is one table (lane, on/off switch, status, trades, Resume); click a lane for its numbers. Duplicates removed: lane switches (were in the Lab and in Rules), target trades per day (was in two places), the long Followed accounts text (now in its i), Appearance note. No function removed.
 - **Search at the top of Settings** covers Simple and Advanced: names, i text, lane names and synonyms ("stop" finds hard, soft and trailing stop; "key" finds Helius; "obsidian", "fee", "loss"). Partial words and any case work. A click opens the view, section or lane and highlights the line for 2 seconds. `/` or Ctrl+F focuses it. No match shows "Nothing found for X". Code: `app/src/settingsSearch.ts`, `settingsLayout.ts`; tests `settingsSearch.test.ts` (14), `riskText.test.ts` (5), both in CI.

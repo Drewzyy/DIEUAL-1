@@ -4,7 +4,7 @@
 //! [`DataLayout`], so moving the app to another drive is moving one folder.
 //!
 //! Only a tiny pointer file stays in the default config folder: it says where the root is. The OS-managed
-//! secrets (Windows Credential Manager) cannot be moved and are not files of ours.
+//! secrets (Windows Credential Manager or the Mac Keychain) cannot be moved and are not files of ours.
 //!
 //! Moving ([`move_data`]) copies, verifies, then switches the pointer last. Nothing in the old folder is deleted
 //! by it; [`delete_old`] is a separate step that refuses unless the new copy checks out.
@@ -194,10 +194,21 @@ pub fn extension_moved(previous_folder: &str, now: &Path) -> bool {
 
 // ---------------------------------------------------------------- messages
 
+/// A sample folder for messages: a second drive on Windows, an external drive on a Mac.
+pub fn example_folder() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/Volumes/MyDrive/ClaudeTraderData"
+    } else if cfg!(windows) {
+        "D:\\ClaudeTraderData"
+    } else {
+        "/mnt/data/ClaudeTraderData"
+    }
+}
+
 pub fn io_msg(path: &Path, e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
-        PermissionDenied => format!("Windows would not let the app write to {}. Pick a folder you own, for example D:\\ClaudeTraderData.", path.display()),
+        PermissionDenied => format!("{} would not let the app write to {}. Pick a folder you own, for example {}.", if cfg!(target_os = "macos") { "macOS" } else { "Windows" }, path.display(), example_folder()),
         NotFound => format!("The folder {} was not found. If it is on another drive, check that the drive is connected.", path.display()),
         _ => {
             let s = e.to_string();
@@ -273,7 +284,7 @@ pub fn inspect_destination(current_root: &Path, dest: &Path) -> Result<DestKind,
         return Err("Choose a folder first.".into());
     }
     if !dest.is_absolute() {
-        return Err("Choose a full folder path, for example D:\\ClaudeTraderData.".into());
+        return Err(format!("Choose a full folder path, for example {}.", example_folder()));
     }
     if same_path(current_root, dest) {
         return Err("That is the folder the app already uses.".into());
@@ -301,7 +312,7 @@ pub fn inspect_destination(current_root: &Path, dest: &Path) -> Result<DestKind,
 }
 
 pub fn not_empty_message(dest: &Path, count: usize) -> String {
-    format!("{} is not empty ({count} item{}). Pick an empty folder, or make a new one such as D:\\ClaudeTraderData. To use data from an earlier install, pick the folder that holds claude-trader.db.", dest.display(), if count == 1 { "" } else { "s" })
+    format!("{} is not empty ({count} item{}). Pick an empty folder, or make a new one such as {}. To use data from an earlier install, pick the folder that holds claude-trader.db.", dest.display(), if count == 1 { "" } else { "s" }, example_folder())
 }
 
 // ---------------------------------------------------------------- sizes and free space
@@ -368,8 +379,26 @@ fn free_bytes_of_existing(p: &Path) -> Option<u64> {
     (ok != 0).then_some(avail)
 }
 
-#[cfg(not(windows))]
+/// Mac and Linux: statvfs (bytes a normal user can still write on the drive that holds the folder), `df` as a fallback.
+#[cfg(unix)]
 fn free_bytes_of_existing(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: c is NUL terminated and st is a valid out pointer for the call.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+            return Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64));
+        }
+    }
+    free_bytes_by_df(p)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn free_bytes_of_existing(p: &Path) -> Option<u64> {
+    free_bytes_by_df(p)
+}
+
+fn free_bytes_by_df(p: &Path) -> Option<u64> {
     let out = std::process::Command::new("df").arg("-Pk").arg(p).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let line = text.lines().nth(1)?;

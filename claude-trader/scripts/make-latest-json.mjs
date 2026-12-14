@@ -2,6 +2,7 @@
 // { version, notes, pub_date (RFC 3339), platforms: { "windows-x86_64": { signature, url }, "windows-x86_64-nsis": { same } } }
 // The updater looks for "<os>-<arch>-<installer>" first and then "<os>-<arch>", so both keys are written (same as tauri-action).
 // `signature` is the CONTENT of the .sig file (not a path), `version` must equal the version the installer was signed for.
+// With two or more installers: --entry windows SIG ASSET --entry mac SIG ASSET --repo o/r --tag v0.1.42 (every Windows and Mac platform key is written).
 // Usage: node scripts/make-latest-json.mjs --version 0.1.42 --sig-file setup.exe.sig (--url https://... | --repo o/r --tag v0.1.42 --asset name.exe) --notes-file notes.txt > latest.json
 import fs from "node:fs";
 import path from "node:path";
@@ -13,6 +14,24 @@ export function assetUrl(repo, tag, name) {
 }
 
 export const PLATFORMS = ["windows-x86_64", "windows-x86_64-nsis"];
+/** The Mac build is one universal app (aarch64 + x86_64), so every Mac key points at the same .app.tar.gz.
+ *  The updater looks up "<os>-<arch>-<bundle>" first, then "<os>-<arch>"; "darwin-universal" is listed as well. */
+export const MAC_PLATFORMS = ["darwin-aarch64", "darwin-aarch64-app", "darwin-x86_64", "darwin-x86_64-app", "darwin-universal"];
+export const ALL_PLATFORMS = [...PLATFORMS, ...MAC_PLATFORMS];
+
+/** latest.json for several installers. entries: [{ platforms: [keys], signature, url }]. */
+export function makeLatestJsonMulti({ version, notes, pubDate, entries }) {
+  if (!Array.isArray(entries) || entries.length === 0) throw new Error("no platform entries");
+  const out = makeLatestJson({ version, notes, pubDate, ...entries[0], platforms: entries[0].platforms });
+  for (const e of entries.slice(1)) {
+    const one = makeLatestJson({ version, notes, pubDate, ...e, platforms: e.platforms });
+    for (const [k, v] of Object.entries(one.platforms)) {
+      if (out.platforms[k]) throw new Error(`platform ${k} is listed twice`);
+      out.platforms[k] = v;
+    }
+  }
+  return out;
+}
 
 export function makeLatestJson({ version, notes, pubDate, signature, url, platforms = PLATFORMS }) {
   if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) throw new Error(`bad version: ${version}`);
@@ -37,12 +56,18 @@ function arg(name) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const read = (f) => (f ? fs.readFileSync(f, "utf8") : "");
-  const json = makeLatestJson({
-    version: arg("version"),
-    notes: read(arg("notes-file")),
-    pubDate: arg("date") ?? new Date().toISOString(),
-    signature: read(arg("sig-file")),
-    url: arg("url") ?? assetUrl(arg("repo"), arg("tag"), arg("asset")),
+  const common = { version: arg("version"), notes: read(arg("notes-file")), pubDate: arg("date") ?? new Date().toISOString() };
+  // --entry "windows" SIGFILE ASSET  or  --entry "mac" SIGFILE ASSET  (repeatable), with --repo and --tag
+  const entries = [];
+  process.argv.forEach((a, i) => {
+    if (a !== "--entry") return;
+    const [kind, sigFile, asset] = process.argv.slice(i + 1, i + 4);
+    const platforms = { windows: PLATFORMS, mac: MAC_PLATFORMS }[kind];
+    if (!platforms) throw new Error(`--entry kind must be windows or mac, got ${kind}`);
+    entries.push({ platforms, signature: read(sigFile), url: assetUrl(arg("repo"), arg("tag"), asset) });
   });
+  const json = entries.length
+    ? makeLatestJsonMulti({ ...common, entries })
+    : makeLatestJson({ ...common, signature: read(arg("sig-file")), url: arg("url") ?? assetUrl(arg("repo"), arg("tag"), arg("asset")) });
   process.stdout.write(JSON.stringify(json, null, 2) + "\n");
 }

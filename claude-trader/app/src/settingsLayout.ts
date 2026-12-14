@@ -189,7 +189,7 @@ export function manualEntries(): SearchEntry[] {
     adv("strategies", "presets", "Trader presets", "Run a lane behind the Setuh or TJR preset, the structure filter or the re-check.", "setuh tjr preset structure recheck re-check"),
     adv("learning", "rules", "My rules (Rules.md)", "Lane on or off and never-trade filters read from your vault.", "rules.md vault never trade filter lane switch"),
     adv("xmon", "xmon", "X Monitor pacing", "How fast and how often pages are read, and the pause button.", "x twitter pacing pause seconds pages hour cache spare account"),
-    adv("browser", "startup", "Chrome and startup options", "Open Chrome at start, close idle tabs, start with Windows, keep the PC awake.", "chrome tabs autostart windows awake sleep pages dexscreener pump.fun home"),
+    adv("browser", "startup", "Chrome and startup options", "Open Chrome at start, close idle tabs, start at sign-in, keep the computer awake.", "chrome tabs autostart windows mac macos awake sleep pages dexscreener pump.fun home"),
     adv("browser", "feedmode", "Watch all pump.fun trades", "One data line for every trade instead of one per coin. Uses many Helius credits.", "feed bandwidth credits program subscription mode data"),
     adv("browser", "recording", "Recording", "Keeps the live feed in compressed files for replay. Days to keep and size limit.", "recorder retention days size megabytes replay backtest"),
     adv("lab", "lab", "Strategy Lab", "Replay every lane on your recorded data with fees and failed trades.", "replay backtest recorded days run compare exits insights deployer boost block0"),

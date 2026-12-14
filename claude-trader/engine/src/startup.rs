@@ -95,8 +95,11 @@ pub fn find_chrome() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let p = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-        p.is_file().then_some(p)
+        let mut apps = vec![PathBuf::from("/Applications")];
+        if let Some(h) = std::env::var_os("HOME") {
+            apps.push(PathBuf::from(h).join("Applications"));
+        }
+        apps.into_iter().map(|d| d.join("Google Chrome.app/Contents/MacOS/Google Chrome")).find(|p| p.is_file())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
