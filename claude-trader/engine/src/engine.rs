@@ -302,6 +302,21 @@ fn thesis_features(t: Option<&crate::xmon::thesis::ThesisCtx>, f: &mut EntryFeat
     }
 }
 
+/// The cheap curve-stage, flow and buyer numbers of a coin for the learning-mode feature vector.
+fn light_extras(ls: Option<&crate::rpc::LifeLight>, launch_price: f64, age_ms: i64) -> crate::curriculum::ExtraFeatures {
+    let Some(ls) = ls else { return Default::default() };
+    crate::curriculum::ExtraFeatures {
+        progress_pct: ls.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0,
+        trades_per_min: ls.trades as f64 / (age_ms as f64 / 60_000.0).max(1.0 / 6.0),
+        net_flow_60: ls.flow60,
+        net_flow_300: ls.flow300,
+        price_over_launch: if launch_price > 0.0 { ls.last_price / launch_price } else { 0.0 },
+        drop_from_peak_pct: if ls.peak_price > 0.0 && ls.last_price > 0.0 { ((1.0 - ls.last_price / ls.peak_price) * 100.0).max(0.0) } else { 0.0 },
+        buyers_life: ls.unique_buyers as u32,
+        ..Default::default()
+    }
+}
+
 fn launch_features(m: &LaunchMeta, f: &mut EntryFeatures) {
     f.launch_boost = m.boost.points;
     f.telegram = m.facts.telegram;
@@ -491,6 +506,13 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 }
                 None => serde_json::json!({"enabled": false, "files": 0, "bytes": 0, "off": true}).to_string(),
             },
+            // Settings > Advanced: the Resource use line
+            "resource-use" => {
+                let (ev, sent) = hub2.rates();
+                let mut r = crate::resource::ResourceUse { ram_mb: crate::resource::rss_bytes().map(|b| b as f64 / 1_048_576.0).unwrap_or(0.0), db_mb: db2.size_bytes() as f64 / 1_048_576.0, events_per_sec: ev, sent_per_sec: sent, coins_tracked: tr.feed.store.active(), trades_stored: tr.feed.store.total_trades(), life_coins: slot.get().map(|c| c.life.lock().unwrap().len()).unwrap_or(0), line: String::new() };
+                r.line = crate::resource::line(&r);
+                serde_json::to_string(&r).unwrap_or_default()
+            }
             c if c.starts_with("undo-change:") || c.starts_with("approve-change:") || c.starts_with("explore-revert") || c.starts_with("lm-") => {
                 let out = tr.learning_command(c);
                 hub2.emit(EngineEvent::Flow(Box::new(crate::flow::build(&tr, now_ms()))));
@@ -1400,6 +1422,14 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         }
         n += 1;
         if n % 10 == 0 {
+            // per-coin side tables follow the book: a coin that left it takes its links with it
+            {
+                let live = ctx.life.lock().unwrap();
+                let mut l = ctx.links.lock().unwrap();
+                if l.len() > 500 {
+                    l.retain(|m, _| live.contains_key(m));
+                }
+            }
             near_miss_tick(&ctx, now);
             let (_, gone) = ctx.trader.feed.store.evict_collect(now);
             if !gone.is_empty() && !ctx.trader.replay {
@@ -1754,6 +1784,7 @@ async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                             launch_features(m, &mut features);
                         }
                         thesis_features(thesis.as_ref(), &mut features, now);
+                        features.extra = light_extras(life.as_ref(), launch_price, now - t0);
                         let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                         lane_decision(ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
                         ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
@@ -1814,6 +1845,7 @@ async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                         launch_features(m, &mut features);
                     }
                     thesis_features(thesis.as_ref(), &mut features, now);
+                    features.extra = light_extras(life.as_ref(), launch_price, now - t0);
                     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                     if let Some(Ok(sp)) = crate::setups::setup_for(style, &sst, &trades, &info, now) {
                         if let Some(pl) = sp.plan {

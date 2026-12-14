@@ -33,8 +33,28 @@ struct History {
     events: VecDeque<EngineEvent>,
 }
 
+/// Per kind of "latest only" event: when it was last sent to the UI, and the newest one held back.
+struct Throttle {
+    last: HashMap<&'static str, std::time::Instant>,
+    held: HashMap<&'static str, EngineEvent>,
+    /// The equity series last sent per lane (an unchanged one is not sent again).
+    equity: HashMap<String, Vec<[f64; 2]>>,
+    pulses: (std::time::Instant, u32),
+}
+
+/// At most one event of a "latest only" kind goes to the UI per second, and at most this many pulses per second.
+const MIN_GAP_MS: u128 = 1000;
+const MAX_PULSES_PER_SEC: u32 = 8;
+
 pub struct Hub {
     tx: broadcast::Sender<EngineEvent>,
+    throttle: Mutex<Throttle>,
+    /// Events handed to `emit` since the start (the Resource use line shows the rate).
+    emitted: std::sync::atomic::AtomicU64,
+    /// Events actually sent to the UI.
+    sent: std::sync::atomic::AtomicU64,
+    /// The last reading of the two counters, for the per-second rates.
+    rate_mark: Mutex<(std::time::Instant, u64, u64)>,
     hist: Mutex<History>,
     logger: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     commands: Mutex<Option<Arc<dyn Fn(&str) -> String + Send + Sync>>>,
@@ -46,7 +66,7 @@ pub struct Hub {
 impl Hub {
     pub fn new() -> Arc<Hub> {
         let (tx, _) = broadcast::channel(4096);
-        Arc::new(Hub { tx, hist: Mutex::new(History::default()), logger: Mutex::new(None), commands: Mutex::new(None), ext_commands: Mutex::new(None) })
+        Arc::new(Hub { tx, throttle: Mutex::new(Throttle { last: HashMap::new(), held: HashMap::new(), equity: HashMap::new(), pulses: (std::time::Instant::now(), 0) }), emitted: Default::default(), sent: Default::default(), rate_mark: Mutex::new((std::time::Instant::now(), 0, 0)), hist: Mutex::new(History::default()), logger: Mutex::new(None), commands: Mutex::new(None), ext_commands: Mutex::new(None) })
     }
 
     pub fn set_logger(&self, f: Arc<dyn Fn(&str) + Send + Sync>) {
@@ -121,7 +141,98 @@ impl Hub {
                 }
             }
         }
+        self.emitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.send_throttled(e);
+    }
+
+    /// The kind of an event that only its newest copy matters for, or None.
+    fn latest_kind(e: &EngineEvent) -> Option<&'static str> {
+        Some(match e {
+            EngineEvent::Stats { .. } => "stats",
+            EngineEvent::Curriculum(_) => "curriculum",
+            EngineEvent::Lanes(_) => "lanes",
+            EngineEvent::FeedHealth(_) => "feed",
+            EngineEvent::Funnel(_) => "funnel",
+            EngineEvent::XMonitor(_) => "xmon",
+            EngineEvent::Market(_) => "market",
+            EngineEvent::Flow(_) => "flow",
+            _ => return None,
+        })
+    }
+
+    fn broadcast(&self, mut e: EngineEvent, th: &mut Throttle) {
+        // charts as deltas: a lane's equity line that did not change since the last one sent is left out (the UI keeps what it had)
+        if let EngineEvent::Stats { lanes, .. } = &mut e {
+            for l in lanes.iter_mut() {
+                if th.equity.get(&l.lane).map(|p| *p == l.equity).unwrap_or(false) {
+                    l.equity.clear();
+                    l.equity_same = true;
+                } else {
+                    th.equity.insert(l.lane.clone(), l.equity.clone());
+                }
+            }
+        }
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.tx.send(e);
+    }
+
+    fn send_throttled(&self, e: EngineEvent) {
+        let mut th = self.throttle.lock().unwrap();
+        if let EngineEvent::Pulse { .. } = &e {
+            // a pulse is an animation: past the per-second budget it is dropped
+            if th.pulses.0.elapsed().as_millis() >= 1000 {
+                th.pulses = (std::time::Instant::now(), 0);
+            }
+            th.pulses.1 += 1;
+            if th.pulses.1 > MAX_PULSES_PER_SEC {
+                return;
+            }
+            drop(th);
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.tx.send(e);
+            return;
+        }
+        let Some(kind) = Self::latest_kind(&e) else {
+            drop(th);
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.tx.send(e);
+            return;
+        };
+        let due = th.last.get(kind).map(|t| t.elapsed().as_millis() >= MIN_GAP_MS).unwrap_or(true);
+        if due {
+            th.last.insert(kind, std::time::Instant::now());
+            th.held.remove(kind);
+            self.broadcast(e, &mut th);
+        } else {
+            th.held.insert(kind, e); // coalesced: only the newest is kept and goes out at the next flush
+        }
+    }
+
+    /// Send the held-back newest events whose second is up (called every second by the trader's ticker).
+    pub fn flush_due(&self) {
+        let mut th = self.throttle.lock().unwrap();
+        let due: Vec<&'static str> = th.held.keys().copied().filter(|k| th.last.get(k).map(|t| t.elapsed().as_millis() >= MIN_GAP_MS).unwrap_or(true)).collect();
+        for k in due {
+            if let Some(e) = th.held.remove(k) {
+                th.last.insert(k, std::time::Instant::now());
+                self.broadcast(e, &mut th);
+            }
+        }
+    }
+
+    /// Events per second (handed to the hub, sent to the UI) since the previous call.
+    pub fn rates(&self) -> (f64, f64) {
+        let (e, s) = self.counts();
+        let mut m = self.rate_mark.lock().unwrap();
+        let dt = m.0.elapsed().as_secs_f64().max(0.001);
+        let out = ((e - m.1) as f64 / dt, (s - m.2) as f64 / dt);
+        *m = (std::time::Instant::now(), e, s);
+        out
+    }
+
+    /// (events handed to the hub, events sent to the UI) since the start.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.emitted.load(std::sync::atomic::Ordering::Relaxed), self.sent.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {

@@ -288,7 +288,11 @@ impl Trader {
 
     /// A structure lane's levels for its next entry on this coin (set just before `try_enter`).
     pub fn set_plan(&self, style: &str, mint: &str, plan: crate::position::Plan) {
-        self.plans.lock().unwrap().insert((style.to_string(), mint.to_string()), plan);
+        let mut g = self.plans.lock().unwrap();
+        if g.len() >= 500 {
+            g.clear(); // a plan is used within seconds of being set: anything still here is stale
+        }
+        g.insert((style.to_string(), mint.to_string()), plan);
     }
 
     fn take_plan(&self, style: &str, mint: &str) -> Option<crate::position::Plan> {
@@ -794,7 +798,17 @@ impl Trader {
     }
 
     pub fn on_migration(&self, mint: &str) {
-        self.migrated.lock().unwrap().insert(mint.to_string());
+        {
+            let mut g = self.migrated.lock().unwrap();
+            if g.len() >= 5000 {
+                // a migrated coin is long gone from the feed by now: drop half of the oldest-known (arbitrary order, bounded memory)
+                let drop: Vec<String> = g.iter().take(2500).cloned().collect();
+                for k in drop {
+                    g.remove(&k);
+                }
+            }
+            g.insert(mint.to_string());
+        }
     }
 
     /// Latest curve state: newest trade event, or the RPC poll when that is newer. None until something is known.
@@ -826,7 +840,17 @@ impl Trader {
                         return;
                     }
                 }
-                self.polled.lock().unwrap().insert(mint.to_string(), (c, now_ms(), complete));
+                {
+                    let mut g = self.polled.lock().unwrap();
+                    if g.len() >= 2000 {
+                        let now = now_ms();
+                        g.retain(|_, v| now - v.1 < 600_000);
+                        if g.len() >= 2000 {
+                            g.clear();
+                        }
+                    }
+                    g.insert(mint.to_string(), (c, now_ms(), complete));
+                }
                 if complete {
                     self.on_migration(mint);
                 }
@@ -1423,10 +1447,7 @@ impl Trader {
     // ------------------------------------------------------------ UI snapshots
 
     fn ticks(&self, mint: &str) -> Vec<[f64; 2]> {
-        let mut t = self.feed.store.snapshot(mint);
-        t.sort_by_key(|x| (x.slot, x.recv_ms));
-        let skip = t.len().saturating_sub(900);
-        t.iter().skip(skip).filter(|x| x.price() > 0.0).map(|x| [x.recv_ms as f64, x.price()]).collect()
+        self.feed.store.price_ticks(mint, 900)
     }
 
     fn view_of(&self, p: &Position, cur_price: f64, pnl_sol: f64, ticks: Vec<[f64; 2]>) -> PositionView {
@@ -1478,9 +1499,12 @@ impl Trader {
         let mut v = vec![];
         for l in &self.lanes {
             let live: Vec<Position> = l.live.lock().unwrap().values().filter(|p| p.state != PosState::Buying).cloned().collect();
+            let learning = self.is_learning_lane(&l.style);
             for p in live {
                 let (pnl, px) = self.open_pnl(&p);
-                v.push(self.view_of(&p, px, pnl, self.ticks(&p.mint)));
+                // learning trades are many and small: no price chart for them (the card counts them instead)
+                let ticks = if learning { vec![] } else { self.ticks(&p.mint) };
+                v.push(self.view_of(&p, px, pnl, ticks));
             }
             v.extend(l.recent.lock().unwrap().iter().cloned());
         }
@@ -1648,6 +1672,7 @@ impl Trader {
                     _ = iv.tick() => {}
                 }
                 me.sync_kill();
+                me.hub.flush_due();
                 me.hub.emit(me.positions_event());
                 me.hub.emit(EngineEvent::Kill(me.kill_state()));
                 if n % 2 == 0 {

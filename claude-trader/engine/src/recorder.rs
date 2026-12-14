@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex};
 
 const FLUSH_LINES: usize = 400;
 
+/// Lines held in memory at most between two writes.
+const MAX_BUFFERED_LINES: usize = 100_000;
+
 pub struct Recorder {
     dir: PathBuf,
     cfg: Mutex<RecorderCfg>,
@@ -55,6 +58,11 @@ impl Recorder {
         }
         let n = {
             let mut b = self.buf.lock().unwrap();
+            if b.len() >= MAX_BUFFERED_LINES {
+                // the writer is not keeping up (a full or slow disk): the oldest half is dropped so memory stays bounded
+                let half = b.len() / 2;
+                b.drain(..half);
+            }
             b.push((ms, v.to_string()));
             b.len()
         };

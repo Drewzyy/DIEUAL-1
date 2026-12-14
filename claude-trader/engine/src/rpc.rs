@@ -371,14 +371,15 @@ impl GlobalFees {
 #[derive(Default)]
 struct Book {
     trades: Vec<Trade>,
-    seen: HashSet<String>,
+    /// Hashes of the dedup keys (8 bytes each: the keys were 100+ character strings).
+    seen: HashSet<u64>,
     life: crate::lifecycle::CoinLife,
     /// Something wants this coin kept (a watch, an open position): never evicted while held.
     held: bool,
 }
 
-fn dedup_key(t: &Trade) -> String {
-    format!("{}:{}:{}", t.signature, t.user, t.is_buy)
+fn dedup_key(t: &Trade) -> u64 {
+    crate::lifecycle::hash_str(&format!("{}:{}:{}", t.signature, t.user, t.is_buy))
 }
 
 /// A coin's lifecycle numbers (cheap to copy).
@@ -455,6 +456,16 @@ impl TradeStore {
             }
         }
     }
+    /// The last `n` (time, price) points of a coin in slot order, copied without cloning any trade (the chart on open positions).
+    pub fn price_ticks(&self, mint: &str, n: usize) -> Vec<[f64; 2]> {
+        let g = self.inner.lock().unwrap();
+        let Some(b) = g.get(mint) else { return vec![] };
+        let from = b.trades.len().saturating_sub(n + n / 4);
+        let mut v: Vec<(u64, i64, f64)> = b.trades[from..].iter().map(|t| (t.slot, t.recv_ms, t.price())).filter(|x| x.2 > 0.0).collect();
+        v.sort_by_key(|x| (x.0, x.1));
+        let skip = v.len().saturating_sub(n);
+        v.into_iter().skip(skip).map(|x| [x.1 as f64, x.2]).collect()
+    }
     /// Signatures already stored for a mint (backfill skips these).
     pub fn known_signatures(&self, mint: &str) -> HashSet<String> {
         self.inner.lock().unwrap().get(mint).map(|e| e.trades.iter().map(|t| t.signature.clone()).collect()).unwrap_or_default()
@@ -525,7 +536,38 @@ impl TradeStore {
                 g.remove(&m);
             }
         }
+        // the total number of stored trades is bounded too: the longest-silent coins go first, then the oldest trades of the busiest ones
+        let total: usize = g.values().map(|b| b.trades.len()).sum();
+        if total > crate::lifecycle::MAX_TOTAL_TRADES {
+            let mut over = total - crate::lifecycle::MAX_TOTAL_TRADES;
+            let mut by_age: Vec<(i64, String)> = g.iter().filter(|(_, b)| !b.held).map(|(m, b)| (b.life.last_ms, m.clone())).collect();
+            by_age.sort();
+            for (_, m) in by_age {
+                if over == 0 {
+                    break;
+                }
+                if let Some(b) = g.remove(&m) {
+                    over = over.saturating_sub(b.trades.len());
+                }
+            }
+            if over > 0 {
+                // still over (coins nobody lets go of): keep the newest 1500 trades of each big coin
+                for b in g.values_mut() {
+                    if b.trades.len() > 1500 {
+                        let drop = b.trades.len() - 1500;
+                        for old in b.trades.drain(..drop) {
+                            b.seen.remove(&dedup_key(&old));
+                        }
+                    }
+                }
+            }
+        }
         (before - g.len(), gone)
+    }
+
+    /// Stored trades across every coin (for the Resource use line and the load test).
+    pub fn total_trades(&self) -> usize {
+        self.inner.lock().unwrap().values().map(|b| b.trades.len()).sum()
     }
 
     /// How far a coin is under its peak price now (percent), without copying its trades. None when the coin is unknown.

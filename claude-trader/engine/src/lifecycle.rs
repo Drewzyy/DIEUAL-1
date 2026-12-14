@@ -15,13 +15,23 @@ pub const GRADUATED_LINGER_MS: i64 = 60_000;
 /// Trades kept per coin. Older ones are dropped first (the lanes look at the recent part; the peak and buyers stay in `CoinLife`).
 pub const MAX_TRADES_PER_COIN: usize = 4000;
 /// Coins kept at most. Over this, the coins that traded longest ago go first.
-pub const MAX_COINS: usize = 20_000;
+pub const MAX_COINS: usize = 8_000;
+/// Trades kept across ALL coins. Over this, the coins that traded longest ago go first, then the oldest trades of the busiest coins.
+pub const MAX_TOTAL_TRADES: usize = 250_000;
 /// Price points kept per coin (one per second at most).
 pub const PRICE_POINTS: usize = 600;
 /// Unique buyers counted per coin before the count stops growing (a bound on memory, far above any lane threshold).
 pub const MAX_BUYERS: usize = 5000;
 /// The longest net-flow window kept.
 pub const FLOW_WINDOW_MS: i64 = 5 * 60_000;
+
+/// A stable 64-bit hash of a string (for dedup sets that only need equality).
+pub fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CoinLife {
@@ -38,7 +48,8 @@ pub struct CoinLife {
     pub graduated: bool,
     /// (ms, price), one point per second at most, oldest first.
     pub prices: VecDeque<(i64, f64)>,
-    buyers: HashSet<String>,
+    /// Hashes of the buyers' addresses (8 bytes each instead of a 44 character string).
+    buyers: HashSet<u64>,
     /// (ms, +sol for a buy, -sol for a sell) within the last `FLOW_WINDOW_MS`.
     flow: VecDeque<(i64, f64)>,
     /// Bumped on every accepted trade: the lifecycle loop evaluates a coin only when this moved.
@@ -57,7 +68,7 @@ impl CoinLife {
         if t.is_buy {
             self.buys += 1;
             if self.buyers.len() < MAX_BUYERS {
-                self.buyers.insert(t.user.clone());
+                self.buyers.insert(hash_str(&t.user));
             }
         } else {
             self.sells += 1;

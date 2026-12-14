@@ -369,8 +369,10 @@ pub struct LaneStats {
     pub best_sol: f64,
     pub worst_sol: f64,
     pub trades_per_day: f64,
-    /// [exit ms, equity SOL] after each closed trade.
+    /// [exit ms, equity SOL] after each closed trade. Empty with `equity_same` set when it did not change since the last event sent.
     pub equity: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub equity_same: bool,
     pub fees_today: crate::curve::FeeBreakdown,
     pub fees_all: crate::curve::FeeBreakdown,
     /// Token-account rent out of the wallet for open positions (returned when each account closes).
