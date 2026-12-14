@@ -136,7 +136,7 @@ jobs:
   build-mac:
     # macOS, one universal app (Apple chip and Intel). Not signed with an Apple developer ID and not notarized:
     # the first open needs right-click > Open. The in-app updater still works, it uses Tauri's own signature.
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     defaults:
       run:
         working-directory: claude-trader/app
