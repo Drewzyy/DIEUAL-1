@@ -161,6 +161,9 @@
   onPage();
   // these sites change the address without reloading the page
   setInterval(() => {
-    if (location.href !== href) onPage();
+    if (!document.hidden && location.href !== href) onPage(); // a background tab is checked when it is shown again
   }, 1500);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && location.href !== href) onPage();
+  });
 })();

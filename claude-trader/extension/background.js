@@ -3,7 +3,7 @@
 // It never holds a key or secret: just a pairing token. It cannot buy or sell. It can run a scam check and press the kill switch.
 import { DEFAULT_PREFS, emptyState, applyEvent, resetPrimed, badgeFor, diffNotifications, closedMints, heldMints, dexUrl } from "./lib/core.js";
 import { createXRunner } from "./xrunner.js";
-import { requiredPages, findTab, planOpen, checklist, reloadAllowed, requiredNow } from "./lib/pages.js";
+import { requiredPages, findTab, planOpen, checklist, reloadAllowed, requiredNow, urlMatches } from "./lib/pages.js";
 import { createTabKeeper, tabRules } from "./lib/tabkeeper.js";
 import { DEFAULT_PACE, DEFAULT_FOLLOW } from "./lib/xpace.js";
 
@@ -372,7 +372,7 @@ const xRunner = createXRunner({
   },
 });
 xRunner.tick("worker start");
-setInterval(() => xRunner.tick("interval"), 20_000); // while the worker is awake; the alarm below wakes it when it is not
+// no separate timer: the 30 s "xrunner" alarm below ticks it, awake or not (one wake-up less every 20 s)
 chrome.tabs.onRemoved.addListener((id) => {
   quiet(
     store.session.get("xTab").then((r) => (r && r.xTab === id ? store.session.remove("xTab") : null)),
@@ -513,8 +513,12 @@ function pagesSoon() {
   pagesTimer = setTimeout(() => ensurePages({ openMissing: false }), 1500);
 }
 chrome.tabs.onRemoved.addListener(pagesSoon);
-chrome.tabs.onUpdated.addListener((id, info) => {
-  if (info.url || info.status === "complete") pagesSoon();
+chrome.tabs.onUpdated.addListener((id, info, tab) => {
+  // every navigation of every tab in the browser lands here: only a page the bot needs, or a tab the bot opened, is worth a check
+  if (state.conn !== "connected" || !(info.url || info.status === "complete")) return;
+  const url = info.url || (tab && tab.url) || "";
+  if (neededPages().some((p) => p.patterns.some((pt) => urlMatches(url, pt)))) return pagesSoon();
+  keeper.has(id).then((ours) => ours && pagesSoon(), () => {});
 });
 
 function tabsOnSettings() {

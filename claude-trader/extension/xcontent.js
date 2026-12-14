@@ -12,12 +12,13 @@
   var job = null; // { id, kind, key, focalId, ownerRestId }
   var queue = [];
   var probeTimer = null;
+  var probeStop = null;
 
   function send(msg) {
     try {
       chrome.runtime.sendMessage(msg, function (r) {
-        void chrome.runtime.lastError;
-        if (r && r.done) stopProbe();
+        // the worker is gone (reloaded, no answer) or the job is finished: stop asking
+        if (chrome.runtime.lastError || (r && r.done)) stopProbe();
       });
     } catch (e) {
       /* the extension was reloaded: this page is stale */
@@ -64,6 +65,7 @@
   }
   function stopProbe() {
     clearInterval(probeTimer);
+    clearTimeout(probeStop);
     probeTimer = null;
   }
 
@@ -74,6 +76,8 @@
     queue = [];
     q.forEach(handle);
     if (!probeTimer) probeTimer = setInterval(probe, 2500);
+    clearTimeout(probeStop);
+    probeStop = setTimeout(stopProbe, 30000); // a job lasts 28 s at most: never keep asking longer
     setTimeout(probe, 1200);
   }
 
