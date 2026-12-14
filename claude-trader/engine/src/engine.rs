@@ -1405,6 +1405,27 @@ fn life_count(ctx: &Ctx) -> usize {
     ctx.life.lock().unwrap().len()
 }
 
+/// Does this coin need an evaluation now? The same conditions `life_eval` uses to return early, so skipping a coin changes nothing.
+fn life_due(ctx: &Ctx, c: &LifeCoin, version: u64, now: i64) -> bool {
+    if now >= c.until || matches!(c.shield, ShieldVerdict::Blocked(_)) {
+        return true; // it leaves the book
+    }
+    let age = now - c.t0;
+    let explorer_due = !c.explore_done && age >= c.explore_at;
+    if matches!(c.shield, ShieldVerdict::Soft(..) | ShieldVerdict::SoftA(_)) {
+        return explorer_due || c.explore_done; // only the explorer looks at it
+    }
+    if explorer_due || version != c.seen_version {
+        return true;
+    }
+    if age % 15_000 < 1000 {
+        return true; // the idle check
+    }
+    let st = &ctx.cfg.strategies;
+    let at = c.t0 + age.div_euclid(1000) * 1000;
+    st.styles().iter().any(|s| crate::strategies::is_special_time(s, st, c.t0, at))
+}
+
 /// The lifecycle loop: once a second every coin in the book is evaluated by every strategy lane, but only when a new trade arrived
 /// (or at a lane's special moment), exactly like the Strategy Lab replay. Dead or graduated coins are evicted from the trade store.
 async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
@@ -1416,7 +1437,12 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
             _ = tick.tick() => {}
         }
         let now = now_ms();
-        let mints: Vec<String> = ctx.life.lock().unwrap().keys().cloned().collect();
+        // only the coins that have something to do this second are taken out of the book and evaluated (a new trade, a special moment,
+        // the idle check, the explorer's moment, the end of the watch): at thousands of coins a second this is the CPU that matters
+        let mints: Vec<String> = {
+            let g = ctx.life.lock().unwrap();
+            g.iter().filter(|(m, c)| life_due(&ctx, c, ctx.trader.feed.store.life_version(m).unwrap_or(0), now)).map(|(m, _)| m.clone()).collect()
+        };
         for m in mints {
             life_tick(&ctx, &m, now).await;
         }

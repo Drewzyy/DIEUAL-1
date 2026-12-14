@@ -508,6 +508,10 @@ impl TradeStore {
         let l = &g.get(mint)?.life;
         Some(LifeLight { trades: l.trades, buys: l.buys, sells: l.sells, first_ms: l.first_ms, last_ms: l.last_ms, last_price: l.last_price, peak_price: l.peak_price, real_sol: l.real_sol, graduated: l.graduated, version: l.version, unique_buyers: l.unique_buyers(), flow60: l.net_flow(now, 60), flow300: l.net_flow(now, 300) })
     }
+    /// Version counter of one coin (moves on every accepted trade). None when the coin is not stored.
+    pub fn life_version(&self, mint: &str) -> Option<u64> {
+        self.inner.lock().unwrap().get(mint).map(|b| b.life.version)
+    }
     /// (mint, version) of every coin, for the lifecycle loop to see which coins moved.
     pub fn versions(&self) -> Vec<(String, u64)> {
         self.inner.lock().unwrap().iter().map(|(m, b)| (m.clone(), b.life.version)).collect()

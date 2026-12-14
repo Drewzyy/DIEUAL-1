@@ -13,6 +13,7 @@ import { ExploreSettings, AllocatorSettings } from "./Allocator";
 import { LabSettings, TraderPresets } from "./Lab";
 import { RulesSettings } from "./Learning";
 import { XMonitorSettings } from "./XMonitor";
+import { LearningModeAdvanced } from "./LearningStage";
 
 // ------------------------------------------------------------------ reset to recommended
 
@@ -238,6 +239,7 @@ export default function AdvancedSettings({ config, engine, onConfig, open, toggl
           <RowGroup keys={["learning", "marketMode"]} rows={rows} />
           <div className="acc-pad" data-anchor="allocator"><AllocatorSettings engine={engine} /></div>
           <div className="acc-pad" data-anchor="explore"><ExploreSettings engine={engine} hideTarget /></div>
+          <div className="acc-pad"><p className="acc-blurb"><b>Learning mode.</b> Starts loose to learn fast, then gets pickier as it learns. Paper only.</p><LearningModeAdvanced engine={engine} /></div>
           <div data-anchor="rules"><RulesSettings engine={engine} /></div>
         </>
       ))}

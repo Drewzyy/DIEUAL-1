@@ -21,7 +21,8 @@ export function ReplayTag({ on }: { on: boolean }) {
 const isOpen = (p: PositionView) => p.state !== "CLOSED";
 
 export function OpenPositions({ engine, config }: { engine: EngineState; config: Config }) {
-  const open = engine.positions.filter(isOpen);
+  // learning trades (the explorer lane) are many and tiny: they are counted on the Learning stage card, not listed here
+  const open = engine.positions.filter((p) => isOpen(p) && p.lane !== "explorer");
   return (
     <section className="card">
       <h3>Open positions <span className="hint">{open.length} of {config.risk.maxOpenPositions}</span></h3>
@@ -53,7 +54,7 @@ export function OpenPositions({ engine, config }: { engine: EngineState; config:
 
 export function PositionChart({ engine }: { engine: EngineState }) {
   const [pick, setPick] = useState<number | null>(null);
-  const list = engine.positions;
+  const list = engine.positions.filter((p) => p.lane !== "explorer");
   const sel = list.find((p) => p.id === pick) ?? list.find(isOpen) ?? list[0];
   const body = useMemo(() => (sel ? <PriceChart p={sel} /> : null), [sel]);
   return (

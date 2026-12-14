@@ -53,6 +53,7 @@ export type EngineEvent =
   | { type: "stats"; ts: number; balanceSol: number; bankrollSol: number; solUsd: number; replay: boolean; totalPnlTodaySol?: number; totalPnlSol?: number; tradesTodayAll?: number; openAll?: number; buysTodayAll?: number; sellsTodayAll?: number; unrealizedSol?: number; lanes: LaneStats[] }
   | ({ type: "kill" } & KillState)
   | ({ type: "learning" } & LearningSnapshot)
+  | ({ type: "curriculum" } & CurriculumView)
   | { type: "links"; mint: string; website: string; twitter: string; telegram: string }
   | { type: "skipped"; executor: string; checks: { name: string; why: string }[] }
   | ({ type: "extension"; ts: number } & ExtensionStatus)
@@ -603,6 +604,8 @@ export interface FeeBreakdown {
 
 export interface LaneStats {
   lane: string;
+  /** The equity line did not change since the last event: keep the one you have. */
+  equitySame?: boolean;
   trades: number;
   wins: number;
   losses: number;
@@ -1146,3 +1149,40 @@ export interface SweepResult {
   note: string;
   builtMs: number;
 }
+
+// ---------------------------------------------------------------- learning mode (paper curriculum)
+
+export interface CurriculumFeature { label: string; up: boolean; text: string; strength: number }
+export interface CurriculumChange { id: number; ts: number; kind: string; before: number; after: number; why: string; status: string }
+export interface CurriculumDay { day: string; learning: number; main: number }
+export interface CurriculumRefit { ts: number; rows: number; train: number; holdout: number; auc: number | null; baseWinPct: number; holdoutMeanPct: number; gainNowPct: number | null; gainNowLowPct: number | null; gainNextPct: number | null; gainNextLowPct: number | null; decision: string; text: string }
+export interface CurriculumSettings { startStrictness: number; refitEvery: number; looseFactor: number; capPerHour: number; looseBounds: string; explorerSizeSol: number }
+
+/** The "Learning stage" card (paper only). */
+export interface CurriculumView {
+  ts: number;
+  enabled: boolean;
+  active: boolean;
+  strictness: number;
+  startStrictness: number;
+  tradesCollected: number;
+  tradesToday: number;
+  capPerHour: number;
+  lastHour: number;
+  explorerPnlSol: number;
+  explorerWinPct: number;
+  modelN: number;
+  auc: number | null;
+  filterOn: boolean;
+  refits: number;
+  nextRefitIn: number;
+  top: CurriculumFeature[];
+  nextStep: string;
+  lastRefit: CurriculumRefit | null;
+  perDay: CurriculumDay[];
+  changes: CurriculumChange[];
+  settings: CurriculumSettings;
+  demo: boolean;
+}
+
+export interface ResourceUse { ramMb: number; dbMb: number; eventsPerSec: number; sentPerSec: number; coinsTracked: number; tradesStored: number; lifeCoins: number; line: string }

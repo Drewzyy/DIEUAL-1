@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { source } from "./source";
-import type { FlowView, LabView, LanesView, InsightsView, MarketView, ExtensionStatus, XMonitorView, FeedHealth, Funnel, LearningSnapshot, SourceLinks, KillState, ActivityItem, AgentId, AgentState, EngineEvent, LatestVerdict, PositionView, Pulse, ShieldSummary, StatsState, WatchRow } from "./types";
+import type { CurriculumView, FlowView, LabView, LanesView, InsightsView, MarketView, ExtensionStatus, XMonitorView, FeedHealth, Funnel, LearningSnapshot, SourceLinks, KillState, ActivityItem, AgentId, AgentState, EngineEvent, LatestVerdict, PositionView, Pulse, ShieldSummary, StatsState, WatchRow } from "./types";
 
 export interface EngineState {
   agents: Record<string, AgentState>;
@@ -39,11 +39,13 @@ export interface EngineState {
   /** Launch metadata boost, deployer reputation, block-0 fee impact and the post-grad-boost lane (SPEC 6g). */
   insights: InsightsView | null;
   flow: FlowView | null;
+  /** Learning mode: the "Learning stage" card. */
+  curriculum: CurriculumView | null;
   /** True once real engine events (not the browser mock) have arrived. */
   live: boolean;
 }
 
-const initial: EngineState = { agents: {}, activity: [], decisions: {}, pulses: [], watchlist: [], shield: null, verdicts: [], positions: [], stats: null, kill: null, learning: null, links: {}, skipped: null, extension: null, feed: null, funnel: null, lab: null, lanes: null, xmon: null, market: null, insights: null, flow: null, live: false };
+const initial: EngineState = { agents: {}, activity: [], decisions: {}, pulses: [], watchlist: [], shield: null, verdicts: [], positions: [], stats: null, kill: null, learning: null, links: {}, skipped: null, extension: null, feed: null, funnel: null, lab: null, lanes: null, xmon: null, market: null, insights: null, flow: null, curriculum: null, live: false };
 const WATCH_MAX = 300;
 const FLUSH_MS = 300; // UI updates throttled to about 3 per second
 
@@ -82,6 +84,7 @@ export function useEngine(): EngineState {
           market: prev.market,
           insights: prev.insights,
           flow: prev.flow,
+          curriculum: prev.curriculum,
           live: prev.live,
         };
         let watch: Map<string, WatchRow> | null = null;
@@ -126,12 +129,17 @@ export function useEngine(): EngineState {
           } else if (e.type === "positions") {
             next.positions = e.positions;
           } else if (e.type === "stats") {
-            next.stats = { balanceSol: e.balanceSol, bankrollSol: e.bankrollSol, solUsd: e.solUsd, replay: e.replay, totalPnlTodaySol: e.totalPnlTodaySol, totalPnlSol: e.totalPnlSol, tradesTodayAll: e.tradesTodayAll, openAll: e.openAll, buysTodayAll: e.buysTodayAll, sellsTodayAll: e.sellsTodayAll, unrealizedSol: e.unrealizedSol, lanes: e.lanes };
+            // charts as deltas: a lane whose equity line did not change comes without it, so the one we hold stays
+            const lanes = e.lanes.map((l) => (l.equitySame ? { ...l, equity: prev.stats?.lanes.find((p) => p.lane === l.lane)?.equity ?? [] } : l));
+            next.stats = { balanceSol: e.balanceSol, bankrollSol: e.bankrollSol, solUsd: e.solUsd, replay: e.replay, totalPnlTodaySol: e.totalPnlTodaySol, totalPnlSol: e.totalPnlSol, tradesTodayAll: e.tradesTodayAll, openAll: e.openAll, buysTodayAll: e.buysTodayAll, sellsTodayAll: e.sellsTodayAll, unrealizedSol: e.unrealizedSol, lanes };
           } else if (e.type === "kill") {
             next.kill = e;
           } else if (e.type === "learning") {
             const { type: _t, ...snap } = e;
             next.learning = snap as LearningSnapshot;
+          } else if (e.type === "curriculum") {
+            const { type: _c, ...cv } = e;
+            next.curriculum = cv as CurriculumView;
           } else if (e.type === "links") {
             const keys = Object.keys(next.links);
             next.links = { ...(keys.length > 600 ? {} : next.links), [e.mint]: { website: e.website, twitter: e.twitter, telegram: e.telegram } };

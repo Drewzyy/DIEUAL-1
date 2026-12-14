@@ -413,6 +413,14 @@ User decision: no copying of wallets or trades. Research (SPEC 6g item 7: arXiv 
 - **Soft goal.** "Target trades per day" (default 30, all lanes) is read by the exploration budget and the allocator: below half the goal an exploring lane may use all its open slots, and its floor weight rises up to 4 times (at most 25%). The hard limits (30 trades a day per lane, the fee gate, all risk gates, the live gate) do not read it.
 - **Exploration floor check.** 5% of a 0.1 SOL lane is under the smallest size that passes the fee gate (0.053 SOL), so the allocator already trades that minimum viable size; a test runs the risk gates (fee gate and break-even) at that size for every steered lane. The floor was not starving lanes through the fee gate.
 
+### 6i. Learning mode: explorer lane, strictness dial, online model (added 2026-12-03), PAPER ONLY
+
+Config `learningMode` (see `config.json`): `enabled`, `startStrictness` 0.3, `minStrictness`, `step` 0.05, `refitEvery` 100, `minSamples` 150, `holdoutPct` 25, `bootstrapResamples`, `looseFactor` 0.6, `looseBounds` (gate key to value at strictness 0), `retentionDays` 14, `maxSampleRows`, and `explorer` (`capPerHour` 12, `sizeSol` 0.1, entry window 60 to 600 s, 1 trade a minute, take half at +50%, trail 20%, stop -25%, 600 s, `maxOpen` 10, `holderSamplePct` 10). Paper only: in live mode the explorer is off and the dial is 1.0.
+- The explorer buys a coin that passes the HARD checks only (mint and freeze authority, token extensions, RugCheck rugged or danger, blacklisted creator, creator record, mayhem, non-SOL, bundle burst or supply, launch group grades, unreadable mint account). Coins blocked only by soft rules are visible to the explorer alone. No other lane may enter them.
+- The dial moves only the soft entry gates already on each lane's own learning whitelist. Scam Shield, size, fees, loss limits and exits are never touched.
+- Every closed trade of every lane updates an online logistic regression in O(1) memory. Every `refitEvery` closed trades the stored rows are streamed from SQLite and judged on a time-ordered holdout. The dial rises one step only when the lower end of the 95% bootstrap range of the expectancy gain is above 0, and falls when the filter hurts or the market is Cold. Every change is logged with an undo.
+- State survives restarts in SQLite (kilobytes). Rows older than `retentionDays` and rows over `maxSampleRows` are pruned.
+
 ### 7d. Graded Scam Shield signals from traders' rules (added 2026-11-29)
 
 `signals.rs`, `filters.signals`. Measured on EVERY coin that reaches the end of the watch and logged as one `signals` decision row (JSON with each value, flag and block); a lane's entry re-checks them in the shared veto. They are the traders' stated rules (sourced claims, not verified results); every threshold is in config with an i text crediting the source.

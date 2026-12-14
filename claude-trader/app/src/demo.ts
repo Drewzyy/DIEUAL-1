@@ -1,4 +1,4 @@
-import type { ChangeRow, EngineEvent, JournalRow, LearningSnapshot, PageStatus, UpdateCheck, XMonitorView, FollowView, FollowAccount, FollowSignal, FlowView, LaneFlow } from "./types";
+import type { ChangeRow, EngineEvent, JournalRow, LearningSnapshot, PageStatus, UpdateCheck, XMonitorView, FollowView, FollowAccount, FollowSignal, FlowView, LaneFlow, CurriculumView } from "./types";
 import { demoPositions } from "./chartDemo";
 
 /**
@@ -172,6 +172,29 @@ export function demoFollow(): FollowView {
   };
 }
 
+/** DEMO learning stage. Every number is made up. */
+export function demoCurriculum(): CurriculumView {
+  const learn = [0, 0, 41, 118, 176, 214, 238, 251, 263, 270, 262, 281, 276, 284];
+  return {
+    ts: NOW, enabled: true, active: true, strictness: 0.45, startStrictness: 0.3, tradesCollected: 2474, tradesToday: 211, capPerHour: 12, lastHour: 9, explorerPnlSol: -1.284, explorerWinPct: 41,
+    modelN: 2474, auc: 0.63, filterOn: true, refits: 18, nextRefitIn: 74,
+    top: [
+      { label: "buyers while watched", up: true, strength: 0.9, text: "Trades with higher buyers while watched win more often: about 47% above 14, 33% below." },
+      { label: "trading speed", up: true, strength: 0.7, text: "Trades with higher trading speed win more often: about 45% above 6, 35% below." },
+      { label: "biggest holder share", up: false, strength: 0.6, text: "Trades with higher biggest holder share win less often: about 31% above 9%, 44% below." },
+    ],
+    nextStep: "The next check of the model comes after 74 more closed trades.",
+    lastRefit: { ts: NOW - 3_600_000, rows: 2400, train: 1800, holdout: 600, auc: 0.63, baseWinPct: 39.5, holdoutMeanPct: -3.1, gainNowPct: 1.9, gainNowLowPct: 0.4, gainNextPct: 2.3, gainNextLowPct: 0.6, decision: "tighten", text: "Refit on 2400 stored trades (1800 to train, 600 newest held out). Holdout AUC 0.63. Win rate 40%. On 600 newer coins the model never saw, filtering at strictness 0.45 improved the average return by +2.3 points (95% range starts at +0.6), so the dial tightens one step." },
+    perDay: learn.map((n, i) => ({ day: `Day ${i + 1}`, learning: n, main: i % 5 === 0 ? 1 : 0 })),
+    changes: [
+      { id: 3, ts: NOW - 3_600_000, kind: "strictness", before: 0.4, after: 0.45, why: "The holdout shows filtering helps, so the dial tightens one step.", status: "applied" },
+      { id: 2, ts: NOW - 9 * 3_600_000, kind: "strictness", before: 0.35, after: 0.4, why: "The holdout shows filtering helps, so the dial tightens one step.", status: "applied" },
+    ],
+    settings: { startStrictness: 0.3, refitEvery: 100, looseFactor: 0.6, capPerHour: 12, looseBounds: "", explorerSizeSol: 0.1 },
+    demo: true,
+  };
+}
+
 /** DEMO trades per day and why no trade. Every number is made up. */
 export function demoFlow(): FlowView {
   const l = (lane: string, name: string, o: Partial<LaneFlow>): LaneFlow => ({ lane, name, on: true, offReason: "", trades24h: 0, trades6h: 0, lastTradeMs: 0, turnedDown: 0, blockers: [], explore: [], ...o });
@@ -240,6 +263,7 @@ export function demoEvents(): EngineEvent[] {
   ev.push({ type: "positions", ts: NOW, positions: demoPositions(NOW) });
   ev.push({ type: "x-monitor", ...demoXmon() });
   ev.push({ type: "flow", ...demoFlow() });
+  ev.push({ type: "curriculum", ...demoCurriculum() });
   ev.push({ type: "status", agent: "x-monitor", color: "green", line: "Checked 34 accounts this hour, 2 rising" });
   ev.push({ type: "status", agent: "thesis-finder", color: "green", line: "1 narrative trending: Same post (3 coins)" });
   // ?nodata=1 shows the "no buy/sell data" warning, otherwise a healthy feed. Both are DEMO numbers.

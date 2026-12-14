@@ -35,9 +35,9 @@ pub const NAMES: [&str; NF] = [
 ];
 
 pub const LABELS: [&str; NF] = [
-    "the overall score", "buyers while watched", "buy trades", "sell trades", "the buy to sell ratio", "SOL in the curve", "the coin's age", "market cap", "curve progress", "trading speed", "net buying in the last minute", "net buying in the last 5 minutes",
-    "the price against the launch price", "the drop from the peak", "the biggest holder's share", "holder data being known", "the insiders' share", "blocking warning signals", "warning signals", "the X community score", "X data being known", "a hot market",
-    "a cold market", "the launch metadata boost", "a Telegram link", "the number of social links", "the starting market cap", "the creator's track record", "the creator's other launches", "a followed account naming the coin", "buyers over its life", "the heavy holder check",
+    "overall score", "buyers while watched", "buy trades", "sell trades", "buy to sell ratio", "SOL in the curve", "coin age", "market cap", "curve progress", "trading speed", "net buying in the last minute", "net buying in the last 5 minutes",
+    "price against the launch price", "drop from the peak", "biggest holder share", "holder data being known", "insider share", "blocking warning signals", "warning signals", "X community score", "X data being known", "a hot market",
+    "a cold market", "launch metadata boost", "a Telegram link", "number of social links", "starting market cap", "creator track record", "creator other launches", "a followed account naming the coin", "buyers over its life", "the heavy holder check",
 ];
 
 /// Extra numbers kept with a trade's entry features (the shared part of the compact feature vector). All cheap to measure.
@@ -474,7 +474,21 @@ pub struct CurriculumView {
     pub last_refit: Option<RefitReport>,
     pub per_day: Vec<DayView>,
     pub changes: Vec<ChangeView>,
+    /// The numbers Settings > Advanced shows and saves.
+    pub settings: SettingsView,
     pub demo: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsView {
+    pub start_strictness: f64,
+    pub refit_every: u32,
+    pub loose_factor: f64,
+    pub cap_per_hour: u32,
+    /// One `gate=value` per line.
+    pub loose_bounds: String,
+    pub explorer_size_sol: f64,
 }
 
 #[derive(Default)]
@@ -993,6 +1007,7 @@ impl Curriculum {
             last_refit: last,
             per_day,
             changes: self.changes(8),
+            settings: SettingsView { start_strictness: lm.start_strictness, refit_every: lm.refit_every, loose_factor: lm.loose_factor, cap_per_hour: lm.explorer.cap_per_hour, loose_bounds: lm.loose_bounds.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"), explorer_size_sol: lm.explorer.size_sol },
             demo: false,
         }
     }
@@ -1140,7 +1155,7 @@ pub fn top_features(m: &OnlineModel, k: usize) -> Vec<FeatureView> {
         let text = if is_flag {
             format!("Trades with {label} win {:.0}% of the time, against {:.0}% without.", if up { wh } else { wl } * 100.0, if up { wl } else { wh } * 100.0)
         } else {
-            format!("Higher {label} goes with {} trades: about {:.0}% win above {}, {:.0}% below.", if up { "better" } else { "worse" }, wh * 100.0, readable(NAMES[i], thr), wl * 100.0)
+            format!("Trades with higher {label} win {} often: about {:.0}% above {}, {:.0}% below.", if up { "more" } else { "less" }, wh * 100.0, readable(NAMES[i], thr), wl * 100.0)
         };
         out.push(FeatureView { label: label.to_string(), up, text, strength: m.w[i].abs() });
     }

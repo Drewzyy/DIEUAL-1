@@ -8,6 +8,7 @@ import Feed from "./Feed";
 import { Watchlist, ShieldCard, SettingsSummary } from "./Widgets";
 import { FeesCard, OpenPositions, PerformanceCard, PositionChart } from "./Trading";
 import { LearningCard } from "./Learning";
+import { LearningStageCard } from "./LearningStage";
 import { FunnelCard } from "./Health";
 import { LabCard } from "./Lab";
 import { ChampionCard } from "./Allocator";
@@ -50,6 +51,7 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
       case "positions": return <OpenPositions engine={engine} config={config} />;
       case "shield": return <ShieldCard engine={engine} />;
       case "chart": return <PositionChart engine={engine} />;
+      case "learningstage": return <LearningStageCard engine={engine} />;
       case "learning": return <LearningCard engine={engine} />;
       case "champion": return <ChampionCard engine={engine} openSettings={() => openSection("lab")} />;
       case "lab": return <LabCard engine={engine} openSettings={() => openSection("lab")} />;

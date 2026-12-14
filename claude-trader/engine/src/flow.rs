@@ -158,8 +158,8 @@ pub fn build(trader: &crate::trader::Trader, now: i64) -> FlowView {
     let blocks = blockers_by_lane(&trader.db.lane_block_rows(now - DAY_MS), &trader.db.momentum_gate_rows(now - DAY_MS));
     let mut lanes = vec![];
     for l in &trader.lanes {
-        if crate::learning::is_shadow(&l.style) || l.style == crate::learning::SHADOW_LANE {
-            continue;
+        if crate::learning::is_shadow(&l.style) || l.style == crate::learning::SHADOW_LANE || trader.is_learning_lane(&l.style) {
+            continue; // the learning lane is counted on its own card
         }
         let n24 = counts.iter().find(|c| c.0 == l.style).map(|c| c.1).unwrap_or(0);
         let n6 = recent.iter().find(|c| c.0 == l.style).map(|c| c.1).unwrap_or(0);

@@ -183,6 +183,17 @@ export function buildSteps(c: Config): Step[] {
       todo: "Read it now and then. With no closed trades it says so.",
     },
     {
+      id: "learningstage", title: "Learning stage: why it starts loose", target: ".card", card: "Learning stage",
+      what: [
+        "The bot makes very few trades on the real market, so it cannot learn from them. In paper mode, learning mode adds a small lane that takes many tiny pretend trades on coins that pass only the hard safety checks, and it loosens the picky entry rules of every lane a little.",
+        "Every closed trade teaches a small model which coin features tend to win. Every 100 trades it checks the model on newer trades it never saw. Only when that check shows a real improvement does it tighten the rules one step. It can loosen again if the market turns cold or the check shows the filter hurts.",
+        "Safety checks, trade size, fees and loss limits never change. Learning trades are shown on this card and are not part of your main profit and loss. Every change has an Undo button.",
+      ],
+      good: "Hundreds of learning trades a day, a strictness that creeps up slowly, and a model quality that says useful.",
+      bad: "Strictness jumping around, or a model quality of no better than a coin flip for days. That just means there is nothing to learn yet. Nothing real is at risk.",
+      todo: "Leave it on while you watch. Turn it off under Settings > Trading > Learning mode if you want every lane at its shipped settings.",
+    },
+    {
       id: "settings", title: "Settings and the i icons", target: ".nav", 
       what: [
         "Open Settings to see every rule as a number. Each row has an i icon.",

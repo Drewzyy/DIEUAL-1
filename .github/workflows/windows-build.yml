@@ -49,7 +49,7 @@ jobs:
         run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js tests/worker-errors.test.js
       - name: Test the app helper logic (extension chip, update messages, chart scale)
         shell: bash
-        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts
+        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts src/curriculumText.test.ts
       - name: Test the CI helper scripts
         shell: bash
         working-directory: claude-trader
@@ -171,7 +171,7 @@ jobs:
         run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js tests/worker-errors.test.js
       - name: Test the app helper logic
         shell: bash
-        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts
+        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts src/curriculumText.test.ts
       - name: Test the CI helper scripts
         shell: bash
         working-directory: claude-trader

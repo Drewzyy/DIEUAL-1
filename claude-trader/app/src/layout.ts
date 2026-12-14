@@ -18,6 +18,7 @@ export const WIDGETS: WidgetDef[] = [
   { id: "positions", label: "Open positions", span: "half" },
   { id: "shield", label: "Scam Shield", span: "half" },
   { id: "chart", label: "Position chart", span: "full" },
+  { id: "learningstage", label: "Learning stage", span: "full" },
   { id: "learning", label: "What it learned", span: "full" },
   { id: "champion", label: "Best strategy right now", span: "full" },
   { id: "lab", label: "Strategy Lab", span: "full" },

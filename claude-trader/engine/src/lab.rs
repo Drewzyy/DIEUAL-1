@@ -26,6 +26,7 @@ pub fn lane_label(style: &str) -> String {
         "momentum" => "Momentum (baseline)".into(),
         "dip-40pct" => "Dip variant".into(),
         "deep-sprint" => "Deep sprint".into(),
+        "explorer" => "Learning explorer (paper, not in the profit and loss)".into(),
         "grad-confirm" => "Graduation confirm".into(),
         "early-crowd" => "Early crowd".into(),
         "breakout" => "Breakout".into(),
@@ -626,7 +627,8 @@ pub fn lanes_view(trader: &crate::trader::Trader, now_ms: i64) -> LanesView {
     let rs = cfg.learning.bootstrap_resamples;
     let mut lanes = vec![];
     for l in &trader.lanes {
-        if l.style == crate::learning::SHADOW_LANE {
+        // the learning lane has its own card (hundreds of trades: a leaderboard with a bootstrap over all of them every 10 s would cost CPU)
+        if l.style == crate::learning::SHADOW_LANE || trader.is_learning_lane(&l.style) {
             continue;
         }
         let pts: Vec<Point> = trader.db.load_closed(&l.style, false).into_iter().filter(|p| p.size_sol > 0.0).map(|p| Point { ts: p.exit_ms.unwrap_or(p.entry_ms), pnl_sol: p.pnl_sol, ret: p.pnl_sol / p.size_sol }).collect();

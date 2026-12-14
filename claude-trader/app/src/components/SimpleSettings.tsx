@@ -10,6 +10,7 @@ import { About, Appearance, Connections, Info, StartupBrowser } from "./settings
 import Connectors from "./Connectors";
 import { FollowedSettings } from "./XMonitor";
 import { StorageSection } from "./Storage";
+import { LEARNING_MODE_HELP, LearningModeInfo, LearningModeSwitch } from "./LearningStage";
 
 export interface Jump {
   anchor: string;
@@ -201,6 +202,11 @@ export default function SimpleSettings({ config, engine, onConfig, replay, jump 
           <b className={killed ? "neg" : "pos"} data-testid="kill-status">{killed ? "On, trading stopped" : "Off"}</b>
         </Item>
         <Target config={config} engine={engine} />
+        {config.mode !== "live" && (
+          <Item anchor="learningmode" label="Learning mode" help={LEARNING_MODE_HELP} info={<LearningModeInfo />}>
+            <LearningModeSwitch engine={engine} />
+          </Item>
+        )}
       </Card>
 
       <Card title="Look and updates" anchor="looks">

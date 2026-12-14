@@ -29,7 +29,7 @@ export default function TopBar({ page, go, mode, bankroll, stats, kill, extensio
   const pnlToday = stats?.totalPnlTodaySol ?? main?.pnlToday ?? 0;
   const pnlTotal = stats?.totalPnlSol ?? main?.totalPnlSol ?? 0;
   const tradesToday = stats?.tradesTodayAll ?? main?.tradesToday ?? 0;
-  const perLane = (stats?.lanes ?? []).filter((l) => l.lane !== "shadow" && (l.trades > 0 || l.open > 0 || l.tradesToday > 0));
+  const perLane = (stats?.lanes ?? []).filter((l) => l.lane !== "shadow" && l.lane !== "explorer" && (l.trades > 0 || l.open > 0 || l.tradesToday > 0));
   const balance = stats?.balanceSol ?? bankroll;
   const solUsd = stats?.solUsd ?? DEMO_SOL_USD;
   const cls = (n: number) => (n < 0 ? "neg" : "pos");
