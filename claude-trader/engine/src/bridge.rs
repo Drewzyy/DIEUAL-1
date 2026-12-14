@@ -947,7 +947,7 @@ mod tests {
     #[test]
     fn there_is_still_no_buy_or_sell_request_and_the_x_requests_are_listed() {
         let src = include_str!("bridge.rs");
-        let body = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let body = &src[..src.find("mod tests {").unwrap()];
         for t in ["\"xnext\"", "\"xstatus\"", "\"xresult\"", "\"verdict\"", "\"check\"", "\"cmd\""] {
             assert!(body.contains(&format!("{t} =>")), "{t}");
         }
