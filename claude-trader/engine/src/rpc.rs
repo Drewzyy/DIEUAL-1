@@ -22,26 +22,66 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-/// Simple async rate limiter: at most `per_sec` acquisitions per second.
+/// Longest a normal (entry side) call may wait for its turn before it is refused instead. Under a 429 or a launch flood this
+/// keeps the queue from growing without bound.
+pub const MAX_QUEUE_WAIT: Duration = Duration::from_secs(3);
+
+/// Simple async rate limiter: at most `per_sec` acquisitions per second. Exit checks use `acquire_priority` and never wait
+/// behind queued entry lookups; every priority grant also pushes the normal queue back one slot so the average rate holds.
 pub struct Limiter {
     interval: Duration,
-    next: tokio::sync::Mutex<Instant>,
+    /// (next free slot for normal callers, next free slot for priority callers)
+    next: tokio::sync::Mutex<(Instant, Instant)>,
 }
 
 impl Limiter {
     pub fn new(per_sec: f64) -> Self {
-        Limiter { interval: Duration::from_secs_f64(1.0 / per_sec), next: tokio::sync::Mutex::new(Instant::now()) }
+        let now = Instant::now();
+        Limiter { interval: Duration::from_secs_f64(1.0 / per_sec), next: tokio::sync::Mutex::new((now, now)) }
     }
+    /// Wait for a slot, however long it takes.
     pub async fn acquire(&self) {
+        let _ = self.take(None).await;
+    }
+    /// Wait for a slot unless it is more than `max_wait` away; false means the caller was shed and must not call the node.
+    pub async fn try_acquire(&self, max_wait: Duration) -> bool {
+        self.take(Some(max_wait)).await
+    }
+    /// A slot for an exit check: only waits behind other priority calls.
+    pub async fn acquire_priority(&self) {
         let wait = {
             let mut n = self.next.lock().await;
             let now = Instant::now();
-            let at = (*n).max(now);
-            *n = at + self.interval;
+            let at = n.1.max(now);
+            n.1 = at + self.interval;
+            n.0 = n.0.max(at + self.interval);
             at.saturating_duration_since(now)
         };
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
+        }
+    }
+    /// Reserve the next normal slot and say how long to wait for it; None when that is longer than `max_wait`.
+    async fn reserve(&self, max_wait: Option<Duration>) -> Option<Duration> {
+        let mut n = self.next.lock().await;
+        let now = Instant::now();
+        let at = n.0.max(now);
+        let wait = at.saturating_duration_since(now);
+        if max_wait.is_some_and(|m| wait > m) {
+            return None;
+        }
+        n.0 = at + self.interval;
+        Some(wait)
+    }
+    async fn take(&self, max_wait: Option<Duration>) -> bool {
+        match self.reserve(max_wait).await {
+            None => false,
+            Some(wait) => {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                true
+            }
         }
     }
 }
@@ -72,7 +112,19 @@ impl Rpc {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.limiter.acquire().await;
+        if !self.limiter.try_acquire(MAX_QUEUE_WAIT).await {
+            return Err("rpc busy (queue full)".into());
+        }
+        self.send(method, params).await
+    }
+
+    /// Same as `call` for exit management: never queued behind entry lookups and never shed.
+    pub async fn call_priority(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.limiter.acquire_priority().await;
+        self.send(method, params).await
+    }
+
+    async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let resp = self.http.post(self.url()).timeout(Duration::from_secs(8)).json(&body).send().await.map_err(|e| mask(&format!("rpc send: {e}")))?;
         let status = resp.status();
@@ -106,7 +158,7 @@ impl Rpc {
     /// Bonding-curve account state (RPC fallback for the exit loop). Layout: 8-byte discriminator, then
     /// virtualTokenReserves, virtualSolReserves, realTokenReserves, realSolReserves, tokenTotalSupply (u64 LE), complete (u8).
     pub async fn curve_state(&self, curve_addr: &str) -> Result<(crate::curve::Curve, bool), String> {
-        let r = self.call("getAccountInfo", json!([curve_addr, {"encoding":"base64","commitment":"processed"}])).await?;
+        let r = self.call_priority("getAccountInfo", json!([curve_addr, {"encoding":"base64","commitment":"processed"}])).await?;
         let b64 = r["value"]["data"][0].as_str().ok_or("curve account not found")?;
         use base64::Engine;
         let d = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
@@ -1117,6 +1169,25 @@ mod tests {
             l.acquire().await;
         }
         assert!(t.elapsed() >= Duration::from_millis(190), "{:?}", t.elapsed());
+    }
+
+    #[tokio::test]
+    async fn priority_never_waits_behind_the_normal_queue_and_normal_is_shed() {
+        let l = Limiter::new(10.0); // 100 ms apart
+        // fill the normal queue up to the cap (30 slots = 3 s)
+        let mut taken = 0;
+        while l.reserve(Some(MAX_QUEUE_WAIT)).await.is_some() {
+            taken += 1;
+            assert!(taken < 100);
+        }
+        assert!(taken >= 25 && taken <= 35, "{taken}");
+        let t = Instant::now();
+        l.acquire_priority().await;
+        assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+        // a shed caller is refused at once
+        let t = Instant::now();
+        assert!(!l.try_acquire(Duration::from_secs(1)).await);
+        assert!(t.elapsed() < Duration::from_millis(50));
     }
 
     #[test]

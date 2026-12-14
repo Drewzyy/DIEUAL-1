@@ -216,6 +216,9 @@ pub struct Ctx {
     checking: AtomicU32,
     observing: AtomicU32,
     picked: AtomicU32,
+    /// process_token tasks running now, and launches skipped because too many were already running.
+    inflight_tokens: AtomicU32,
+    dropped_tokens: AtomicU32,
     /// The coin lifecycle book of the strategy lanes (SPEC 4g): every launched coin, evaluated over its whole life.
     life: std::sync::Mutex<std::collections::HashMap<String, LifeCoin>>,
     /// Coins taken out of `life` while `life_tick` evaluates them: a verdict that arrives meanwhile is parked here and merged back.
@@ -656,6 +659,8 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         checking: AtomicU32::new(0),
         observing: AtomicU32::new(0),
         picked: AtomicU32::new(0),
+        inflight_tokens: AtomicU32::new(0),
+        dropped_tokens: AtomicU32::new(0),
         life: Default::default(),
         life_inflight: Default::default(),
         x_scores: Default::default(),
@@ -698,7 +703,18 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             m = rx.recv() => match m {
                 Some(Incoming::Create(t)) => {
                     crate::deployers::record_create(&db, &t.mint, &t.trader_public_key, now_ms());
-                    tokio::spawn(process_token(ctx.clone(), t));
+                    if let Some(guard) = InflightGuard::try_take(&ctx) {
+                        let c = ctx.clone();
+                        tokio::spawn(async move {
+                            process_token(c, t).await;
+                            drop(guard);
+                        });
+                    } else {
+                        let n = ctx.dropped_tokens.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n % 500 == 0 {
+                            hub.log(format!("engine: {MAX_INFLIGHT_TOKENS} coins already being checked, skipped a new launch ({n} skipped so far)"));
+                        }
+                    }
                 }
                 Some(Incoming::Migrate(t)) => {
                     crate::deployers::record_migration(&db, &t.mint, now_ms());
@@ -881,6 +897,29 @@ fn record(ctx: &Ctx, t: &FeedMsg, stage: &str, d: &Decision) {
 fn pulse(ctx: &Ctx, from: AgentId, to: AgentId, text: String, mint: &str) {
     ctx.hub.emit(EngineEvent::Pulse { from, to, text: text.clone() });
     ctx.hub.emit(EngineEvent::Activity { ts: now_ms(), agent: from, text, mint: Some(mint.into()), source_url: ctx.source_for(mint) });
+}
+
+/// Most coins checked at the same moment. A launch flood while the database or the node is slow would otherwise pile up
+/// tasks without limit; a coin skipped here is simply never seen (a normal pump.fun hour holds a few hundred at most).
+const MAX_INFLIGHT_TOKENS: u32 = 400;
+
+/// Counts one running process_token; released on drop even if the task panics.
+struct InflightGuard(Arc<Ctx>);
+
+impl InflightGuard {
+    fn try_take(ctx: &Arc<Ctx>) -> Option<InflightGuard> {
+        if ctx.inflight_tokens.fetch_add(1, Ordering::AcqRel) >= MAX_INFLIGHT_TOKENS {
+            ctx.inflight_tokens.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(InflightGuard(ctx.clone()))
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight_tokens.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
@@ -2388,7 +2427,7 @@ mod tests {
             None => crate::holder_checks::HolderChecks::new(rpc.clone(), db.clone()),
         };
         let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc, ShieldOpts { relax_egress: false }, rc);
-        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), life_inflight: Default::default(), x_scores: Default::default(), thesis: Default::default() })
+        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), inflight_tokens: AtomicU32::new(0), dropped_tokens: AtomicU32::new(0), life: Default::default(), life_inflight: Default::default(), x_scores: Default::default(), thesis: Default::default() })
     }
 
     fn create() -> FeedMsg {

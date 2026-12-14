@@ -27,6 +27,60 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
+/// One schema step. Steps run in order, each once, and PRAGMA user_version records the last one that finished.
+/// Never edit or reorder a released step: add a new one at the end. Each step must be safe to run on a database
+/// that already has its change (databases made before versioning existed are stamped as version 0).
+type Migration = fn(&Connection) -> rusqlite::Result<()>;
+
+fn has_column(c: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
+    let mut st = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = st.query_map([], |r| r.get::<_, String>(1))?;
+    for n in names {
+        if n? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn add_column_if_missing(c: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {
+    if !has_column(c, table, col)? {
+        c.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+    }
+    Ok(())
+}
+
+const MIGRATIONS: &[Migration] = &[
+    // 1: the creator fee and the saved exit plan were added to positions after the first release
+    |c| {
+        add_column_if_missing(c, "positions", "fee_creator", "REAL")?;
+        add_column_if_missing(c, "positions", "plan", "TEXT")
+    },
+];
+
+/// Latest schema version this build knows.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+fn migrate(conn: &Connection) -> Result<(), String> {
+    let cur: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| format!("db version: {e}"))?;
+    if cur > SCHEMA_VERSION {
+        return Err(format!("db was made by a newer version of the app (schema {cur}, this build knows {SCHEMA_VERSION}); update the app"));
+    }
+    for (i, step) in MIGRATIONS.iter().enumerate().skip(cur as usize) {
+        let v = i as i64 + 1;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("db migrate {v}: {e}"))?;
+        let r = step(conn).and_then(|_| conn.execute_batch(&format!("PRAGMA user_version={v}")));
+        match r {
+            Ok(()) => conn.execute_batch("COMMIT").map_err(|e| format!("db migrate {v}: {e}"))?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("db migrate {v}: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// SQL aggregates of a lane's closed trades (nothing loaded).
 #[derive(Debug, Clone, Default)]
 pub struct LaneAgg {
@@ -124,9 +178,7 @@ impl Db {
              CREATE INDEX IF NOT EXISTS block0_obs_day ON block0_obs(day);",
         )
         .map_err(|e| format!("db schema: {e}"))?;
-        // older databases were created before the creator fee column existed
-        let _ = conn.execute("ALTER TABLE positions ADD COLUMN fee_creator REAL", []);
-        let _ = conn.execute("ALTER TABLE positions ADD COLUMN plan TEXT", []);
+        migrate(&conn)?;
         Ok(Db { conn: Mutex::new(conn) })
     }
 
@@ -146,6 +198,12 @@ impl Db {
                 ("DELETE FROM alloc_entries WHERE ts < ?", now - 14 * 86_400_000),
                 ("DELETE FROM learning_notes WHERE kind IN ('learning-mode-refit') AND ts < ?", cutoff),
                 ("DELETE FROM near_misses WHERE ts < ?", cutoff),
+                // small lookup and history tables that otherwise only grow: wallet funding lookups are re-fetched when missing, launch
+                // outcomes feed a creator's recent record, the allocator weighs recent trades. Blacklisted creators are never removed.
+                ("DELETE FROM funders WHERE checked_ms < ?", now - 60 * 86_400_000),
+                ("DELETE FROM launch_outcomes WHERE ts < ?", now - 90 * 86_400_000),
+                ("DELETE FROM creators WHERE blacklisted=0 AND COALESCE(ts,0) < ?", now - 90 * 86_400_000),
+                ("DELETE FROM alloc_trades WHERE ts < ?", now - 180 * 86_400_000),
                 // X Monitor tables are append-only; nothing reads past a month (a missing table just returns an error that is ignored)
                 ("DELETE FROM x_results WHERE ts < ?", now - 30 * 86_400_000),
                 ("DELETE FROM x_follow WHERE ts < ?", now - 30 * 86_400_000),
@@ -818,6 +876,27 @@ mod tests {
     }
 
     #[test]
+    fn housekeeping_prunes_lookup_tables_but_keeps_blacklisted_creators() {
+        let db = Db::open(":memory:").unwrap();
+        let day = 86_400_000i64;
+        let now = 400 * day;
+        db.with_conn(|c| {
+            c.execute_batch(&format!(
+                "INSERT INTO creators(wallet,blacklisted,reason,ts) VALUES('badOld',1,'rug',1000),('okOld',0,'',1000),('okNew',0,'',{});
+                 INSERT INTO funders(wallet,funder,funded_ms,lamports,checked_ms,status) VALUES('wOld','f',0,0,1000,'ok'),('wNew','f',0,0,{},'ok');
+                 INSERT INTO launch_outcomes(mint,creator,ts,dead) VALUES('mOld','c',1000,1),('mNew','c',{},0);
+                 INSERT INTO alloc_trades(pos_id,lane,mint,ts,pnl_sol,ret) VALUES(1,'l','m',1000,0.1,0.1),(2,'l','m',{},0.1,0.1);",
+                399 * day, 399 * day, 399 * day, 399 * day
+            ))
+            .unwrap();
+        });
+        db.housekeeping(now, 14, "explorer");
+        let n = |t: &str| db.with_conn(|c| c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap());
+        assert_eq!((n("creators"), n("funders"), n("launch_outcomes"), n("alloc_trades")), (2, 1, 1, 1));
+        assert_eq!(db.blacklist_reason("badOld").as_deref(), Some("rug"));
+    }
+
+    #[test]
     fn funnel_counts_where_coins_dropped_off_from_real_rows() {
         let db = Db::open(":memory:").unwrap();
         let t = 1_000_000i64;
@@ -889,6 +968,70 @@ mod tests {
         db.kv_set("a", "1");
         assert_eq!(db.kv_get("a").as_deref(), Some("1"));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The very first released schema (decisions, creators, tokens_seen) plus the M3 positions table, before the creator fee
+    /// and plan columns existed. Reconstructed from the git history of this file.
+    const OLDEST_SCHEMA: &str = "
+        CREATE TABLE decisions(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, mint TEXT NOT NULL, symbol TEXT,
+            stage TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, verdict TEXT);
+        CREATE TABLE creators(wallet TEXT PRIMARY KEY, blacklisted INTEGER NOT NULL DEFAULT 0, reason TEXT, ts INTEGER);
+        CREATE TABLE tokens_seen(mint TEXT PRIMARY KEY, ts INTEGER NOT NULL, name TEXT, symbol TEXT, creator TEXT,
+            mcap_sol REAL, trending INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE positions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, lane TEXT NOT NULL, mint TEXT NOT NULL, symbol TEXT, creator TEXT, curve TEXT,
+            state TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'trade', entry_ms INTEGER NOT NULL, size_sol REAL, entry_price REAL,
+            entry_mcap_usd REAL, sol_usd REAL, tokens_initial REAL, tokens_remaining REAL, realized_sol REAL, gross_exit_sol REAL,
+            tokens_sold REAL, fee_pump_fun REAL, fee_pump_portal REAL, fee_tx REAL, fee_priority REAL, fee_jito REAL,
+            buy_fixed_sol REAL, failed_sol REAL, peak_price REAL, tranches_done INTEGER, soft_since_ms INTEGER, taper_done INTEGER,
+            last_price REAL, sell_fails INTEGER, exit_ms INTEGER, exit_reason TEXT, stages TEXT, pnl_sol REAL, pnl_pct REAL, slippage_pct REAL);
+        CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);
+        INSERT INTO decisions(ts,mint,symbol,stage,outcome,reason) VALUES(5,'mOld','OLD','chain','block','x');
+        INSERT INTO creators(wallet,blacklisted,reason,ts) VALUES('wOld',1,'rug',9);
+        INSERT INTO positions(lane,mint,state,entry_ms,size_sol,exit_reason,pnl_sol) VALUES('lane','mOld','CLOSED',100,0.5,'tp',0.07);
+        INSERT INTO kv VALUES('keep','me');";
+
+    #[test]
+    fn oldest_schema_migrates_without_data_loss() {
+        let path = std::env::temp_dir().join(format!("ct-old-{}-{}.db", std::process::id(), crate::rpc::now_ms()));
+        let ps = path.to_str().unwrap();
+        {
+            let c = Connection::open(ps).unwrap();
+            c.execute_batch(OLDEST_SCHEMA).unwrap();
+            let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 0);
+        }
+        {
+            let db = Db::open(ps).unwrap();
+            db.with_conn(|c| {
+                let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+                assert_eq!(v, SCHEMA_VERSION);
+                assert!(has_column(c, "positions", "fee_creator").unwrap());
+                assert!(has_column(c, "positions", "plan").unwrap());
+                let (n, pnl): (i64, f64) = c.query_row("SELECT COUNT(*), SUM(pnl_sol) FROM positions WHERE mint='mOld'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                assert_eq!((n, pnl), (1, 0.07));
+                let d: i64 = c.query_row("SELECT COUNT(*) FROM decisions WHERE mint='mOld'", [], |r| r.get(0)).unwrap();
+                assert_eq!(d, 1);
+            });
+            assert_eq!(db.blacklist_reason("wOld").as_deref(), Some("rug"));
+            assert_eq!(db.kv_get("keep").as_deref(), Some("me"));
+            // the migrated table still takes new rows
+            let id = db.insert_position(&pos("lane", "mNew"));
+            assert!(id > 0);
+        }
+        // opening again is a no-op
+        let db = Db::open(ps).unwrap();
+        assert_eq!(db.with_conn(|c| c.query_row::<i64, _, _>("SELECT COUNT(*) FROM positions", [], |r| r.get(0)).unwrap()), 2);
+        drop(db);
+        // a database from a newer build is refused rather than half-read
+        {
+            let c = Connection::open(ps).unwrap();
+            c.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1)).unwrap();
+        }
+        assert!(Db::open(ps).is_err());
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{ps}{ext}"));
+        }
     }
 
     #[test]

@@ -265,6 +265,11 @@ impl Hub {
         (self.emitted.load(std::sync::atomic::Ordering::Relaxed), self.sent.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// True while at least one listener (the app window, the browser UI, a connector) is attached.
+    pub fn has_subscribers(&self) -> bool {
+        self.tx.receiver_count() > 0
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.tx.subscribe()
     }
@@ -339,8 +344,11 @@ impl Hub {
                                 Some(Ok(Message::Text(t))) => {
                                     let cmd = serde_json::from_str::<serde_json::Value>(&t).ok().and_then(|v| v["cmd"].as_str().map(String::from)).unwrap_or_default();
                                     if !cmd.is_empty() {
-                                        let ans = hub.command(&cmd);
-                                        hub.log(format!("ui command {cmd}: {ans}"));
+                                        // some commands read the database or walk folders: keep them off the async worker threads
+                                        let h2 = hub.clone();
+                                        let c2 = cmd.clone();
+                                        let ans = tokio::task::spawn_blocking(move || h2.command(&c2)).await.unwrap_or_else(|_| "command failed".into());
+                                        hub.log(format!("ui command {}: {}", crate::net::mask_command(&cmd), crate::net::mask_command(&ans)));
                                     }
                                 }
                                 _ => {}

@@ -1752,10 +1752,14 @@ impl Trader {
                 }
                 me.sync_kill();
                 me.hub.flush_due();
-                me.hub.emit(me.positions_event());
-                me.hub.emit(EngineEvent::Kill(me.kill_state()));
-                if n % 2 == 0 {
-                    me.hub.emit(me.stats_event());
+                // UI-only views: with nobody listening they are rebuilt every 10 s only, so the history a window gets on connect stays fresh
+                let ui = me.hub.has_subscribers() || n % 10 == 0;
+                if ui {
+                    me.hub.emit(me.positions_event());
+                    me.hub.emit(EngineEvent::Kill(me.kill_state()));
+                    if n % 2 == 0 {
+                        me.hub.emit(me.stats_event());
+                    }
                 }
                 // learning mode: a refit moved the dial (or the switch changed), so every lane's gates are rebuilt; the card follows
                 if me.learner.cur.take_dirty() {
@@ -1773,7 +1777,7 @@ impl Trader {
                 if n % 30 == 5 {
                     me.auto_pause_check();
                 }
-                if n % 10 == 5 {
+                if n % 10 == 5 && (me.hub.has_subscribers() || n % 60 == 5) {
                     me.hub.emit(EngineEvent::Lanes(Box::new(crate::lab::lanes_view(&me, now_ms()))));
                 }
                 // lanes that buy the same coins share an allocation (a few seconds of database work every 5 minutes)
@@ -1786,6 +1790,9 @@ impl Trader {
                     me.alloc_weekly(&v.allocator, now_ms(), false);
                 }
                 n += 1;
+                if !ui {
+                    continue;
+                }
                 let open: usize = me.lanes.iter().map(|l| l.live.lock().unwrap().len()).sum();
                 let halted = me.lanes.first().and_then(|l| l.risk.lock().unwrap().halt.clone());
                 let ks = me.kill_state();

@@ -27,7 +27,7 @@ export function OpenPositions({ engine, config }: { engine: EngineState; config:
     <section className="card">
       <h3>Open positions <span className="hint">{open.length} of {config.risk.maxOpenPositions}</span></h3>
       {open.length === 0 ? (
-        <Empty>No open trades. Each position closes within 5 minutes.</Empty>
+        <Empty>No open trades. The main lane closes every position within 5 minutes; other lanes may hold longer.</Empty>
       ) : (
         <div className="poslist">
           {open.map((p) => (

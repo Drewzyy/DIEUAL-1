@@ -21,6 +21,25 @@ pub fn mask(s: &str) -> String {
     mask_paths(&mask_query(s))
 }
 
+/// A hub command line or its answer, safe to log: URLs and key query values are masked as in `mask`, a payload after the first
+/// colon of a command whose name says key, secret, token, password, webhook or pairing is hidden, and the text is cut to 300 characters.
+pub fn mask_command(s: &str) -> String {
+    let m = mask(s);
+    let name_end = m.find(':').unwrap_or(m.len());
+    let name = m[..name_end].to_ascii_lowercase();
+    let out = if name_end < m.len() && ["key", "secret", "token", "password", "webhook", "pair", "auth"].iter().any(|w| name.contains(w)) {
+        format!("{}:***", &m[..name_end])
+    } else {
+        m
+    };
+    if out.chars().count() > 300 {
+        let cut: String = out.chars().take(300).collect();
+        format!("{cut}...")
+    } else {
+        out
+    }
+}
+
 /// A path segment that looks like a secret: a version prefix is followed by it (`/v2/<anything 8+>`), or it is 16+ characters
 /// of [A-Za-z0-9_-] with at least one digit (QuickNode / Alchemy / Ankr / Triton tokens, Discord webhook tokens).
 fn secret_segment(seg: &str, after_version: bool) -> bool {
@@ -243,6 +262,15 @@ fn build_http_client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_command_text_is_masked_and_short() {
+        assert_eq!(mask_command("set-helius-key:abcdef123456"), "set-helius-key:***");
+        assert_eq!(mask_command("discord-webhook:https://discord.com/api/webhooks/123/tok"), "discord-webhook:***");
+        assert!(!mask_command("reload-rpc:https://x.helius-rpc.com/?api-key=SECRET99").contains("SECRET99"));
+        assert_eq!(mask_command("kill"), "kill");
+        assert!(mask_command(&"a b ".repeat(500)).chars().count() <= 303);
+    }
 
     #[test]
     fn masks_keys() {

@@ -664,22 +664,74 @@ pub fn on_market_mode(db: &Db, now_ms: i64) {
     write_day_at(db, &root, &date, db.closed_trades_real_between(from, to), now_ms);
 }
 
-fn write_lessons(db: &Db, root: &Path) {
-    for (id, ts, n, r) in learning::reviews_all(db) {
-        let mut names: Vec<(i64, String)> = vec![];
-        for pid in r.findings.iter().flat_map(|f| f.trades.iter()) {
-            if !names.iter().any(|(i, _)| i == pid) {
-                if let Some(p) = db.position_by_id(*pid) {
-                    names.push((*pid, trade_note_name(&p)));
-                }
+/// What the Lessons folder looked like the last time it was written in this run, per vault folder.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct LessonMark {
+    /// Highest review id written (reviews are never edited, only added).
+    review_max: i64,
+    /// (rows, highest id, total text length) of the changes table and of the learning notes.
+    changes: (i64, i64, i64),
+    notes: (i64, i64, i64),
+}
+
+static LESSON_MARKS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, LessonMark>>> = std::sync::Mutex::new(None);
+
+fn lesson_mark_now(db: &Db) -> LessonMark {
+    let q = |sql: &str| db.with_conn(|c| c.query_row(sql, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).unwrap_or((0, 0, 0)));
+    LessonMark {
+        review_max: db.with_conn(|c| c.query_row("SELECT COALESCE(MAX(id),0) FROM reviews", [], |r| r.get::<_, i64>(0)).unwrap_or(0)),
+        changes: q("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(LENGTH(json)),0) FROM changes"),
+        notes: q("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(LENGTH(text)),0) FROM learning_notes"),
+    }
+}
+
+fn write_review(db: &Db, root: &Path, id: i64, ts: i64, n: u32, r: &learning::ReviewResult) {
+    let mut names: Vec<(i64, String)> = vec![];
+    for pid in r.findings.iter().flat_map(|f| f.trades.iter()) {
+        if !names.iter().any(|(i, _)| i == pid) {
+            if let Some(p) = db.position_by_id(*pid) {
+                names.push((*pid, trade_note_name(&p)));
             }
         }
-        put(db, root, &review_note_name(id, ts, n, &r.lane), &render_review_linked(id, ts, n, &r, &names));
+    }
+    put(db, root, &review_note_name(id, ts, n, &r.lane), &render_review_linked(id, ts, n, r, &names));
+}
+
+/// Every lesson note, rewritten from the database (the full sync).
+fn write_lessons(db: &Db, root: &Path) {
+    for (id, ts, n, r) in learning::reviews_all(db) {
+        write_review(db, root, id, ts, n, &r);
     }
     for c in learning::changes_all(db) {
         put(db, root, &change_note_name(&c), &render_change(&c));
     }
     put(db, root, "Lessons/Efficiency notes.md", &render_efficiency(&learning::notes_all(db)));
+    LESSON_MARKS.lock().unwrap().get_or_insert_with(Default::default).insert(root.to_path_buf(), lesson_mark_now(db));
+}
+
+/// What a closed trade needs from the Lessons folder: only the notes that are new or changed since the last write. The first call in a
+/// run does the full sync; after that a close that brought no new review, change or note costs a few counts and no file reads.
+fn write_lessons_for_close(db: &Db, root: &Path) {
+    let before = LESSON_MARKS.lock().unwrap().as_ref().and_then(|m| m.get(root).copied());
+    let Some(before) = before else { return write_lessons(db, root) };
+    let now = lesson_mark_now(db);
+    if now == before {
+        return;
+    }
+    if now.review_max > before.review_max {
+        for (id, ts, n, r) in learning::reviews_all(db).into_iter().filter(|(id, ..)| *id > before.review_max) {
+            write_review(db, root, id, ts, n, &r);
+        }
+    }
+    if now.changes != before.changes {
+        for c in learning::changes_all(db) {
+            put(db, root, &change_note_name(&c), &render_change(&c));
+        }
+    }
+    if now.notes != before.notes {
+        put(db, root, "Lessons/Efficiency notes.md", &render_efficiency(&learning::notes_all(db)));
+    }
+    LESSON_MARKS.lock().unwrap().get_or_insert_with(Default::default).insert(root.to_path_buf(), now);
 }
 
 fn write_index(db: &Db, root: &Path, now_ms: i64) {
@@ -691,7 +743,7 @@ pub fn on_trade_closed(db: &Db, p: &Position) {
     let Some((root, st)) = root_if_on(db) else { return };
     write_trade(db, &root, &st, p);
     if st.lessons {
-        write_lessons(db, &root);
+        write_lessons_for_close(db, &root);
     }
     write_index(db, &root, p.exit_ms.unwrap_or(p.entry_ms));
 }
@@ -1275,6 +1327,34 @@ mod tests {
         assert!(day.contains("| Trades | 1 (1 wins, 0 losses") && day.contains("[[Trades/"), "{day}");
         let idx = std::fs::read_to_string(root.join("Index.md")).unwrap();
         assert!(idx.contains("[[Trades/") && idx.contains("[[Days/"), "{idx}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_writes_only_the_new_lesson_notes() {
+        let dir = tmp("lessons-incr");
+        let (db, p) = db_with_trade(&dir);
+        connect(&db, dir.to_str().unwrap()).unwrap();
+        let review = |lane: &str, n: u32| learning::ReviewResult { lane: lane.into(), trades_reviewed: n, findings: vec![], exit_lines: vec![], proposal: None, notes: vec![] };
+        let add = |lane: &str, n: u32| {
+            let json = serde_json::to_string(&review(lane, n)).unwrap();
+            db.with_conn(|c| c.execute("INSERT INTO reviews(ts,trades,json,lane) VALUES(?,?,?,?)", rusqlite::params![T0, n, json, lane]).unwrap());
+        };
+        add("momentum", 5);
+        on_trade_closed(&db, &p); // first close in this run: full sync
+        let lessons = dir.join(FOLDER).join("Lessons");
+        let count = || std::fs::read_dir(&lessons).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".md")).count()).unwrap_or(0);
+        assert_eq!(count(), 2, "review plus efficiency note");
+        // an old review note edited on disk is left alone by a later close that brought nothing new
+        let first = std::fs::read_dir(&lessons).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().contains("review")).unwrap_or_else(|| std::fs::read_dir(&lessons).unwrap().flatten().next().unwrap().path());
+        let before = std::fs::read_to_string(&first).unwrap();
+        std::fs::write(&first, format!("{before}\nedited")).unwrap();
+        on_trade_closed(&db, &p);
+        assert!(std::fs::read_to_string(&first).unwrap().ends_with("edited"), "nothing new, nothing rewritten");
+        add("momentum", 10);
+        on_trade_closed(&db, &p);
+        assert_eq!(count(), 3, "the new review note appeared");
+        assert!(std::fs::read_to_string(&first).unwrap().ends_with("edited"), "the old review note was not rewritten");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
