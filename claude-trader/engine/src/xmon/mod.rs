@@ -314,7 +314,21 @@ pub struct XMon {
     /// The accounts the user follows as a thesis source (SPEC 4e-2).
     pub follow: follow::Follow,
     inner: Mutex<Inner>,
+    /// The expensive lists of the view (SQL heavy), built at most every `VIEW_TTL_MS`; the status lines are rebuilt every time from live state.
+    view_cache: Mutex<Option<(i64, HeavyView)>>,
 }
+
+#[derive(Clone)]
+struct HeavyView {
+    rising: Vec<XRising>,
+    checked: u32,
+    latest: Vec<XCheckRow>,
+    stories: Vec<XStory>,
+    narratives: Vec<XNarrative>,
+}
+
+/// The periodic view costs dozens of SQL queries; the tick and the meta tick reuse one for this long.
+const VIEW_TTL_MS: i64 = 15_000;
 
 fn lc(s: &str) -> String {
     s.to_ascii_lowercase()
@@ -360,7 +374,7 @@ impl XMon {
             );
         });
         let follow = follow::Follow::new(db.clone(), cfg.follow.clone());
-        Arc::new(XMon { db, hub, cfg, follow, inner: Mutex::new(Inner { jobs: vec![], next_id: 1, ext: ExtStatus::default(), last_contact: 0, last_bridge: 0, last_started: 0, started: vec![], started_follow: vec![] }) })
+        Arc::new(XMon { db, hub, cfg, follow, view_cache: Mutex::new(None), inner: Mutex::new(Inner { jobs: vec![], next_id: 1, ext: ExtStatus::default(), last_contact: 0, last_bridge: 0, last_started: 0, started: vec![], started_follow: vec![] }) })
     }
 
     /// Has this coin an X link on file?
@@ -1016,16 +1030,22 @@ impl XMon {
         self.db.with_conn(|c| c.query_row("SELECT COUNT(DISTINCT rest_id) FROM x_follow WHERE ts>=?", params![now - HOUR_MS], |r| r.get::<_, i64>(0)).unwrap_or(0) as u32)
     }
 
+    /// The view for the periodic ticks (cheap): the long lists come from a cache of at most `VIEW_TTL_MS`.
     pub fn view(&self, now: i64) -> XMonitorView {
-        let s = self.settings();
-        let mode = self.mode(now);
-        let ext = self.ext_status();
-        let (contact_at, bridge_at) = {
-            let g = self.inner.lock().unwrap();
-            (g.last_contact, g.last_bridge)
-        };
-        let alive = now - contact_at <= EXT_ALIVE_MS;
-        let jobs = self.job_counts();
+        self.build_view(now, false)
+    }
+
+    fn heavy(&self, now: i64, fresh: bool, off: bool) -> HeavyView {
+        if off {
+            return HeavyView { rising: vec![], checked: 0, latest: vec![], stories: vec![], narratives: vec![] };
+        }
+        if !fresh {
+            if let Some((at, h)) = &*self.view_cache.lock().unwrap() {
+                if now >= *at && now - *at < VIEW_TTL_MS {
+                    return h.clone();
+                }
+            }
+        }
         let rising = self.rising(now);
         let checked = self.checked_hour(now);
         let rows = self.coins_since(now - 6 * HOUR_MS, 12);
@@ -1038,6 +1058,23 @@ impl XMon {
             .collect();
         let stories: Vec<XStory> = self.coins_since(now - 3 * HOUR_MS, 14).iter().filter_map(|r| self.story(r)).collect();
         let narratives = self.narratives(now);
+        let h = HeavyView { rising, checked, latest, stories, narratives };
+        *self.view_cache.lock().unwrap() = Some((now, h.clone()));
+        h
+    }
+
+    fn build_view(&self, now: i64, fresh: bool) -> XMonitorView {
+        let s = self.settings();
+        let mode = self.mode(now);
+        let off = mode == XMode::Off; // nothing to read: no SQL at all
+        let ext = self.ext_status();
+        let (contact_at, bridge_at) = {
+            let g = self.inner.lock().unwrap();
+            (g.last_contact, g.last_bridge)
+        };
+        let alive = now - contact_at <= EXT_ALIVE_MS;
+        let jobs = if off { Default::default() } else { self.job_counts() };
+        let HeavyView { rising, checked, latest, stories, narratives } = self.heavy(now, fresh, off);
         let unit = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
         let (state, line) = match mode {
             XMode::Off => ("off", "Off. Turn it on in Settings, X Monitor.".to_string()),
@@ -1110,7 +1147,7 @@ impl XMon {
     }
 
     pub fn emit_view(&self, now: i64) {
-        self.hub.emit(EngineEvent::XMonitor(Box::new(self.view(now))));
+        self.hub.emit(EngineEvent::XMonitor(Box::new(self.build_view(now, true))));
     }
 
     /// Called every 2 s by the engine: expires jobs, updates the two graph nodes and sends the view.

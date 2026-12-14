@@ -49,6 +49,9 @@ pub fn lift_to_viable(size: f64, uncut: f64, viable: f64) -> f64 {
     size.max(viable.min(uncut))
 }
 
+/// What the closed-trade numbers of a lane were built from: (closed rows, newest row id, sum of their P&L, local day).
+type StatsKey = (i64, i64, u64, i64);
+
 pub struct Lane {
     pub style: String,
     pub risk: Mutex<RiskState>,
@@ -75,6 +78,8 @@ pub struct Trader {
     sol_usd_live: std::sync::atomic::AtomicU64,
     logs_dir: PathBuf,
     pub replay: bool,
+    /// Per lane: what the closed-trade part of its stats was computed from, and the result (recomputed only when a trade closed or the day changed).
+    stats_cache: Mutex<HashMap<String, (StatsKey, LaneStats)>>,
     feed_refs: Mutex<HashMap<String, u32>>,
     polled: Mutex<HashMap<String, (Curve, i64, bool)>>,
     migrated: Mutex<HashSet<String>>,
@@ -238,6 +243,7 @@ impl Trader {
             sol_usd_live: std::sync::atomic::AtomicU64::new(0),
             logs_dir,
             replay,
+            stats_cache: Mutex::new(HashMap::new()),
             feed_refs: Mutex::new(HashMap::new()),
             polled: Mutex::new(HashMap::new()),
             migrated: Mutex::new(HashSet::new()),
@@ -844,7 +850,12 @@ impl Trader {
 
     async fn poll_curve(&self, mint: &str, curve_addr: &str) {
         let Some(rpc) = &self.rpc else { return };
-        match rpc.curve_state(curve_addr).await {
+        // a half-open connection must not freeze the stop-loss loop of the position that asked
+        let res = match tokio::time::timeout(Duration::from_secs(3), rpc.curve_state(curve_addr)).await {
+            Ok(r) => r,
+            Err(_) => Err("curve poll timed out".to_string()),
+        };
+        match res {
             Ok((c, complete)) if c.valid() => {
                 // self-check against the newest trade event: a layout surprise must never feed bad prices to the exits
                 if let Some(t) = self.feed.store.last(mint) {
@@ -1169,6 +1180,8 @@ impl Trader {
         let every = Duration::from_millis(self.cfg.exits.exit_loop_ms as u64);
         let style = lane.style.clone();
         let mut tick = 0u64;
+        // the coin's trades are cloned again only when the store saw a new one (an idle coin costs nothing)
+        let mut trades_cache: (Option<u64>, Vec<Trade>) = (None, vec![]);
         loop {
             tokio::time::sleep(every).await;
             let Some(mut pos) = lane.live.lock().unwrap().get(&id).cloned() else { return };
@@ -1188,12 +1201,16 @@ impl Trader {
                 }
                 _ => pos.last_price,
             };
-            let trades: Vec<Trade> = self.feed.store.snapshot(&pos.mint);
+            let ver = self.feed.store.life_version(&pos.mint);
+            if ver.is_none() || trades_cache.0 != ver {
+                trades_cache = (ver, self.feed.store.snapshot(&pos.mint));
+            }
+            let trades: &Vec<Trade> = &trades_cache.1;
             let since = self.feed.connected_since_ms.load(std::sync::atomic::Ordering::Relaxed);
             let ok_since = if self.replay { 0 } else if since == 0 { now } else { since };
             let migrated = self.migrated.lock().unwrap().contains(&pos.mint);
             let real_sol = curve.map(|c| c.real_sol).unwrap_or(0.0);
-            let market = Market { now_ms: now, price, real_sol, trades: &trades, feed_ok_since_ms: ok_since, migrated };
+            let market = Market { now_ms: now, price, real_sol, trades, feed_ok_since_ms: ok_since, migrated };
             let lane_cfg = self.lane_cfg(&style);
             // SOL-reserve stops (deep-sprint): the entry level comes from the fill (or SQLite after a restart), the peak is tracked here
             let reserve = if lane_cfg.exits.reserve_stops.is_some() && real_sol > 0.0 {
@@ -1211,12 +1228,13 @@ impl Trader {
             } else {
                 None
             };
+            let key_before = pos.persisted_key();
             let action = exits::evaluate_r(&mut pos, &market, &lane_cfg, reserve);
             // narrative lanes: the runner of the meta fell from its peak, the meta is dying (SPEC 6e)
             let action = action.or_else(|| self.meta_exit(&style, &pos));
             // "would I buy this now" (Spyzer): half out when the lane's own entry check now fails badly (SPEC 6e)
             let action = match action {
-                None if !self.replay && pos.state == PosState::Open => self.recheck_action(&lane, &pos, &trades, now),
+                None if !self.replay && pos.state == PosState::Open => self.recheck_action(&lane, &pos, trades, now),
                 a => a,
             };
             // kill switch: sell everything that is left, whatever the exit rules say. A failed sell leaves the
@@ -1228,8 +1246,11 @@ impl Trader {
             } else {
                 action
             };
-            lane.live.lock().unwrap().insert(id, pos.clone());
-            self.db.save_position(&pos);
+            // write only when a tick changed something (price high, peak, stops timer...): idle positions cost no SQLite writes
+            if pos.persisted_key() != key_before {
+                lane.live.lock().unwrap().insert(id, pos.clone());
+                self.db.save_position(&pos);
+            }
             if let Some(a) = action {
                 self.do_sell(&lane, id, a).await;
                 let closed = lane.live.lock().unwrap().get(&id).map(|p| p.state == PosState::Closed).unwrap_or(true);
@@ -1465,7 +1486,14 @@ impl Trader {
         self.alloc_on_close(&pos, exit_ms);
         // Obsidian vault (does nothing unless connected in Settings > Connectors)
         if !learning_lane {
-            crate::vault::on_trade_closed(&self.db, &pos);
+            // file writes and a few queries: off the runtime worker (the exit loops and the feed share it)
+            let (db, p) = (self.db.clone(), pos.clone());
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) => {
+                    h.spawn_blocking(move || crate::vault::on_trade_closed(&db, &p));
+                }
+                Err(_) => crate::vault::on_trade_closed(&db, &p),
+            }
         }
         // outgoing connectors (Discord, generic webhook): the trade as it really closed (learning trades are far too many to send)
         if !crate::learning::is_shadow(&pos.lane) && !learning_lane {
@@ -1543,6 +1571,56 @@ impl Trader {
         EngineEvent::Positions { ts: now_ms(), positions: v }
     }
 
+    /// The part of one lane's stats that depends only on its closed rows (and the day): everything but the open positions.
+    fn closed_part_of_stats(&self, style: &str, today: i64) -> LaneStats {
+        let closed = self.db.load_closed(style, true);
+        let mut st = LaneStats { lane: style.to_string(), ..Default::default() };
+        let mut lines = vec![];
+        let mut eq = vec![];
+        let mut cum = self.cfg.paper.bankroll_sol;
+        let mut days = HashSet::new();
+        for p in &closed {
+            let exit = p.exit_ms.unwrap_or(p.entry_ms);
+            cum += p.pnl_sol;
+            eq.push([exit as f64, cum]);
+            st.fees_all.add(&p.fees);
+            let is_today = day_of(exit) == today;
+            if is_today {
+                st.fees_today.add(&p.fees);
+                st.pnl_today += p.pnl_sol;
+            }
+            if p.kind == "trade" {
+                lines.push(TradeLine::from_position(p));
+                days.insert(day_of(exit));
+                if is_today {
+                    st.trades_today += 1;
+                }
+            } else {
+                st.failed_buys += 1;
+            }
+            if day_of(p.entry_ms) == today && p.kind == "trade" {
+                st.buys_today += 1;
+            }
+            st.sells_today += p.stages.iter().filter(|s| day_of(s.ts) == today).count() as u32;
+        }
+        let s = report::summarize("all", &lines, days.len().max(1) as f64);
+        st.trades = s.trades;
+        st.wins = s.wins;
+        st.losses = s.losses;
+        st.win_rate_pct = s.win_rate_pct;
+        st.avg_win_sol = s.avg_win_sol;
+        st.avg_loss_sol = s.avg_loss_sol;
+        st.profit_factor = s.profit_factor;
+        st.max_drawdown_sol = s.max_drawdown_sol;
+        st.total_pnl_sol = cum - self.cfg.paper.bankroll_sol;
+        st.best_sol = s.best_sol;
+        st.worst_sol = s.worst_sol;
+        st.trades_per_day = s.trades_per_day;
+        let eq_keep = eq.len().saturating_sub(300);
+        st.equity = eq.into_iter().skip(eq_keep).collect();
+        st
+    }
+
     pub fn stats_event(&self) -> EngineEvent {
         let now = now_ms();
         let today = day_of(now);
@@ -1557,40 +1635,24 @@ impl Trader {
                 }
                 continue;
             }
-            let closed = self.db.load_closed(&l.style, true);
             let live: Vec<Position> = l.live.lock().unwrap().values().filter(|p| p.state != PosState::Buying).cloned().collect();
-            if crate::learning::is_shadow(&l.style) && closed.is_empty() && live.is_empty() {
+            let (n_closed, max_id, sum_pnl) = self.db.closed_fingerprint(&l.style);
+            if crate::learning::is_shadow(&l.style) && n_closed == 0 && live.is_empty() {
                 continue; // idle: no test is running
             }
-            let mut st = LaneStats { lane: l.style.clone(), open: live.len() as u32, ..Default::default() };
-            let mut lines = vec![];
-            let mut eq = vec![];
-            let mut cum = self.cfg.paper.bankroll_sol;
-            let mut days = HashSet::new();
-            for p in &closed {
-                let exit = p.exit_ms.unwrap_or(p.entry_ms);
-                cum += p.pnl_sol;
-                eq.push([exit as f64, cum]);
-                st.fees_all.add(&p.fees);
-                let is_today = day_of(exit) == today;
-                if is_today {
-                    st.fees_today.add(&p.fees);
-                    st.pnl_today += p.pnl_sol;
+            // the closed-trade part is rebuilt only when a trade closed (or the day rolled over): decoding every closed row of every
+            // lane every 2 s cost more and more battery as the history grew
+            let key: StatsKey = (n_closed, max_id, sum_pnl.to_bits(), today);
+            let cached = self.stats_cache.lock().unwrap().get(&l.style).filter(|(k, _)| *k == key).map(|(_, s)| s.clone());
+            let mut st = match cached {
+                Some(s) => s,
+                None => {
+                    let s = self.closed_part_of_stats(&l.style, today);
+                    self.stats_cache.lock().unwrap().insert(l.style.clone(), (key, s.clone()));
+                    s
                 }
-                if p.kind == "trade" {
-                    lines.push(TradeLine::from_position(p));
-                    days.insert(day_of(exit));
-                    if is_today {
-                        st.trades_today += 1;
-                    }
-                } else {
-                    st.failed_buys += 1;
-                }
-                if day_of(p.entry_ms) == today && p.kind == "trade" {
-                    st.buys_today += 1;
-                }
-                st.sells_today += p.stages.iter().filter(|s| day_of(s.ts) == today).count() as u32;
-            }
+            };
+            st.open = live.len() as u32;
             for p in &live {
                 st.fees_all.add(&p.fees);
                 if day_of(p.entry_ms) == today {
@@ -1606,22 +1668,7 @@ impl Trader {
                 }
             }
             st.rent_locked_sol = live.iter().map(|p| p.rent_locked()).sum();
-            let s = report::summarize("all", &lines, days.len().max(1) as f64);
-            st.trades = s.trades;
-            st.wins = s.wins;
-            st.losses = s.losses;
-            st.win_rate_pct = s.win_rate_pct;
-            st.avg_win_sol = s.avg_win_sol;
-            st.avg_loss_sol = s.avg_loss_sol;
-            st.profit_factor = s.profit_factor;
-            st.max_drawdown_sol = s.max_drawdown_sol;
-            st.total_pnl_sol = cum - self.cfg.paper.bankroll_sol;
-            st.best_sol = s.best_sol;
-            st.worst_sol = s.worst_sol;
-            st.trades_per_day = s.trades_per_day;
-            st.fee_per_trade = if s.trades > 0 { st.fees_all.total() / s.trades as f64 } else { 0.0 };
-            let eq_keep = eq.len().saturating_sub(300);
-            st.equity = eq.into_iter().skip(eq_keep).collect();
+            st.fee_per_trade = if st.trades > 0 { st.fees_all.total() / st.trades as f64 } else { 0.0 };
             let r = l.risk.lock().unwrap();
             st.halted = r.halt.clone();
             st.paused = r.regime_paused(now);
@@ -1718,7 +1765,9 @@ impl Trader {
                     me.learner.emit_cur(now_ms());
                 }
                 if n % 3600 == 900 {
-                    me.housekeeping(now_ms());
+                    let m2 = me.clone();
+                    // VACUUM and the big DELETEs hold the one DB lock for a long time: never on a runtime worker
+                    tokio::task::spawn_blocking(move || m2.housekeeping(now_ms()));
                 }
                 // the live paper leaderboard of every lane, and the auto-pause check (SPEC 6d)
                 if n % 30 == 5 {
@@ -1811,6 +1860,36 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("position did not close");
+    }
+
+    #[test]
+    fn lane_stats_are_cached_between_closes_and_rebuilt_when_a_trade_closes() {
+        let dir = std::env::temp_dir().join(format!("ct-statscache-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _hub) = mk(test_cfg(), db.clone(), &dir);
+        let now = now_ms();
+        let close = |mint: &str, pnl: f64| {
+            let mut p = Position::new_buying("momentum", mint, "S", "C", "CV", 0.1, now - 60_000, 150.0);
+            p.kind = "trade".into();
+            p.state = PosState::Closed;
+            p.exit_ms = Some(now - 1000);
+            p.pnl_sol = pnl;
+            p.id = db.insert_position(&p);
+            db.save_position(&p);
+        };
+        let momentum = |t: &Arc<Trader>| {
+            let EngineEvent::Stats { lanes, .. } = t.stats_event() else { panic!() };
+            lanes.into_iter().find(|l| l.lane == "momentum").unwrap()
+        };
+        close("A", 0.2);
+        let a = momentum(&t);
+        assert_eq!((a.trades, a.wins), (1, 1));
+        assert_eq!(momentum(&t), a, "a second read without a close is identical");
+        close("B", -0.05);
+        let b = momentum(&t);
+        assert_eq!((b.trades, b.wins, b.losses), (2, 1, 1), "a new close rebuilds the numbers");
+        assert!((b.total_pnl_sol - 0.15).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

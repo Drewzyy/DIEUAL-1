@@ -984,7 +984,6 @@ impl Curriculum {
         let (s, n, filter_on, refits, since, wins_model) = self.st(|s, m| (s.strictness, m.n, s.filter_on, s.refits, s.since_refit, m.wins));
         let _ = wins_model;
         let (collected, pnl, wins): (i64, f64, i64) = self.db.with_conn(|c| c.query_row("SELECT COUNT(*), COALESCE(SUM(pnl_sol),0), COALESCE(SUM(pnl_sol>0),0) FROM positions WHERE lane=? AND state='CLOSED' AND kind='trade'", params![style], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap_or((0, 0.0, 0)));
-        let day_ms = 86_400_000i64;
         let today0 = crate::timefmt::local_day_start(now);
         let per_day = self.per_day(&style, now, 14);
         let trades_today = per_day.last().map(|d| d.learning).unwrap_or(0);

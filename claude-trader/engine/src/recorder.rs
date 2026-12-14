@@ -23,7 +23,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const FLUSH_LINES: usize = 400;
+/// A buffer this big is written at once (on a blocking thread); otherwise the flusher writes it every `FLUSH_SECS`.
+const FLUSH_LINES: usize = 20_000;
+
+/// How often the background flusher appends the buffered lines (one gzip member per day per flush).
+const FLUSH_SECS: u64 = 30;
 
 /// Lines held in memory at most between two writes.
 const MAX_BUFFERED_LINES: usize = 100_000;
@@ -52,7 +56,7 @@ impl Recorder {
         self.cfg.lock().unwrap().clone()
     }
 
-    fn push(&self, ms: i64, v: Value) {
+    fn push(self: &Arc<Self>, ms: i64, v: Value) {
         if !self.cfg().enabled {
             return;
         }
@@ -67,32 +71,41 @@ impl Recorder {
             b.len()
         };
         if n >= FLUSH_LINES {
-            self.flush();
+            // gzip and file IO never run on the feed's reader task
+            let me = self.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) => {
+                    h.spawn_blocking(move || me.flush());
+                }
+                Err(_) => {
+                    me.flush();
+                }
+            }
         }
     }
 
-    pub fn record_trade(&self, t: &Trade) {
+    pub fn record_trade(self: &Arc<Self>, t: &Trade) {
         self.record_trade_kind("trade", t);
     }
 
     /// A creation-slot trade read from the chain (see the file format above).
-    pub fn record_launch_trade(&self, t: &Trade) {
+    pub fn record_launch_trade(self: &Arc<Self>, t: &Trade) {
         self.record_trade_kind("ltrade", t);
     }
 
-    pub fn record_create_slot(&self, ms: i64, mint: &str, slot: u64) {
+    pub fn record_create_slot(self: &Arc<Self>, ms: i64, mint: &str, slot: u64) {
         self.push(ms, json!({"k":"slot","ms":ms,"mint":mint,"slot":slot}));
     }
 
-    fn record_trade_kind(&self, kind: &str, t: &Trade) {
+    fn record_trade_kind(self: &Arc<Self>, kind: &str, t: &Trade) {
         self.push(t.recv_ms, json!({"k":kind,"ms":t.recv_ms,"mint":t.mint,"user":t.user,"buy":t.is_buy,"sol":t.sol,"tok":t.tokens,"slot":t.slot,"sig":t.signature,"vSol":t.v_sol,"vTok":t.v_tokens,"realSol":t.real_sol,"mayhem":t.mayhem,"nonSol":t.non_sol_quote,"holder":t.holder_reward}));
     }
 
-    pub fn record_launch(&self, ms: i64, m: &FeedMsg) {
+    pub fn record_launch(self: &Arc<Self>, ms: i64, m: &FeedMsg) {
         self.push(ms, json!({"k":"launch","ms":ms,"mint":m.mint,"symbol":m.symbol,"name":m.name,"creator":m.trader_public_key,"curve":m.bonding_curve_key,"sig":m.signature,"vSol":m.v_sol_in_bonding_curve,"vTok":m.v_tokens_in_bonding_curve,"initialBuy":m.initial_buy,"mayhem":m.is_mayhem_mode,"quote":m.quote_mint,"uri":m.uri}));
     }
 
-    pub fn record_gap(&self, from_ms: i64, to_ms: i64, why: &str) {
+    pub fn record_gap(self: &Arc<Self>, from_ms: i64, to_ms: i64, why: &str) {
         self.push(to_ms, json!({"k":"gap","ms":to_ms,"from":from_ms,"to":to_ms,"why":why}));
     }
 
@@ -163,13 +176,15 @@ impl Recorder {
         let me = self.clone();
         tokio::spawn(async move {
             let mut n = 0u64;
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(FLUSH_SECS));
             loop {
                 tick.tick().await;
-                me.flush();
+                let m2 = me.clone();
+                let _ = tokio::task::spawn_blocking(move || m2.flush()).await;
                 n += 1;
-                if n % 720 == 1 {
-                    me.prune(crate::rpc::now_ms());
+                if n % 120 == 1 {
+                    let m3 = me.clone();
+                    let _ = tokio::task::spawn_blocking(move || m3.prune(crate::rpc::now_ms())).await;
                 }
             }
         });

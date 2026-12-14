@@ -146,6 +146,11 @@ impl Db {
                 ("DELETE FROM alloc_entries WHERE ts < ?", now - 14 * 86_400_000),
                 ("DELETE FROM learning_notes WHERE kind IN ('learning-mode-refit') AND ts < ?", cutoff),
                 ("DELETE FROM near_misses WHERE ts < ?", cutoff),
+                // X Monitor tables are append-only; nothing reads past a month (a missing table just returns an error that is ignored)
+                ("DELETE FROM x_results WHERE ts < ?", now - 30 * 86_400_000),
+                ("DELETE FROM x_follow WHERE ts < ?", now - 30 * 86_400_000),
+                ("DELETE FROM x_coins WHERE ts < ?", now - 30 * 86_400_000),
+                ("DELETE FROM x_handles WHERE ts < ?", now - 180 * 86_400_000), // handle history is kept longer (rename detection)
             ] {
                 removed += c.execute(sql, params![arg]).unwrap_or(0);
             }
@@ -153,7 +158,7 @@ impl Db {
             let _ = c.execute_batch("PRAGMA incremental_vacuum(400); PRAGMA wal_checkpoint(PASSIVE);");
         }
         let last = self.kv_get("db.vacuum_ms").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        if now - last > 7 * 86_400_000 && self.position_open_count() == 0 {
+        if now - last > 30 * 86_400_000 && self.position_open_count() == 0 {
             self.kv_set("db.vacuum_ms", &now.to_string());
             if last > 0 {
                 let c = self.conn.lock().unwrap();
@@ -555,6 +560,12 @@ impl Db {
 
     /// Aggregates of one lane's closed real trades without loading them: (trades, wins, sum of wins, sum of losses, total P/L, best, worst,
     /// first entry ms, fees paid, failed buys, failed cost).
+    /// (closed rows, newest closed row id, sum of their P&L) of a lane: a cheap fingerprint that changes whenever a position closes.
+    pub fn closed_fingerprint(&self, lane: &str) -> (i64, i64, f64) {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(pnl_sol),0) FROM positions WHERE lane=? AND state='CLOSED'", params![lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap_or((0, 0, 0.0))
+    }
+
     pub fn lane_aggregate(&self, lane: &str) -> LaneAgg {
         let c = self.conn.lock().unwrap();
         let mut a = LaneAgg::default();
@@ -782,6 +793,28 @@ mod tests {
         db.conn.lock().unwrap().execute_batch("CREATE TRIGGER no_ins BEFORE INSERT ON positions BEGIN SELECT RAISE(ABORT,'nope'); END;").unwrap();
         assert_eq!(db.insert_position(&pos("b", "NEW")), 0);
         assert_eq!(db.position_by_id(id).unwrap().mint, "KEEP");
+    }
+
+    #[test]
+    fn housekeeping_prunes_the_append_only_x_monitor_tables() {
+        let db = Db::open(":memory:").unwrap();
+        let now = 400 * 86_400_000i64;
+        db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TABLE x_results(rkey TEXT PRIMARY KEY, ts INTEGER NOT NULL, state TEXT, json TEXT);
+                 CREATE TABLE x_follow(id INTEGER PRIMARY KEY AUTOINCREMENT, rest_id TEXT, ts INTEGER NOT NULL);
+                 CREATE TABLE x_coins(mint TEXT PRIMARY KEY, ts INTEGER NOT NULL);
+                 CREATE TABLE x_handles(rest_id TEXT, handle TEXT, ts INTEGER NOT NULL);
+                 INSERT INTO x_results VALUES('old',1000,'ok','{}'),('new',399*86400000,'ok','{}');
+                 INSERT INTO x_follow(rest_id,ts) VALUES('a',1000),('b',399*86400000);
+                 INSERT INTO x_coins VALUES('m1',1000),('m2',399*86400000);
+                 INSERT INTO x_handles VALUES('a','h',1000),('a','h2',399*86400000);",
+            )
+            .unwrap();
+        });
+        assert!(db.housekeeping(now, 14, "explorer") >= 4);
+        let n = |t: &str| db.with_conn(|c| c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap());
+        assert_eq!((n("x_results"), n("x_follow"), n("x_coins"), n("x_handles")), (1, 1, 1, 1));
     }
 
     #[test]

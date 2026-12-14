@@ -689,6 +689,9 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     let mut last_warn = String::new();
     let mut stop = stop;
     let day_start = |n: i64| crate::timefmt::local_day_start(n);
+    // the day's Scam Shield summary and the funnel are dozens of scans over the decisions table: refreshed every 15 s, not every 2 s
+    let mut last_slow_view = 0i64;
+    let mut slow_cache: Option<(u32, u32, u32)> = None;
     loop {
         tokio::select! {
             _ = stop.changed() => { if *stop.borrow() { break; } }
@@ -735,9 +738,14 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 } else {
                     status(&hub, AgentId::MemecoinMonitor, StatusColor::Amber, "Connecting to the live feed");
                 }
-                let (checked, blocked, passed, by) = db.summary(day_start(now));
-                hub.emit(EngineEvent::ShieldSummary { ts: now, checked, blocked, passed, by_reason: by });
-                hub.emit(EngineEvent::Funnel(funnel_view(&ctx, day_start(now), now)));
+                if now - last_slow_view >= SLOW_VIEW_MS || slow_cache.is_none() {
+                    last_slow_view = now;
+                    let (checked, blocked, passed, by) = db.summary(day_start(now));
+                    hub.emit(EngineEvent::ShieldSummary { ts: now, checked, blocked, passed, by_reason: by });
+                    hub.emit(EngineEvent::Funnel(funnel_view(&ctx, day_start(now), now)));
+                    slow_cache = Some((checked, blocked, passed));
+                }
+                let (_, blocked, passed) = slow_cache.unwrap_or((0, 0, 0));
                 ctx.xmon.tick(now);
                 let chk = ctx.checking.load(Ordering::Relaxed);
                 status(&hub, AgentId::ScamShield, if chk > 0 { StatusColor::Green } else { StatusColor::Amber }, format!("Checking {chk} coins. Today: {blocked} blocked, {passed} passed"));
@@ -1416,7 +1424,7 @@ fn life_count(ctx: &Ctx) -> usize {
 }
 
 /// Does this coin need an evaluation now? The same conditions `life_eval` uses to return early, so skipping a coin changes nothing.
-fn life_due(ctx: &Ctx, c: &LifeCoin, version: u64, now: i64) -> bool {
+fn life_due(ctx: &Ctx, styles: &[String], c: &LifeCoin, version: u64, now: i64) -> bool {
     if now >= c.until || matches!(c.shield, ShieldVerdict::Blocked(_)) {
         return true; // it leaves the book
     }
@@ -1433,8 +1441,11 @@ fn life_due(ctx: &Ctx, c: &LifeCoin, version: u64, now: i64) -> bool {
     }
     let st = &ctx.cfg.strategies;
     let at = c.t0 + age.div_euclid(1000) * 1000;
-    st.styles().iter().any(|s| crate::strategies::is_special_time(s, st, c.t0, at))
+    styles.iter().any(|s| crate::strategies::is_special_time(s, st, c.t0, at))
 }
+
+/// How often the main loop recomputes the day's Scam Shield summary and the funnel (heavy scans of the decisions table).
+pub const SLOW_VIEW_MS: i64 = 15_000;
 
 /// A veto that is about the coin's state right now, not about the coin itself: a retry a little later may pass.
 fn veto_is_transient(why: &str) -> bool {
@@ -1472,8 +1483,9 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         // only the coins that have something to do this second are taken out of the book and evaluated (a new trade, a special moment,
         // the idle check, the explorer's moment, the end of the watch): at thousands of coins a second this is the CPU that matters
         let mints: Vec<String> = {
+            let styles = ctx.cfg.strategies.styles(); // once a second, not once per coin
             let g = ctx.life.lock().unwrap();
-            g.iter().filter(|(m, c)| life_due(&ctx, c, ctx.trader.feed.store.life_version(m).unwrap_or(0), now)).map(|(m, _)| m.clone()).collect()
+            g.iter().filter(|(m, c)| life_due(&ctx, &styles, c, ctx.trader.feed.store.life_version(m).unwrap_or(0), now)).map(|(m, _)| m.clone()).collect()
         };
         for m in mints {
             life_tick(&ctx, &m, now).await;

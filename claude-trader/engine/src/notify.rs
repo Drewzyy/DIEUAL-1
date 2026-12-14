@@ -32,11 +32,16 @@ pub const WEBHOOK_SECRET_FIELD: &str = "webhook-secret";
 
 pub struct ConnSecrets {
     make: Box<dyn Fn(&str) -> KeyStore + Send + Sync>,
+    /// Secret reads are OS keyring calls (blocking IO): remembered for `SECRET_CACHE_SECS`, and dropped on every save or remove here.
+    cache: std::sync::Mutex<BTreeMap<String, (std::time::Instant, Option<String>)>>,
 }
+
+const SECRET_CACHE_SECS: u64 = 60;
 
 impl ConnSecrets {
     pub fn system(dir: std::path::PathBuf) -> ConnSecrets {
         ConnSecrets {
+            cache: Default::default(),
             make: Box::new(move |name| {
                 let acct: &'static str = match name {
                     "discord-url" => "connector-discord-url",
@@ -51,6 +56,7 @@ impl ConnSecrets {
     pub fn in_memory() -> ConnSecrets {
         let map: Arc<std::sync::Mutex<BTreeMap<String, Arc<crate::secrets::MemoryBackend>>>> = Default::default();
         ConnSecrets {
+            cache: Default::default(),
             make: Box::new(move |name| {
                 let b = map.lock().unwrap().entry(name.to_string()).or_insert_with(|| Arc::new(crate::secrets::MemoryBackend::new())).clone();
                 KeyStore::with_backends(Some(b), Arc::new(crate::secrets::MemoryBackend::new()))
@@ -58,12 +64,21 @@ impl ConnSecrets {
         }
     }
     pub fn get(&self, name: &str) -> Option<String> {
-        (self.make)(name).load().filter(|v| !v.is_empty())
+        if let Some((at, v)) = self.cache.lock().unwrap().get(name) {
+            if at.elapsed().as_secs() < SECRET_CACHE_SECS {
+                return v.clone();
+            }
+        }
+        let v = (self.make)(name).load().filter(|v| !v.is_empty());
+        self.cache.lock().unwrap().insert(name.to_string(), (std::time::Instant::now(), v.clone()));
+        v
     }
     pub fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        self.cache.lock().unwrap().remove(name);
         (self.make)(name).save_raw(value).map(|_| ()).map_err(|e| mask(&e))
     }
     pub fn remove(&self, name: &str) {
+        self.cache.lock().unwrap().remove(name);
         let _ = (self.make)(name).remove();
     }
     fn all_values(&self) -> Vec<String> {
@@ -922,6 +937,16 @@ mod tests {
         assert_eq!(db.kv_get("app.updated_from"), None);
         on_app_start(&db, "0.1.6", 2);
         assert_eq!(db.kv_get("app.updated_from").as_deref(), Some("0.1.5"));
+    }
+
+    #[test]
+    fn secrets_are_cached_and_a_save_or_remove_shows_at_once() {
+        let s = ConnSecrets::in_memory();
+        assert_eq!(s.get("discord-url"), None);
+        s.set("discord-url", "https://discord.com/api/webhooks/1/abcdefghijklmnopqrstuvwxyz").unwrap();
+        assert!(s.get("discord-url").is_some(), "a save drops the cached miss");
+        s.remove("discord-url");
+        assert_eq!(s.get("discord-url"), None, "a remove drops the cached value");
     }
 
     #[test]

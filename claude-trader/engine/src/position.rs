@@ -152,6 +152,11 @@ impl Position {
         }
     }
 
+    /// The fields an exit-loop tick can change; equal keys mean there is nothing new to write to SQLite.
+    pub fn persisted_key(&self) -> (u8, u64, u64, u64, u32, Option<i64>, bool, u32, usize, u64) {
+        (self.state as u8, self.peak_price.to_bits(), self.last_price.to_bits(), self.tokens_remaining.to_bits(), self.tranches_done, self.soft_since_ms, self.taper_done, self.sell_fails, self.stages.len(), self.realized_sol.to_bits())
+    }
+
     pub fn is_live(&self) -> bool {
         matches!(self.state, PosState::Open | PosState::Selling | PosState::Buying)
     }
