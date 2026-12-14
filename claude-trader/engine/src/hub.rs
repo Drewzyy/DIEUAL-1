@@ -63,6 +63,36 @@ pub struct Hub {
     ext_commands: Mutex<Option<Arc<dyn Fn(&str) -> String + Send + Sync>>>,
 }
 
+/// True for the origins of pages served from this machine: the desktop app (tauri) and the local dev server. The host must match
+/// exactly (`http://localhost.evil.com` and `http://127.0.0.1.evil.com` are refused); a port is allowed.
+pub fn origin_allowed(origin: &str) -> bool {
+    if origin == "null" {
+        return true; // file:// and sandboxed local pages
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else { return false };
+    if !matches!(scheme, "http" | "https" | "tauri") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        // [::1]:1420
+        match v6.split_once(']') {
+            Some((h, tail)) if tail.is_empty() || tail.starts_with(':') => format!("[{h}]"),
+            _ => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    let port_ok = match authority.rsplit_once(':') {
+        Some((_, p)) if !authority.ends_with(']') => p.parse::<u16>().is_ok(),
+        _ => true,
+    };
+    port_ok && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost")
+}
+
 impl Hub {
     pub fn new() -> Arc<Hub> {
         let (tx, _) = broadcast::channel(4096);
@@ -271,14 +301,22 @@ impl Hub {
         let local = l.local_addr().map_err(|e| e.to_string())?;
         tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = l.accept().await else { continue };
+                let (sock, _) = match l.accept().await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        // EMFILE / ENOBUFS and friends persist for a while: back off instead of spinning a core
+                        self.log(format!("ui socket accept failed: {e}"));
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
                 let hub = self.clone();
                 tokio::spawn(async move {
                     // only pages served from this machine may talk to the engine (the kill switch lives on this socket)
                     let check = |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
                         let ok = match req.headers().get("origin").and_then(|v| v.to_str().ok()) {
                             None => true,
-                            Some(o) => o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost") || o.starts_with("tauri://") || o.starts_with("http://tauri.localhost") || o == "null",
+                            Some(o) => origin_allowed(o),
                         };
                         if ok { Ok(resp) } else { Err(tokio_tungstenite::tungstenite::http::Response::builder().status(403).body(None).unwrap()) }
                     };
@@ -319,6 +357,16 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_check_matches_the_host_exactly() {
+        for ok in ["http://localhost", "http://localhost:5173", "http://127.0.0.1:1420", "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "http://[::1]:1420", "null"] {
+            assert!(origin_allowed(ok), "{ok}");
+        }
+        for bad in ["http://localhost.evil.com", "http://127.0.0.1.evil.com", "http://localhostevil.com", "https://evil.com", "http://evil.com/http://localhost", "http://localhost@evil.com", "http://127.0.0.1:abc", "ftp://localhost", ""] {
+            assert!(!origin_allowed(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn feed_health_and_funnel_keep_only_the_latest_and_never_flood_the_history() {

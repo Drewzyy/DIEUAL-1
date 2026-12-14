@@ -16,8 +16,57 @@ use tokio_tungstenite::{client_async, WebSocketStream};
 pub type Ws = WebSocketStream<TlsStream<TcpStream>>;
 
 /// Hide API keys in URLs and strings before they are logged.
-/// Masks `api-key=...`, `api_key=...`, `key=...` query values and long path tokens after `/v0/` style prefixes.
+/// Masks `api-key=...`, `api_key=...`, `key=...` query values and key-like URL path segments (`/v2/<key>`, `/<token>/`).
 pub fn mask(s: &str) -> String {
+    mask_paths(&mask_query(s))
+}
+
+/// A path segment that looks like a secret: a version prefix is followed by it (`/v2/<anything 8+>`), or it is 16+ characters
+/// of [A-Za-z0-9_-] with at least one digit (QuickNode / Alchemy / Ankr / Triton tokens, Discord webhook tokens).
+fn secret_segment(seg: &str, after_version: bool) -> bool {
+    let ok_chars = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok_chars {
+        return false;
+    }
+    if after_version && seg.len() >= 8 {
+        return true;
+    }
+    seg.len() >= 16 && seg.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn mask_paths(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ',')).unwrap_or(tail.len());
+        let (url, after) = tail.split_at(end);
+        let (path_part, tailq) = match url.find(|c| c == '?' || c == '#') {
+            Some(q) => url.split_at(q),
+            None => (url, ""),
+        };
+        let mut segs = path_part.split('/');
+        out.push_str(segs.next().unwrap_or("")); // host[:port]
+        let mut prev_version = false;
+        for seg in segs {
+            out.push('/');
+            if secret_segment(seg, prev_version) {
+                out.push_str("***");
+            } else {
+                out.push_str(seg);
+            }
+            let b = seg.as_bytes();
+            prev_version = b.len() >= 2 && b.len() <= 3 && b[0] == b'v' && b[1..].iter().all(|c| c.is_ascii_digit());
+        }
+        out.push_str(tailq);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
@@ -146,6 +195,12 @@ async fn open_tcp(host: &str, port: u16, proxy: Option<&ProxyCfg>) -> Result<Tcp
 
 /// Connect a wss:// WebSocket (proxy aware, extra CA aware).
 pub async fn connect_wss(url: &str) -> Result<Ws, String> {
+    // the whole connect (TCP, proxy CONNECT, TLS, WebSocket handshake) is bounded: a half-open socket after sleep/wake or a wifi
+    // change must not hang the single reconnect loop forever
+    tokio::time::timeout(Duration::from_secs(20), connect_wss_inner(url)).await.map_err(|_| "connect timeout (tcp, tls or websocket handshake)".to_string())?
+}
+
+async fn connect_wss_inner(url: &str) -> Result<Ws, String> {
     let rest = url.strip_prefix("wss://").ok_or("only wss:// urls are supported")?;
     let (hostport, _path) = rest.split_once('/').unwrap_or((rest, ""));
     let (host, port) = match hostport.rsplit_once(':') {
@@ -166,8 +221,15 @@ pub async fn connect_wss(url: &str) -> Result<Ws, String> {
 }
 
 /// reqwest client. Picks up proxy env automatically; adds the extra CA bundle if present.
+/// One shared client (connection pool, keep-alive, CA bundle loaded once); `reqwest::Client` is a cheap handle. It has no overall
+/// timeout (large downloads use it), so callers that must not hang set a per-request timeout.
 pub fn http_client() -> reqwest::Client {
-    let mut b = reqwest::Client::builder().user_agent("claude-trader/0.2").pool_max_idle_per_host(4);
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(build_http_client).clone()
+}
+
+fn build_http_client() -> reqwest::Client {
+    let mut b = reqwest::Client::builder().user_agent("claude-trader/0.2").pool_max_idle_per_host(4).connect_timeout(Duration::from_secs(10));
     if let Some(pem) = extra_ca_pem() {
         if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
             for c in certs {
@@ -188,6 +250,18 @@ mod tests {
         assert_eq!(mask("wss://a/?key=SECRET"), "wss://a/?key=***");
         assert_eq!(mask("no secrets here"), "no secrets here");
         assert!(!mask("https://rpc/?API-KEY=zzz").contains("zzz"));
+    }
+
+    #[test]
+    fn masks_keys_in_url_paths() {
+        assert_eq!(mask("https://solana-mainnet.g.alchemy.com/v2/aB3dE5gH7jK9mN1pQ3sT5vW7yZ"), "https://solana-mainnet.g.alchemy.com/v2/***");
+        assert_eq!(mask("rpc send: error sending request for url (https://x.quiknode.pro/0123456789abcdef0123456789abcdef01234567/)"), "rpc send: error sending request for url (https://x.quiknode.pro/***/)");
+        assert_eq!(mask("wss://mainnet.helius-rpc.com/?api-key=SECRET"), "wss://mainnet.helius-rpc.com/?api-key=***");
+        assert_eq!(mask("https://discord.com/api/webhooks/123456789012345678/AbCdEf0123456789AbCdEf0123456789"), "https://discord.com/api/webhooks/***/***");
+        // ordinary URLs stay readable
+        assert_eq!(mask("https://frontend-api.pump.fun/coins/latest?limit=5"), "https://frontend-api.pump.fun/coins/latest?limit=5");
+        assert_eq!(mask("https://api.mainnet-beta.solana.com"), "https://api.mainnet-beta.solana.com");
+        assert_eq!(mask("wss://pumpportal.fun/api/data"), "wss://pumpportal.fun/api/data");
     }
 
     #[test]

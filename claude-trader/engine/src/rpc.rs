@@ -74,7 +74,7 @@ impl Rpc {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.limiter.acquire().await;
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-        let resp = self.http.post(self.url()).json(&body).send().await.map_err(|e| mask(&format!("rpc send: {e}")))?;
+        let resp = self.http.post(self.url()).timeout(Duration::from_secs(8)).json(&body).send().await.map_err(|e| mask(&format!("rpc send: {e}")))?;
         let status = resp.status();
         if status.as_u16() == 429 {
             return Err("rpc rate limited (429)".into());

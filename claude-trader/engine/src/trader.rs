@@ -132,6 +132,7 @@ impl Trader {
     #[allow(clippy::too_many_arguments)]
     pub fn with_executor(cfg: Config, db: Arc<Db>, hub: Arc<Hub>, feed: TradeFeed, rpc: Option<Arc<Rpc>>, sol_usd: f64, logs_dir: PathBuf, replay: bool, exec: Arc<dyn Executor>) -> Arc<Trader> {
         let now = now_ms();
+        crate::learning::set_explorer_style(&cfg.learning_mode.explorer.style);
         let mut styles = vec!["momentum".to_string()];
         styles.push(cfg.entry.paper_variant.style.clone());
         // the paper-only deep-curve sprint lane (SPEC 6c), with its own exits (SOL-reserve stops)
@@ -1118,7 +1119,13 @@ impl Trader {
         }
         let mut n = 0;
         for mut p in self.db.load_live_positions() {
-            let Some(lane) = self.lane(&p.lane) else { continue };
+            let Some(lane) = self.lane(&p.lane) else {
+                // the lane was renamed, removed or is not built: an OPEN row must never sit in SQLite unmanaged and uncounted
+                p.force_close(now, "lane-removed");
+                self.db.save_position(&p);
+                self.hub.log(format!("TRADE[{}] restart: lane no longer exists, {} closed at its last price ({:+.4} SOL)", p.lane, p.symbol, p.pnl_sol));
+                continue;
+            };
             p.state = PosState::Open; // a sell that was in flight left no fill in the DB: it did not happen
             self.db.save_position(&p);
             {
@@ -2045,6 +2052,27 @@ mod tests {
         let p = db.position_by_id(id).unwrap();
         assert_eq!(p.stages.len(), 1, "exactly one sell happened");
         assert_eq!(p.state, PosState::Closed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_open_position_of_a_removed_lane_is_closed_on_restart_not_orphaned() {
+        let dir = std::env::temp_dir().join(format!("ct-trader-orphan-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(test_cfg(), db.clone(), &dir);
+        let mut p = Position::new_buying("gone-lane", "ORPH", "S", "C", "CV", 0.1, now_ms() - 60_000, 150.0);
+        p.state = PosState::Open;
+        p.entry_price = 1e-7;
+        p.tokens_initial = 1_000_000.0;
+        p.tokens_remaining = 1_000_000.0;
+        p.last_price = 1.2e-7;
+        p.id = db.insert_position(&p);
+        db.save_position(&p);
+        assert_eq!(t.resume(), 0);
+        let q = db.position_by_id(p.id).unwrap();
+        assert_eq!((q.state, q.exit_reason.as_str()), (PosState::Closed, "lane-removed"));
+        assert!((q.pnl_sol - (0.12 - 0.1)).abs() < 1e-9, "{}", q.pnl_sol);
+        assert!(db.load_live_positions().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

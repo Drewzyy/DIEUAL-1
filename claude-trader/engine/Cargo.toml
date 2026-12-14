@@ -31,6 +31,7 @@ chacha20poly1305 = "0.10"
 sha2 = "0.10"
 getrandom = "0.2"
 flate2 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 # OS secure storage: Windows Credential Manager, macOS Keychain, Linux kernel keyring. Anything else uses the encrypted file.
 [target.'cfg(unix)'.dependencies]

@@ -245,6 +245,21 @@ impl Position {
         self.pnl_pct = if self.size_sol > 0.0 { self.pnl_sol / self.size_sol * 100.0 } else { 0.0 };
     }
 
+    /// Closes a position that can no longer be managed (its lane is gone) at its last known price, with no further fees.
+    /// Paper only: the remaining tokens are credited at `last_price` (the entry price when none was seen).
+    pub fn force_close(&mut self, now_ms: i64, reason: &str) {
+        let px = if self.last_price > 0.0 { self.last_price } else { self.entry_price };
+        let value = self.tokens_remaining * px;
+        self.realized_sol += value;
+        self.gross_exit_sol += value;
+        self.tokens_sold += self.tokens_remaining;
+        self.tokens_remaining = 0.0;
+        self.state = PosState::Closed;
+        self.exit_ms = Some(now_ms);
+        self.exit_reason = reason.to_string();
+        self.finish_pnl();
+    }
+
     /// A buy that never filled: only the failed attempt's fees were paid.
     pub fn fail_buy(&mut self, failed_fees: &FeeBreakdown, now_ms: i64, why: &str) {
         self.fees.add(failed_fees);

@@ -985,7 +985,7 @@ impl Curriculum {
         let _ = wins_model;
         let (collected, pnl, wins): (i64, f64, i64) = self.db.with_conn(|c| c.query_row("SELECT COUNT(*), COALESCE(SUM(pnl_sol),0), COALESCE(SUM(pnl_sol>0),0) FROM positions WHERE lane=? AND state='CLOSED' AND kind='trade'", params![style], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap_or((0, 0.0, 0)));
         let day_ms = 86_400_000i64;
-        let today0 = now - now.rem_euclid(day_ms);
+        let today0 = crate::timefmt::local_day_start(now);
         let per_day = self.per_day(&style, now, 14);
         let trades_today = per_day.last().map(|d| d.learning).unwrap_or(0);
         let _ = today0;
@@ -1029,17 +1029,19 @@ impl Curriculum {
     /// Trades started per day for the last `days` days: the explorer ("learning") and every other lane ("main").
     pub fn per_day(&self, style: &str, now: i64, days: i64) -> Vec<DayView> {
         let day_ms = 86_400_000i64;
-        let start = now - now.rem_euclid(day_ms) - (days - 1) * day_ms;
+        // local days: the buckets roll over at the user's midnight, like the top bar and the daily loss limit
+        let off = crate::timefmt::offset_ms_at(now);
+        let start = crate::timefmt::local_day_start(now) - (days - 1) * day_ms;
         let rows: Vec<(i64, i64, i64)> = self.db.with_conn(|c| {
-            let Ok(mut st) = c.prepare("SELECT entry_ms/86400000, lane=?1, COUNT(*) FROM positions WHERE entry_ms>=?2 AND kind='trade' GROUP BY 1,2") else { return vec![] };
-            st.query_map(params![style, start], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            let Ok(mut st) = c.prepare("SELECT (entry_ms+?3)/86400000, lane=?1, COUNT(*) FROM positions WHERE entry_ms>=?2 AND kind='trade' GROUP BY 1,2") else { return vec![] };
+            st.query_map(params![style, start, off], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         });
         (0..days)
             .map(|i| {
-                let d = start / day_ms + i;
+                let d = (start + off).div_euclid(day_ms) + i;
                 let learning = rows.iter().filter(|r| r.0 == d && r.1 == 1).map(|r| r.2).sum::<i64>() as u32;
                 let main = rows.iter().filter(|r| r.0 == d && r.1 == 0).map(|r| r.2).sum::<i64>() as u32;
-                DayView { day: crate::timefmt::date_local(d * day_ms + day_ms / 2), learning, main }
+                DayView { day: crate::timefmt::date_local(d * day_ms - off + day_ms / 2), learning, main }
             })
             .collect()
     }

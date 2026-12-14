@@ -689,7 +689,7 @@ pub fn scan_learning(db: &Db) {
 
 /// Real totals of one local day from closed trades.
 pub fn day_summary(db: &Db, date: &str) -> Option<Event> {
-    let lines: Vec<crate::report::TradeLine> = db.closed_trades_all().iter().filter(|p| crate::timefmt::date_local(p.exit_ms.unwrap_or(p.entry_ms)) == date).map(crate::report::TradeLine::from_position).collect();
+    let lines: Vec<crate::report::TradeLine> = db.closed_trades_real().iter().filter(|p| crate::timefmt::date_local(p.exit_ms.unwrap_or(p.entry_ms)) == date).map(crate::report::TradeLine::from_position).collect();
     if lines.is_empty() {
         return None;
     }
@@ -922,6 +922,27 @@ mod tests {
         assert_eq!(db.kv_get("app.updated_from"), None);
         on_app_start(&db, "0.1.6", 2);
         assert_eq!(db.kv_get("app.updated_from").as_deref(), Some("0.1.5"));
+    }
+
+    #[test]
+    fn the_daily_summary_leaves_out_shadow_and_learning_lanes_like_the_top_bar() {
+        let db = Db::open(":memory:").unwrap();
+        let t = 1_800_000_000_000i64;
+        let add = |lane: &str, mint: &str, pnl: f64| {
+            let mut p = crate::position::Position::new_buying(lane, mint, "S", "C", "CV", 0.1, t, 150.0);
+            p.state = crate::position::PosState::Closed;
+            p.exit_ms = Some(t + 1000);
+            p.pnl_sol = pnl;
+            p.id = db.insert_position(&p);
+            db.save_position(&p);
+        };
+        add("momentum", "A", 0.2);
+        add("shadow", "B", 5.0);
+        add("shadow-breakout", "C", 5.0);
+        add("explorer", "D", 7.0);
+        let Some(Event::DailySummary { trades, pnl_sol, .. }) = day_summary(&db, &crate::timefmt::date_local(t)) else { panic!() };
+        assert_eq!(trades, 1);
+        assert!((pnl_sol - 0.2).abs() < 1e-9, "{pnl_sol}");
     }
 }
 

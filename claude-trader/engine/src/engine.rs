@@ -218,6 +218,8 @@ pub struct Ctx {
     picked: AtomicU32,
     /// The coin lifecycle book of the strategy lanes (SPEC 4g): every launched coin, evaluated over its whole life.
     life: std::sync::Mutex<std::collections::HashMap<String, LifeCoin>>,
+    /// Coins taken out of `life` while `life_tick` evaluates them: a verdict that arrives meanwhile is parked here and merged back.
+    life_inflight: std::sync::Mutex<std::collections::HashMap<String, Option<ShieldVerdict>>>,
     /// Recent X community scores seen (one per coin), for the running bar of the attention lanes.
     x_scores: std::sync::Mutex<std::collections::VecDeque<f64>>,
     /// Live thesis signals from followed X accounts, by coin (SPEC 4e-2).
@@ -653,6 +655,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         observing: AtomicU32::new(0),
         picked: AtomicU32::new(0),
         life: Default::default(),
+        life_inflight: Default::default(),
         x_scores: Default::default(),
         thesis: Default::default(),
     });
@@ -683,7 +686,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     let mut health = crate::health::HealthTracker::default();
     let mut last_warn = String::new();
     let mut stop = stop;
-    let day_start = |n: i64| n - n.rem_euclid(86_400_000);
+    let day_start = |n: i64| crate::timefmt::local_day_start(n);
     loop {
         tokio::select! {
             _ = stop.changed() => { if *stop.borrow() { break; } }
@@ -1387,12 +1390,27 @@ fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: 
 fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
     if let Some(c) = ctx.life.lock().unwrap().get_mut(mint) {
         c.shield = v;
+        return;
+    }
+    // the coin is out of the book for a lifecycle evaluation right now: park the verdict, `life_tick` merges it when the coin goes back
+    if let Some(slot) = ctx.life_inflight.lock().unwrap().get_mut(mint) {
+        *slot = Some(v);
+    }
+}
+
+/// The merge `life_tick` does when an evaluated coin goes back into the book: a verdict that arrived meanwhile wins unless the coin is
+/// already blocked.
+fn merge_parked_verdict(c: &mut LifeCoin, parked: Option<ShieldVerdict>) {
+    if let Some(v) = parked {
+        if !matches!(c.shield, ShieldVerdict::Blocked(_)) || matches!(v, ShieldVerdict::Blocked(_)) {
+            c.shield = v;
+        }
     }
 }
 
 /// Coins in the lifecycle book right now.
 fn life_count(ctx: &Ctx) -> usize {
-    ctx.life.lock().unwrap().len()
+    ctx.life.lock().unwrap().len() + ctx.life_inflight.lock().unwrap().len()
 }
 
 /// Does this coin need an evaluation now? The same conditions `life_eval` uses to return early, so skipping a coin changes nothing.
@@ -1619,8 +1637,15 @@ async fn market_tick(ctx: &Arc<Ctx>, now: i64) {
 
 /// Run the strategy lanes once on one coin of the lifecycle book. Returns false when the coin has left the book.
 async fn life_tick(ctx: &Arc<Ctx>, mint: &str, now: i64) -> bool {
-    let Some(mut c) = ctx.life.lock().unwrap().remove(mint) else { return false };
+    let mut c = {
+        let mut g = ctx.life.lock().unwrap();
+        let Some(c) = g.remove(mint) else { return false };
+        ctx.life_inflight.lock().unwrap().insert(mint.to_string(), None);
+        c
+    };
     let keep = life_eval(ctx, &mut c, now).await;
+    let parked = ctx.life_inflight.lock().unwrap().remove(mint).flatten();
+    merge_parked_verdict(&mut c, parked);
     if keep {
         ctx.life.lock().unwrap().insert(mint.to_string(), c);
     } else {
@@ -2317,7 +2342,7 @@ mod tests {
             None => crate::holder_checks::HolderChecks::new(rpc.clone(), db.clone()),
         };
         let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc, ShieldOpts { relax_egress: false }, rc);
-        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), x_scores: Default::default(), thesis: Default::default() })
+        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), life_inflight: Default::default(), x_scores: Default::default(), thesis: Default::default() })
     }
 
     fn create() -> FeedMsg {
@@ -3260,6 +3285,28 @@ mod tests {
             x += 100.0;
             i += 1;
         }
+    }
+
+    #[tokio::test]
+    async fn a_verdict_that_arrives_while_the_coin_is_being_evaluated_is_not_lost() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = now_ms();
+        life_register(&ctx, &t, t0, ShieldVerdict::Pending, t0 + 60_000);
+        // what life_tick does at the start of an evaluation
+        let mut c = ctx.life.lock().unwrap().remove(&t.mint).unwrap();
+        ctx.life_inflight.lock().unwrap().insert(t.mint.clone(), None);
+        assert_eq!(life_count(&ctx), 1, "the coin in flight still counts");
+        // the chain stage of process_token finishes meanwhile
+        life_set_verdict(&ctx, &t.mint, ShieldVerdict::Passed(Box::new(lane_facts(&ctx, &t))));
+        let parked = ctx.life_inflight.lock().unwrap().remove(&t.mint).flatten();
+        assert!(parked.is_some(), "the verdict was dropped");
+        merge_parked_verdict(&mut c, parked);
+        assert!(matches!(c.shield, ShieldVerdict::Passed(_)));
+        // a coin that is already blocked stays blocked against a later pass
+        c.shield = ShieldVerdict::Blocked("X".into());
+        merge_parked_verdict(&mut c, Some(ShieldVerdict::Pending));
+        assert!(matches!(c.shield, ShieldVerdict::Blocked(_)));
     }
 
     async fn run_book(ctx: &Arc<Ctx>, mint: &str) {

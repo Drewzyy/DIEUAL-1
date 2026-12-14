@@ -389,6 +389,28 @@ pub fn is_shadow(lane: &str) -> bool {
     lane == SHADOW_LANE || lane.starts_with("shadow-")
 }
 
+static EXPLORER_STYLE: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// Remembers the learning lane's name (set once by the trader) so SQL summaries that have no config at hand can leave it out.
+pub fn set_explorer_style(style: &str) {
+    if let Ok(mut g) = EXPLORER_STYLE.write() {
+        *g = style.to_string();
+    }
+}
+
+/// The learning lane's name ("explorer" until the trader says otherwise).
+pub fn explorer_style() -> String {
+    match EXPLORER_STYLE.read() {
+        Ok(g) if !g.is_empty() => g.clone(),
+        _ => "explorer".to_string(),
+    }
+}
+
+/// A lane whose trades count toward the real totals (top bar, daily summary, Days notes): not a shadow test, not the learning lane.
+pub fn counts_as_real(lane: &str) -> bool {
+    !is_shadow(lane) && lane != explorer_style()
+}
+
 /// The lane a shadow lane tests.
 pub fn lane_of_shadow(shadow: &str) -> Option<String> {
     if shadow == SHADOW_LANE {

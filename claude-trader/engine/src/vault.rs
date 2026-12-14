@@ -613,12 +613,13 @@ fn write_trade(db: &Db, root: &Path, st: &VaultSettings, p: &Position) {
         write_coin(db, root, &p.mint, &p.symbol, &decisions);
     }
     if st.days {
-        write_day(db, root, &day_of(p.exit_ms.unwrap_or(p.entry_ms)));
+        let at = p.exit_ms.unwrap_or(p.entry_ms);
+        write_day(db, root, &day_of(at), at);
     }
 }
 
 fn write_coin(db: &Db, root: &Path, mint: &str, symbol: &str, decisions: &[DecisionRow]) {
-    let trades: Vec<Position> = db.closed_trades_all().into_iter().filter(|t| t.mint == mint).collect();
+    let trades: Vec<Position> = db.closed_trades_of_mint(mint);
     let notes: Vec<_> = learning::notes_all(db).into_iter().filter(|n| n.4 == mint).collect();
     let (name, sym2, creator, seen) = db.token_name(mint).unwrap_or_default();
     let sym = if symbol.is_empty() { sym2 } else { symbol.to_string() };
@@ -627,16 +628,19 @@ fn write_coin(db: &Db, root: &Path, mint: &str, symbol: &str, decisions: &[Decis
 
 fn day_window(date: &str, any_ms_in_day: i64) -> (i64, i64) {
     let _ = date;
-    let off = crate::timefmt::offset_ms();
-    let local = any_ms_in_day + off;
-    let start = local.div_euclid(86_400_000) * 86_400_000 - off;
-    (start, start + 86_400_000)
+    let start = crate::timefmt::local_day_start(any_ms_in_day);
+    // 36 h after the start is always inside the next local day (23 to 25 h days around a clock change)
+    (start, crate::timefmt::local_day_start(start + 36 * 3_600_000))
 }
 
-fn write_day(db: &Db, root: &Path, date: &str) {
-    let trades: Vec<Position> = db.closed_trades_all().into_iter().filter(|p| day_of(p.exit_ms.unwrap_or(p.entry_ms)) == date).collect();
+/// The Days note of `date` (a moment inside it is `any_ms`). Real lanes only: the shadow tests and the learning lane are left out of
+/// the totals, like the top bar. Nothing is written when the day had no real trade.
+fn write_day(db: &Db, root: &Path, date: &str, any_ms: i64) {
+    let (from, to) = day_window(date, any_ms);
+    let trades = db.closed_trades_real_between(from, to);
     let Some(first) = trades.first() else { return };
-    write_day_at(db, root, date, trades.clone(), first.exit_ms.unwrap_or(first.entry_ms));
+    let at = first.exit_ms.unwrap_or(first.entry_ms);
+    write_day_at(db, root, date, trades, at);
 }
 
 /// The Days note of `date` (a moment inside it is `any_ms`), with or without trades.
@@ -656,8 +660,8 @@ pub fn on_market_mode(db: &Db, now_ms: i64) {
     let Some((root, st)) = root_if_on(db) else { return };
     let _ = st;
     let date = day_of(now_ms);
-    let trades: Vec<Position> = db.closed_trades_all().into_iter().filter(|p| day_of(p.exit_ms.unwrap_or(p.entry_ms)) == date).collect();
-    write_day_at(db, &root, &date, trades, now_ms);
+    let (from, to) = day_window(&date, now_ms);
+    write_day_at(db, &root, &date, db.closed_trades_real_between(from, to), now_ms);
 }
 
 fn write_lessons(db: &Db, root: &Path) {
@@ -679,7 +683,7 @@ fn write_lessons(db: &Db, root: &Path) {
 }
 
 fn write_index(db: &Db, root: &Path, now_ms: i64) {
-    put(db, root, "Index.md", &render_index(root, db.closed_trades_all().len(), now_ms));
+    put(db, root, "Index.md", &render_index(root, db.closed_trades_count(), now_ms));
 }
 
 /// Called when a trade closes (after the learning journal row was written). Does nothing when disconnected.
@@ -1005,7 +1009,7 @@ pub fn backfill(db: &Db) -> Result<BackfillResult, String> {
     let (root, st) = root_if_on(db).ok_or("Choose your vault folder first.")?;
     let mut r = BackfillResult::default();
     let trades = db.closed_trades_all();
-    let mut days = std::collections::BTreeSet::new();
+    let mut days: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     let mut coins = std::collections::BTreeSet::new();
     let count = |w: Option<Wrote>, kept: &mut u32| -> bool {
         if w == Some(Wrote::KeptYours) {
@@ -1021,15 +1025,16 @@ pub fn backfill(db: &Db) -> Result<BackfillResult, String> {
                 r.trades += 1;
             }
         }
-        days.insert(day_of(p.exit_ms.unwrap_or(p.entry_ms)));
+        let at = p.exit_ms.unwrap_or(p.entry_ms);
+        days.insert(day_of(at), at);
         coins.insert((p.mint.clone(), p.symbol.clone()));
     }
     for (mint, _) in learning::notes_all(db).into_iter().filter(|n| !n.4.is_empty()).map(|n| (n.4, ())) {
         coins.insert((mint, String::new()));
     }
     if st.days {
-        for d in &days {
-            write_day(db, &root, d);
+        for (d, at) in &days {
+            write_day(db, &root, d, *at);
             r.days += 1;
         }
     }

@@ -421,15 +421,22 @@ impl Db {
     }
 
     /// Insert a new position row (state BUYING is written BEFORE the paper buy) and return its id.
+    /// Inserts the row and returns its id (0 when the INSERT failed; nothing is overwritten then). The INSERT and the rowid read
+    /// happen under ONE lock: last_insert_rowid is per connection, so another thread inserting in between would hand back its id.
     pub fn insert_position(&self, p: &Position) -> i64 {
-        {
+        let id = {
             let c = self.conn.lock().unwrap();
-            let _ = c.execute(
+            match c.execute(
                 "INSERT INTO positions(lane,mint,symbol,creator,curve,state,kind,entry_ms,size_sol,sol_usd) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 params![p.lane, p.mint, p.symbol, p.creator, p.curve, p.state.as_str(), p.kind, p.entry_ms, p.size_sol, p.sol_usd],
-            );
-        }
-        let id = self.conn.lock().unwrap().last_insert_rowid();
+            ) {
+                Ok(_) => c.last_insert_rowid(),
+                Err(e) => {
+                    eprintln!("db: insert position failed ({} {}): {e}", p.lane, p.mint);
+                    return 0;
+                }
+            }
+        };
         let mut q = p.clone();
         q.id = id;
         self.save_position(&q);
@@ -462,6 +469,8 @@ impl Db {
         );
         let Ok(mut st) = c.prepare(&sql) else { return vec![] };
         let rows = st.query_map(args, |r| {
+            let row_id = r.get::<_, i64>(0).unwrap_or(-1);
+            let decode = |r: &rusqlite::Row| -> rusqlite::Result<Position> {
             let f = |i: usize| r.get::<_, Option<f64>>(i).map(|v| v.unwrap_or(0.0));
             let stages: String = r.get::<_, Option<String>>(33)?.unwrap_or_default();
             Ok(Position {
@@ -472,8 +481,8 @@ impl Db {
                 creator: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                 curve: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                 state: PosState::parse(&r.get::<_, String>(6)?),
-                kind: r.get(7)?,
-                entry_ms: r.get(8)?,
+                kind: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "trade".into()),
+                entry_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
                 size_sol: f(9)?,
                 entry_price: f(10)?,
                 entry_mcap_usd: f(11)?,
@@ -500,8 +509,20 @@ impl Db {
                 slippage_pct: f(36)?,
                 plan: r.get::<_, Option<String>>(38)?.and_then(|j| serde_json::from_str(&j).ok()),
             })
+            };
+            Ok(decode(r).map_err(|e| (row_id, e.to_string())))
         });
-        rows.map(|it| it.flatten().collect()).unwrap_or_default()
+        let Ok(rows) = rows else { return vec![] };
+        let mut out = vec![];
+        for it in rows {
+            match it {
+                Ok(Ok(p)) => out.push(p),
+                // a row that cannot be decoded must never vanish silently (an OPEN position would be orphaned)
+                Ok(Err((id, why))) => eprintln!("db: positions row {id} could not be read and was skipped: {why}"),
+                Err(e) => eprintln!("db: positions read error: {e}"),
+            }
+        }
+        out
     }
 
     /// Positions that must be managed after a restart: OPEN or SELLING (a SELLING row means the engine died
@@ -581,6 +602,34 @@ impl Db {
     /// Every closed real trade, any lane, oldest exit first (the Obsidian vault backfill reads this).
     pub fn closed_trades_all(&self) -> Vec<Position> {
         self.query_positions("state='CLOSED' AND kind='trade' ORDER BY exit_ms,id", &[])
+    }
+
+    const REAL_LANES_SQL: &'static str = "lane!='shadow' AND lane NOT LIKE 'shadow-%' AND lane!=?";
+
+    /// Closed real trades of the lanes that count toward the totals (no shadow tests, no learning lane), oldest exit first.
+    pub fn closed_trades_real(&self) -> Vec<Position> {
+        let ex = crate::learning::explorer_style();
+        self.query_positions(&format!("state='CLOSED' AND kind='trade' AND {} ORDER BY exit_ms,id", Self::REAL_LANES_SQL), &[&ex])
+    }
+
+    /// Same, only those that finished in `[from_ms, to_ms)` (the local-day window of a summary).
+    pub fn closed_trades_real_between(&self, from_ms: i64, to_ms: i64) -> Vec<Position> {
+        let ex = crate::learning::explorer_style();
+        self.query_positions(
+            &format!("state='CLOSED' AND kind='trade' AND {} AND COALESCE(exit_ms,entry_ms)>=? AND COALESCE(exit_ms,entry_ms)<? ORDER BY exit_ms,id", Self::REAL_LANES_SQL),
+            &[&ex, &from_ms, &to_ms],
+        )
+    }
+
+    /// Every closed real trade of one coin (any lane), oldest exit first.
+    pub fn closed_trades_of_mint(&self, mint: &str) -> Vec<Position> {
+        self.query_positions("state='CLOSED' AND kind='trade' AND mint=? ORDER BY exit_ms,id", &[&mint])
+    }
+
+    /// How many closed real trades there are (any lane).
+    pub fn closed_trades_count(&self) -> usize {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*) FROM positions WHERE state='CLOSED' AND kind='trade'", [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as usize
     }
 
     /// Scam Shield decisions of one coin, oldest first (observation rows left out).
@@ -700,6 +749,39 @@ mod tests {
 
     fn row(mint: &str, outcome: &str, reason: &str) -> DecisionRow {
         DecisionRow { ts: 1000, mint: mint.into(), symbol: "S".into(), stage: "chain".into(), outcome: outcome.into(), reason: reason.into(), detail: "d".into(), verdict: "HIGH".into() }
+    }
+
+    fn pos(lane: &str, mint: &str) -> Position {
+        Position::new_buying(lane, mint, "S", "C", "CV", 0.1, 1000, 150.0)
+    }
+
+    #[test]
+    fn concurrent_inserts_each_get_their_own_row_id() {
+        let db = std::sync::Arc::new(Db::open(":memory:").unwrap());
+        let mut hs = vec![];
+        for t in 0..8 {
+            let db = db.clone();
+            hs.push(std::thread::spawn(move || {
+                (0..40).map(|i| (db.insert_position(&pos(&format!("lane{t}"), &format!("m{t}-{i}"))), format!("m{t}-{i}"))).collect::<Vec<_>>()
+            }));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for h in hs {
+            for (id, mint) in h.join().unwrap() {
+                assert!(id > 0 && seen.insert(id), "id {id} handed out twice");
+                assert_eq!(db.position_by_id(id).unwrap().mint, mint, "the row of id {id} belongs to another insert");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_insert_returns_zero_and_overwrites_nothing() {
+        let db = Db::open(":memory:").unwrap();
+        let id = db.insert_position(&pos("a", "KEEP"));
+        assert!(id > 0);
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER no_ins BEFORE INSERT ON positions BEGIN SELECT RAISE(ABORT,'nope'); END;").unwrap();
+        assert_eq!(db.insert_position(&pos("b", "NEW")), 0);
+        assert_eq!(db.position_by_id(id).unwrap().mint, "KEEP");
     }
 
     #[test]
