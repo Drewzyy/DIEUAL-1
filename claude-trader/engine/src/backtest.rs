@@ -290,7 +290,7 @@ fn trade_rules(cfg: &Config, trades: &[Trade], now_ms: i64, momentum: Option<(f6
     let slot_txs: Vec<SlotTx> = trades.iter().map(|x| SlotTx { slot: x.slot, payer: x.user.clone(), recv_ms: x.recv_ms }).collect();
     let sigs: Vec<String> = trades.iter().map(|x| x.signature.clone()).collect();
     let hit = rules::bundle_rules(&slot_txs, &[], &HashSet::new(), now_ms).filter(|h| h.code != "BUNDLE_SUPPLY");
-    let mut results = vec![rules::bundle_check(hit, cfg.filters.reject_bundle, &sigs), rules::wash_volume_rule(trades, now_ms)];
+    let mut results = vec![rules::bundle_check(hit, cfg.filters.reject_bundle, &sigs), rules::wash_volume_rule_with(trades, now_ms, cfg.filters.wash_min_buyers_60s, cfg.filters.wash_top3_share_pct)];
     results.extend(rules::curve_type_rules(trades.iter().any(|t| t.mayhem), trades.iter().any(|t| t.non_sol_quote)));
     if let Some((launch_mcap, now_mcap, peak)) = momentum {
         results.extend(rules::momentum_pre_buy(launch_mcap, now_mcap, peak));

@@ -1663,6 +1663,19 @@ pub struct Filters {
     /// Graded Scam Shield signals from traders' public rules (volume against market cap, holder similarity, funding clusters, one-way launch candle, botted chart, concentration, fees paid).
     #[serde(default)]
     pub signals: SignalCfg,
+    /// Wash volume (SPEC 11b #5), the momentum lane's pre-buy: at least this many distinct buyer wallets in the last 60 s ...
+    #[serde(default = "default_wash_min_buyers")]
+    pub wash_min_buyers_60s: u32,
+    /// ... and the three busiest wallets under this share (%) of the trades (the slow lanes use the same share over the coin's whole life).
+    #[serde(default = "default_wash_top3_share")]
+    pub wash_top3_share_pct: f64,
+}
+
+fn default_wash_min_buyers() -> u32 {
+    15
+}
+fn default_wash_top3_share() -> f64 {
+    40.0
 }
 
 /// Thresholds of the graded signals (`signals.rs`). Every one is a trader's stated rule from a video transcript (credited in the Settings
@@ -1956,6 +1969,9 @@ impl Config {
             return Err("marketMode: the interval is at least 30 s, the Cold size and open multipliers are above 0 and at most 1 (it can only reduce risk), the point lines are above 0, the windows above 0".into());
         }
         self.validate_6g()?;
+        if self.filters.wash_min_buyers_60s == 0 || !(1.0..=100.0).contains(&self.filters.wash_top3_share_pct) {
+            return Err("filters: washMinBuyers60s must be at least 1 and washTop3SharePct between 1 and 100".into());
+        }
         self.learning_mode.check()?;
         let s = &self.slicing;
         if s.trigger_impact_pct <= 0.0 || s.chunk_impact_pct <= 0.0 || s.chunk_impact_pct > s.trigger_impact_pct || s.max_chunks < 2 || s.gap_secs_min > s.gap_secs_max {

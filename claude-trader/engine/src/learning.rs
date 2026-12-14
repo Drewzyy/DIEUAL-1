@@ -76,6 +76,8 @@ pub const PARAMS: &[Param] = &[
     Param { key: "observation.minPriceChangePct", label: "Price rise for a full score (%)", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.observation.min_price_change_pct, set: |t, v| t.cfg.observation.min_price_change_pct = v },
     Param { key: "entry.minBuySellRatio", label: "Buy/sell ratio needed to buy", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.entry.min_buy_sell_ratio, set: |t, v| t.cfg.entry.min_buy_sell_ratio = v },
     Param { key: "entry.minUniqueBuyers30s", label: "Unique buyers needed in 30 s", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.entry.min_unique_buyers30s as f64, set: |t, v| t.cfg.entry.min_unique_buyers30s = v as u32 },
+    // paper only: the wash-volume buyer minimum (shipped 15) may be loosened by the curriculum within the usual 20% bound
+    Param { key: "entry.washMinBuyers60s", label: "Distinct buyers needed in the last 60 s (wash volume check)", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.filters.wash_min_buyers_60s as f64, set: |t, v| t.cfg.filters.wash_min_buyers_60s = v as u32 },
     Param { key: "entry.curveSolMin", label: "Lowest SOL in the curve to buy", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.entry.curve_sol_min, set: |t, v| t.cfg.entry.curve_sol_min = v },
     Param { key: "entry.curveSolMax", label: "Highest SOL in the curve to buy", integer: false, kind: Kind::Entry(false), get: |t| t.cfg.entry.curve_sol_max, set: |t, v| t.cfg.entry.curve_sol_max = v },
     Param { key: "entry.minHolders", label: "Wallets needed for a full score", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.entry.min_holders as f64, set: |t, v| t.cfg.entry.min_holders = v as u32 },
@@ -3709,6 +3711,11 @@ mod tests {
                 }
             }
         }
+        // the wash-volume buyer minimum is a bounded entry gate of the momentum lane (paper only), shipped 15, at most 20% looser
+        let base = lane_baseline(&c, "momentum");
+        assert!(matches!(lane_param(&c, "momentum", "entry.washMinBuyers60s").unwrap().kind, Kind::Entry(true)));
+        assert!(check_lane_proposal(&c, "momentum", &base, &base, "entry.washMinBuyers60s", 12.0).is_ok());
+        assert!(check_lane_proposal(&c, "momentum", &base, &base, "entry.washMinBuyers60s", 8.0).is_err());
         // the new lane's gates are whitelisted and bounded
         for key in ["xThesis.minPullbackPct", "xThesis.maxMoveFastPct", "xThesis.maxMcapSol", "xThesis.entryWindowMins"] {
             assert!(matches!(lane_param(&c, "x-thesis", key).unwrap().kind, Kind::Entry(_)), "{key}");

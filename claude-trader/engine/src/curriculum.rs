@@ -1260,7 +1260,11 @@ mod tests {
             let base = crate::learning::lane_baseline(&c, &lane);
             let mut t = base.clone();
             let moved = apply_dial(&lm, 0.0, &c, &lane, &mut t);
-            assert_eq!(t.cfg.filters, base.cfg.filters, "{lane}: Scam Shield filters must not move");
+            // every Scam Shield filter is fixed; the one exception is the wash-volume buyer minimum, a whitelisted entry gate (paper only)
+            let mut f = t.cfg.filters.clone();
+            f.wash_min_buyers_60s = base.cfg.filters.wash_min_buyers_60s;
+            assert_eq!(f, base.cfg.filters, "{lane}: Scam Shield filters must not move");
+            assert!(t.cfg.filters.wash_min_buyers_60s <= base.cfg.filters.wash_min_buyers_60s, "{lane}: wash volume may only loosen");
             assert_eq!(t.cfg.risk, base.cfg.risk, "{lane}: size and loss limits must not move");
             assert_eq!(t.cfg.fees, base.cfg.fees, "{lane}: fees must not move");
             assert_eq!(t.cfg.paper, base.cfg.paper);

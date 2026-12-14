@@ -505,12 +505,17 @@ impl Shield {
 
     /// Pre-buy checks on the full observation data: wash volume, chase risk, bundle patterns on real payers.
     pub fn pre_buy(&self, trades: &[Trade], facts: &ChainFacts) -> Vec<CheckResult> {
+        self.pre_buy_with(trades, facts, self.cfg.filters.wash_min_buyers_60s)
+    }
+
+    /// `pre_buy` with the wash-volume buyer minimum of the lane's own (possibly learned, paper-only) settings.
+    pub fn pre_buy_with(&self, trades: &[Trade], facts: &ChainFacts, wash_min_buyers: u32) -> Vec<CheckResult> {
         let now = now_ms();
         let slot_txs: Vec<SlotTx> = trades.iter().map(|x| SlotTx { slot: x.slot, payer: x.user.clone(), recv_ms: x.recv_ms }).collect();
         let ex = if self.cfg.filters.exclude_curve_and_pool_accounts { facts.excluded.clone() } else { HashSet::new() };
         let sigs: Vec<String> = trades.iter().map(|x| x.signature.clone()).collect();
         let hit = bundle_rules(&slot_txs, &[], &ex, now).filter(|h| h.code != "BUNDLE_SUPPLY");
-        let mut v = vec![bundle_check(hit, self.cfg.filters.reject_bundle, &sigs), wash_volume_rule(trades, now)];
+        let mut v = vec![bundle_check(hit, self.cfg.filters.reject_bundle, &sigs), wash_volume_rule_with(trades, now, wash_min_buyers, self.cfg.filters.wash_top3_share_pct)];
         // a coin that turns out to be mayhem or non-SOL quote in its own trade events is excluded too
         v.extend(curve_type_rules(trades.iter().any(|t| t.mayhem), trades.iter().any(|t| t.non_sol_quote)));
         v
@@ -524,7 +529,7 @@ impl Shield {
         let ex = if self.cfg.filters.exclude_curve_and_pool_accounts { facts.excluded.clone() } else { HashSet::new() };
         let sigs: Vec<String> = trades.iter().map(|x| x.signature.clone()).collect();
         let hit = bundle_rules(&slot_txs, &[], &ex, now).filter(|h| h.code != "BUNDLE_SUPPLY");
-        let mut v = vec![bundle_check(hit, self.cfg.filters.reject_bundle, &sigs), crate::shield::rules::wash_share_rule(trades)];
+        let mut v = vec![bundle_check(hit, self.cfg.filters.reject_bundle, &sigs), crate::shield::rules::wash_share_rule_with(trades, self.cfg.filters.wash_top3_share_pct)];
         v.extend(curve_type_rules(trades.iter().any(|t| t.mayhem), trades.iter().any(|t| t.non_sol_quote)));
         v
     }

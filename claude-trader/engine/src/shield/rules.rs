@@ -620,11 +620,16 @@ pub fn dev_snipe_graded(sigs: &[(String, u64, bool)], create_sig: &str) -> (Chec
 
 /// At least 15 distinct buyer wallets in the last 60 s, and the top 3 wallets under 40% of trades [est].
 pub fn wash_volume_rule(trades: &[Trade], now_ms: i64) -> CheckResult {
+    wash_volume_rule_with(trades, now_ms, 15, 40.0)
+}
+
+/// `wash_volume_rule` with the thresholds from `filters.washMinBuyers60s` and `filters.washTop3SharePct` (defaults 15 and 40).
+pub fn wash_volume_rule_with(trades: &[Trade], now_ms: i64, min_buyers: u32, max_share_pct: f64) -> CheckResult {
     let name = "wash_volume";
     let recent: Vec<&Trade> = trades.iter().filter(|t| now_ms - t.recv_ms <= 60_000).collect();
     let buyers: HashSet<&str> = recent.iter().filter(|t| t.is_buy).map(|t| t.user.as_str()).collect();
-    if buyers.len() < 15 {
-        return CheckResult::block(name, "WASH_VOLUME", format!("Only {} distinct buyer wallets in the last 60 s (needs 15), volume looks thin or staged.", buyers.len()));
+    if buyers.len() < min_buyers as usize {
+        return CheckResult::block(name, "WASH_VOLUME", format!("Only {} distinct buyer wallets in the last 60 s (needs {min_buyers}), volume looks thin or staged.", buyers.len()));
     }
     let mut per: HashMap<&str, usize> = HashMap::new();
     for t in &recent {
@@ -634,8 +639,8 @@ pub fn wash_volume_rule(trades: &[Trade], now_ms: i64) -> CheckResult {
     counts.sort_unstable_by(|a, b| b.cmp(a));
     let top3: usize = counts.iter().take(3).sum();
     let share = top3 as f64 / recent.len().max(1) as f64 * 100.0;
-    if share >= 40.0 {
-        return CheckResult::block(name, "WASH_VOLUME", format!("Top 3 wallets make {share:.0}% of trades (limit 40%)."));
+    if share >= max_share_pct {
+        return CheckResult::block(name, "WASH_VOLUME", format!("Top 3 wallets make {share:.0}% of trades (limit {max_share_pct:.0}%)."));
     }
     CheckResult::pass(name, format!("{} distinct buyers in 60 s; top 3 wallets make {share:.0}% of trades.", buyers.len()))
 }
@@ -644,6 +649,10 @@ pub fn wash_volume_rule(trades: &[Trade], now_ms: i64) -> CheckResult {
 /// the last minute) fits the momentum lane's moment and would block every slow entry. Here the three busiest wallets must make
 /// under 40% of ALL the coin's trades, judged once there are at least 20 trades.
 pub fn wash_share_rule(trades: &[Trade]) -> CheckResult {
+    wash_share_rule_with(trades, 40.0)
+}
+
+pub fn wash_share_rule_with(trades: &[Trade], max_share_pct: f64) -> CheckResult {
     let name = "wash_volume";
     if trades.len() < 20 {
         return CheckResult::pass(name, format!("{} trades so far: too few to judge the top-3 share.", trades.len()));
@@ -655,8 +664,8 @@ pub fn wash_share_rule(trades: &[Trade]) -> CheckResult {
     let mut counts: Vec<usize> = per.values().copied().collect();
     counts.sort_unstable_by(|a, b| b.cmp(a));
     let share = counts.iter().take(3).sum::<usize>() as f64 / trades.len() as f64 * 100.0;
-    if share >= 40.0 {
-        return CheckResult::block(name, "WASH_VOLUME", format!("Top 3 wallets make {share:.0}% of all trades (limit 40%)."));
+    if share >= max_share_pct {
+        return CheckResult::block(name, "WASH_VOLUME", format!("Top 3 wallets make {share:.0}% of all trades (limit {max_share_pct:.0}%)."));
     }
     CheckResult::pass(name, format!("Top 3 wallets make {share:.0}% of {} trades.", trades.len()))
 }
@@ -1003,6 +1012,21 @@ mod tests {
         assert_eq!(wash_volume_rule(&many, 2000).outcome, Outcome::Pass);
         // old trades do not count
         assert_eq!(wash_volume_rule(&many, 100_000).code, "WASH_VOLUME");
+    }
+
+    #[test]
+    fn wash_volume_thresholds_are_settings_with_the_old_values_as_defaults() {
+        let some: Vec<Trade> = (0..8).map(|i| trade(&format!("w{i}"), true, 1000)).collect();
+        assert_eq!(wash_volume_rule(&some, 2000).code, "WASH_VOLUME", "15 buyers by default");
+        assert_eq!(wash_volume_rule_with(&some, 2000, 5, 40.0).outcome, Outcome::Pass, "5 buyers when the setting says 5");
+        let mut t: Vec<Trade> = (0..15).map(|i| trade(&format!("w{i}"), true, 1000)).collect();
+        for _ in 0..30 {
+            t.push(trade("w0", true, 1000));
+        }
+        assert_eq!(wash_volume_rule_with(&t, 2000, 15, 40.0).code, "WASH_VOLUME");
+        assert_eq!(wash_volume_rule_with(&t, 2000, 15, 90.0).outcome, Outcome::Pass, "the share limit is a setting too");
+        let c = crate::config::Config::from_json(include_str!("../../../config.json")).unwrap();
+        assert_eq!((c.filters.wash_min_buyers_60s, c.filters.wash_top3_share_pct), (15, 40.0));
     }
 
     #[test]

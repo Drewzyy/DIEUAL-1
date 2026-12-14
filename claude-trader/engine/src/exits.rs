@@ -171,6 +171,10 @@ pub fn evaluate_r(pos: &mut Position, m: &Market, cfg: &Config, reserve: Option<
     if pos.tranches_done == 0 && hold >= st.from_seconds as f64 && hold <= st.to_seconds as f64 && pct < st.min_pct {
         return Some(ExitAction::all("stall"));
     }
+    // NOTE (review finding, left unchanged on purpose: no trading values change in the bug-fix pass): with the shipped main-lane
+    // values (hardStopPct -15, softStopPct -10 held 15 s, bleederExit.belowPct -20) this rule can practically never fire, because the
+    // hard and soft stops above sell first; only a gap through -15 to under -20 inside one tick reaches it, and the hard stop still wins.
+    // To make it live, set exits.bleederExit.belowPct between the soft and hard stop (for example -12), or drop the rule.
     let b = &ex.bleeder_exit;
     if hold > b.after_seconds as f64 && pct < b.below_pct && pos.pct(pos.peak_price) <= b.peak_never_above_pct {
         return Some(ExitAction::all("bleeder"));

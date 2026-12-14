@@ -16,7 +16,9 @@
     "requireCommunityChecks": { "minSocialLinks": 1, "requireImage": true },
     "graded": { "enabled": true, "maxLaunchSlotPullSol": 16, "maxSingleWalletPullSol": 11, "maxLaunchGroupSupplyPct": 40 },
     "signals": { "enabled": true, "volumeMinRatio": 0.5, "volumeMaxAgeMins": 60, "blockVolume": false, "similarityCv": 0.15, "similarityTop": 5, "similarityBlockOf": 4, "fundingWindowMins": 60, "fundingBlockOf": 4, "onewayMult": 2, "onewaySecs": 20, "bottedSizeCv": 0.08, "top1FlagPct": 3.5, "top1BlockPct": 8, "top10FlagPct": 20, "top10BlockPct": 35, "feesMinSol": 1.5, "feesRequiredProgressPct": 80, "holderRpcChecks": true },
-    "funder": { "enabled": true, "minLaunches": 2, "deadShare": 0.8, "minBadCreators": 2, "hubCreators": 25, "freshHours": 48, "budgetMs": 4000 }
+    "funder": { "enabled": true, "minLaunches": 2, "deadShare": 0.8, "minBadCreators": 2, "hubCreators": 25, "freshHours": 48, "budgetMs": 4000 },
+    "washMinBuyers60s": 15,
+    "washTop3SharePct": 40
   },
   "observation": {
     "minScore": 80, "minUniqueBuyers": 5, "minBuySellRatio": 2.0, "minPriceChangePct": 5

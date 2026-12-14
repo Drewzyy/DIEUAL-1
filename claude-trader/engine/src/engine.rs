@@ -260,6 +260,8 @@ struct LifeCoin {
     /// The paper explorer's one decision for this coin happens at this age (ms), drawn at random once; `explore_done` after it.
     explore_at: i64,
     explore_done: bool,
+    /// Lanes whose entry was vetoed for a reason that changes with time: (earliest next try, tries so far). The lane is not done yet.
+    veto_retry: std::collections::HashMap<String, (i64, u32)>,
 }
 
 /// What the launch itself and the creator's record say about a coin (SPEC 6g).
@@ -1136,7 +1138,7 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         shadow_picked = false;
     }
     if picked || dip_eligible || shadow_picked {
-        let d = decide(ctx.shield.pre_buy(&trades, &facts).into_iter().collect());
+        let d = decide(ctx.shield.pre_buy_with(&trades, &facts, main_t.cfg.filters.wash_min_buyers_60s).into_iter().collect());
         record(&ctx, &t, "pre-buy", &d);
         if d.block.is_some() {
             picked = false;
@@ -1384,7 +1386,7 @@ fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: 
             g.remove(&old);
         }
     }
-    g.entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false, boost: None, explore_at, explore_done: false });
+    g.entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false, boost: None, explore_at, explore_done: false, veto_retry: Default::default() });
 }
 
 fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
@@ -1432,6 +1434,28 @@ fn life_due(ctx: &Ctx, c: &LifeCoin, version: u64, now: i64) -> bool {
     let st = &ctx.cfg.strategies;
     let at = c.t0 + age.div_euclid(1000) * 1000;
     st.styles().iter().any(|s| crate::strategies::is_special_time(s, st, c.t0, at))
+}
+
+/// A veto that is about the coin's state right now, not about the coin itself: a retry a little later may pass.
+fn veto_is_transient(why: &str) -> bool {
+    why.starts_with("Scam Shield pre-buy: WASH_VOLUME")
+        || why.starts_with("Scam Shield signal")
+        || why.contains("RugCheck / on-chain check")
+        || why.starts_with("X Monitor block")
+        || why.contains("has not finished its checks")
+        || why.contains("could not check the coin")
+}
+
+pub const VETO_RETRY_GAP_MS: i64 = 15_000;
+pub const VETO_RETRY_MAX: u32 = 3;
+
+/// Decides what a veto means for a lane: `Some(next_try_ms)` when the lane should try again later, `None` when the veto is final.
+/// Retries only while the watch has at least one more gap left and only a few times (each try repeats the shared checks).
+fn veto_retry_at(why: &str, tries: u32, now: i64, until: i64) -> Option<i64> {
+    if !veto_is_transient(why) || tries >= VETO_RETRY_MAX || now + VETO_RETRY_GAP_MS >= until {
+        return None;
+    }
+    Some(now + VETO_RETRY_GAP_MS)
 }
 
 /// The lifecycle loop: once a second every coin in the book is evaluated by every strategy lane, but only when a new trade arrived
@@ -1771,6 +1795,9 @@ async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() || ctx.trader.mode_pauses(style) {
             continue;
         }
+        if c.veto_retry.get(style).map(|(at, _)| now < *at).unwrap_or(false) {
+            continue; // vetoed a moment ago for a passing reason: wait for the retry time
+        }
         let lst = ctx.trader.lane_strategies(style); // the lane's own settings, learned changes included
         if let Some(why) = crate::strategies::watch_over(style, &lst, &trades, t0, now) {
             note_near_miss(ctx, style, &t, &trades, &info, now);
@@ -1812,8 +1839,15 @@ async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                 }
                 match v {
                     Err(why) => {
-                        c.done.insert(style.clone());
-                        lane_decision(ctx, &t, style, "block", "LANE_VETO", &format!("The rules said enter ({detail}) but {why}"));
+                        let tries = c.veto_retry.get(style).map(|(_, n)| *n).unwrap_or(0);
+                        if let Some(at) = veto_retry_at(&why, tries, now, c.until) {
+                            // a passing cause (a thin minute, a signal, a failed lookup): try again later instead of losing the coin for good
+                            c.veto_retry.insert(style.clone(), (at, tries + 1));
+                            c.closest.insert(style.clone(), format!("held back ({why}), trying again"));
+                        } else {
+                            c.done.insert(style.clone());
+                            lane_decision(ctx, &t, style, "block", "LANE_VETO", &format!("The rules said enter ({detail}) but {why}"));
+                        }
                     }
                     Ok(size_factor) => {
                         c.done.insert(style.clone());
@@ -3284,6 +3318,20 @@ mod tests {
             s.trade(x, &format!("k{i:02}"), true, 0.05);
             x += 100.0;
             i += 1;
+        }
+    }
+
+    #[test]
+    fn transient_vetoes_are_retried_a_few_times_while_the_watch_lasts_permanent_ones_are_not() {
+        let now = 1_000_000;
+        let until = now + 10 * 60_000;
+        for why in ["Scam Shield pre-buy: WASH_VOLUME", "Scam Shield signal VOLUME: thin", "Scam Shield: RugCheck / on-chain check (RPC_FAIL)", "X Monitor block: x"] {
+            assert_eq!(veto_retry_at(why, 0, now, until), Some(now + VETO_RETRY_GAP_MS), "{why}");
+            assert_eq!(veto_retry_at(why, VETO_RETRY_MAX, now, until), None, "gives up after a few tries");
+            assert_eq!(veto_retry_at(why, 0, until - 1000, until), None, "no retry when the watch is about to end");
+        }
+        for why in ["Creator rule: serial launcher", "Scam Shield pre-buy: BUNDLE", "Scam Shield: MINT_AUTHORITY"] {
+            assert_eq!(veto_retry_at(why, 0, now, until), None, "{why}");
         }
     }
 

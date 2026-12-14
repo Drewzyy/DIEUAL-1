@@ -39,6 +39,16 @@ pub fn scaled_size(size: f64, factor: f64) -> f64 {
     (size * f * 1e9).round() / 1e9
 }
 
+/// After the Cold-mode cut and the no-RugCheck factor, a size under the fee gate would be refused on every entry and (as no trade
+/// closes to change anything) the lane would stay stuck. Lift it back up to the smallest size the gate accepts, but never above the
+/// lane's own size before those cuts, and never when the cuts did not apply.
+pub fn lift_to_viable(size: f64, uncut: f64, viable: f64) -> f64 {
+    if size >= uncut || !size.is_finite() {
+        return size;
+    }
+    size.max(viable.min(uncut))
+}
+
 pub struct Lane {
     pub style: String,
     pub risk: Mutex<RiskState>,
@@ -253,6 +263,11 @@ impl Trader {
     /// SOL the given lanes (all but `except`) hold in one coin right now.
     pub fn coin_exposure(&self, lanes: &[String], mint: &str, except: &str) -> f64 {
         self.lanes.iter().filter(|l| l.style != except && lanes.iter().any(|g| *g == l.style)).map(|l| l.live.lock().unwrap().values().filter(|p| p.mint == mint).map(|p| p.size_sol).sum::<f64>()).sum()
+    }
+
+    /// The smallest size at which the fee gate (priority fee plus tip at most 1% of the size) still passes, to the micro-SOL.
+    pub fn fee_gate_min_size(&self) -> f64 {
+        (((self.fee_gate_sol() / 0.01) - 1e-9).max(0.0) * 1e6).ceil() / 1e6
     }
 
     /// The fee that must stay under 1% of a trade (priority fee plus tip).
@@ -977,7 +992,9 @@ impl Trader {
         let mode_mult = if learning_lane { 1.0 } else { crate::market_mode::size_mult(&self.cfg.market_mode, mode) };
         let size_factor = if learning_lane { 1.0 } else { p.size_factor };
         let fixed = self.cfg.strategies.fixed_size_for(style).or_else(|| if learning_lane { Some(self.explorer_size()) } else { None });
-        let size = scaled_size(fixed.unwrap_or_else(|| lane.risk.lock().unwrap().size()), size_factor * mode_mult);
+        let uncut = fixed.unwrap_or_else(|| lane.risk.lock().unwrap().size());
+        let size = scaled_size(uncut, size_factor * mode_mult);
+        let size = if learning_lane { size } else { lift_to_viable(size, scaled_size(uncut, 1.0), self.fee_gate_min_size()) };
         // the Strategy allocator scales the size down by the lane's weight (never up), then the correlation guard keeps one coin from double exposure
         let size = self.alloc_size(style, size);
         let size = self.alloc_coin_room(style, &p.mint, size);
@@ -1794,6 +1811,23 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("position did not close");
+    }
+
+    #[test]
+    fn cold_mode_and_the_win_halving_never_push_a_lane_under_the_fee_gate() {
+        // 0.1 halved after wins is 0.05, Cold cuts it to 0.025: lifted back to the smallest size the gate accepts
+        assert!((lift_to_viable(0.025, 0.05, 0.05) - 0.05).abs() < 1e-12, "never above the lane's own size");
+        assert!((lift_to_viable(0.03, 0.06, 0.05) - 0.05).abs() < 1e-12, "x-thesis in Cold");
+        assert!((lift_to_viable(0.02, 0.04, 0.05) - 0.04).abs() < 1e-12, "a lane configured under the gate is not raised past its own size");
+        assert_eq!(lift_to_viable(0.1, 0.1, 0.05), 0.1, "no cut, no change");
+        assert_eq!(lift_to_viable(0.07, 0.1, 0.05), 0.07, "already viable");
+        let dir = std::env::temp_dir().join(format!("ct-gate-{}", now_ms()));
+        let (t, _h) = mk(test_cfg(), Arc::new(Db::open(":memory:").unwrap()), &dir);
+        let m = t.fee_gate_min_size();
+        let mut r = crate::risk::RiskState::new(&t.cfg.risk, 10.0, 0);
+        assert!(r.check_entry(0, "m", m, &t.fees, 100.0, 0.0).is_ok(), "the lifted size passes the fee gate ({m})");
+        assert!(r.check_entry(0, "n", m - 0.001, &t.fees, 100.0, 0.0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
