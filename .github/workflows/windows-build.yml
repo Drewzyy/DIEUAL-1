@@ -2,7 +2,8 @@ name: windows-build
 
 on:
   push:
-    paths: ["claude-trader/**", ".github/workflows/windows-build.yml"]
+    # docs-only commits must not make a signed release (every machine auto-installs it)
+    paths-ignore: ["docs/**", "claude-trader/docs/**", "claude-trader/docs/screenshots/**", "**/*.md"]
   workflow_dispatch:
 
 # Releases (the in-app updater reads them) are created from this branch only, with the built-in GITHUB_TOKEN.
@@ -49,7 +50,7 @@ jobs:
         run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js tests/worker-errors.test.js
       - name: Test the app helper logic (extension chip, update messages, chart scale)
         shell: bash
-        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts src/curriculumText.test.ts
+        run: node --test src/*.test.ts
       - name: Test the CI helper scripts
         shell: bash
         working-directory: claude-trader
@@ -75,6 +76,12 @@ jobs:
           else
             node scripts/ci-set-version.mjs "0.1.${{ github.run_number }}"
           fi
+      - name: Build the web part (the Rust app needs it to compile)
+        run: npm run build
+      - name: Test the engine (a red test blocks the release)
+        shell: bash
+        working-directory: claude-trader
+        run: cargo test --workspace
       - name: Build Windows app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -171,7 +178,7 @@ jobs:
         run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js tests/worker-errors.test.js
       - name: Test the app helper logic
         shell: bash
-        run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts src/chartScale.test.ts src/marketText.test.ts src/allocText.test.ts src/insightsText.test.ts src/followText.test.ts src/flowText.test.ts src/settingsSearch.test.ts src/riskText.test.ts src/platform.test.ts src/macInstall.test.ts src/curriculumText.test.ts
+        run: node --test src/*.test.ts
       - name: Test the CI helper scripts
         shell: bash
         working-directory: claude-trader
@@ -248,6 +255,10 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # Publishes are serialized (a later run can never be overtaken by an earlier one finishing last).
+    concurrency:
+      group: release
+      cancel-in-progress: false
     # One job makes the release from both builds, so two jobs never race to create it.
     needs: [build, build-mac]
     # Runs even when the Mac job failed or got no runner (GitHub macOS capacity runs out at times): then the release has the
@@ -294,12 +305,56 @@ jobs:
             echo "mac_asset=" >> "$GITHUB_OUTPUT"
           fi
           cat "$OUT/latest.json"
+          # created as a draft: nobody (the updater included) sees it until it has been checked
           gh release create "$TAG" "${FILES[@]}" "$OUT/latest.json" "$OUT/claude-trader-chrome-extension.zip" \
-            --target "${{ github.sha }}" --title "Claude Trader $VERSION" --notes-file "$OUT/notes.txt" --latest
+            --target "${{ github.sha }}" --title "Claude Trader $VERSION" --notes-file "$OUT/notes.txt" --draft
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "asset=$WIN" >> "$GITHUB_OUTPUT"
-      - name: Check what the app will download (latest.json, signatures, urls)
+      - name: Check the draft (assets, latest.json, signatures)
+        id: draft
         if: steps.release.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.release.outputs.tag }}"
+          OUT="$RUNNER_TEMP/release"
+          fail() { gh release delete "$TAG" --cleanup-tag --yes || true; echo "::error title=Draft removed::$1"; exit 1; }
+          # every local file is really on the draft, with the same size
+          for f in "$OUT"/*; do
+            n=$(basename "$f"); [ "$n" = notes.txt ] && continue
+            want=$(stat -c %s "$f")
+            got=$(gh api "repos/${{ github.repository }}/releases" --paginate --jq ".[] | select(.tag_name==\"$TAG\") | .assets[] | select(.name==\"$n\") | .size" | head -n 1)
+            [ "$want" = "$got" ] || fail "asset $n is missing or the wrong size on the draft ($got vs $want)"
+          done
+          # latest.json: right version, and each signature is exactly the .sig file next to the installer
+          node -e '
+            const fs=require("fs"),d=process.argv[1],v=process.argv[2];
+            const j=JSON.parse(fs.readFileSync(d+"/latest.json","utf8"));
+            if(j.version!==v) throw new Error("latest.json version "+j.version+" != "+v);
+            const ps=Object.entries(j.platforms||{}); if(!ps.length) throw new Error("no platforms");
+            for(const [k,p] of ps){ const f=decodeURIComponent(p.url.split("/").pop()); const sig=fs.readFileSync(d+"/"+f+".sig","utf8");
+              if(sig.trim()!==p.signature.trim()) throw new Error(k+": signature differs from "+f+".sig"); console.log("ok",k,f); }
+          ' "$OUT" "0.1.${{ github.run_number }}" || fail "latest.json did not match the uploaded files"
+      - name: Publish the release (undraft; latest only if no newer one exists)
+        id: publish
+        if: steps.draft.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.release.outputs.tag }}"
+          NEWER=$(gh api "repos/${{ github.repository }}/releases" --paginate --jq '.[] | select(.draft==false) | .tag_name' | sed -n 's/^v0\.1\.\([0-9][0-9]*\)$/\1/p' | awk -v c="${{ github.run_number }}" '$1>c' | head -n 1)
+          if [ -n "$NEWER" ]; then
+            echo "::warning title=Newer release exists::v0.1.$NEWER is already published, so $TAG is published but NOT marked latest."
+            gh release edit "$TAG" --draft=false --latest=false
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          else
+            gh release edit "$TAG" --draft=false --latest
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check what the app will download (latest.json, signatures, urls)
+        if: steps.publish.outcome == 'success' && steps.publish.outputs.latest == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -307,8 +362,8 @@ jobs:
           VERSION="0.1.${{ github.run_number }}"
           MAC="${{ steps.release.outputs.mac_asset }}"
           if ! node claude-trader/scripts/updater-verify.mjs remote --repo "${{ github.repository }}" --tag "${{ steps.release.outputs.tag }}" --version "$VERSION" --asset "${{ steps.release.outputs.asset }}" ${MAC:+--mac-asset "$MAC"}; then
-            # a broken release must not stay "latest": the apps would offer an update that cannot install
-            gh release delete "${{ steps.release.outputs.tag }}" --cleanup-tag --yes || true
-            echo "::error title=Release removed::The release failed the updater check, so it was deleted. The previous release is the latest again."
+            # last-resort rollback: back to a draft so it stops being latest
+            gh release edit "${{ steps.release.outputs.tag }}" --draft=true || gh release delete "${{ steps.release.outputs.tag }}" --cleanup-tag --yes || true
+            echo "::error title=Release pulled::The published release failed the updater check, so it was turned back into a draft."
             exit 1
           fi
