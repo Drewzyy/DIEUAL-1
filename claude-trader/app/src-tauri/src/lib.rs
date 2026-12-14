@@ -294,12 +294,6 @@ fn set_paper_fill(values: String, hub: tauri::State<Arc<Hub>>) -> String {
     hub.command(&format!("set-paper-fill:{values}"))
 }
 
-/// Daily loss limit switch: `{"enabled":bool,"mode":"paper"|"live"}` (JSON text).
-#[tauri::command]
-fn daily_loss(hub: tauri::State<Arc<Hub>>) -> String {
-    hub.command("daily-loss")
-}
-
 /// `on`, `off` or `off-confirmed` (live mode needs the confirmed form to turn it off).
 #[tauri::command]
 fn set_daily_loss(value: String, hub: tauri::State<Arc<Hub>>) -> String {
@@ -355,11 +349,6 @@ fn ext_pair_start(paths: tauri::State<AppPaths>) -> Result<String, String> {
 fn ext_unpair(paths: tauri::State<AppPaths>) -> Result<(), String> {
     engine::bridge::unpair(&open_db(&paths)?);
     Ok(())
-}
-
-#[tauri::command]
-fn ext_paired(paths: tauri::State<AppPaths>) -> bool {
-    open_db(&paths).map(|d| engine::bridge::is_paired(&d)).unwrap_or(false)
 }
 
 #[derive(serde::Serialize)]
@@ -578,7 +567,6 @@ pub fn run() {
             vault_backfill,
             open_link,
             set_paper_fill,
-            daily_loss,
             set_daily_loss,
             recorder_status,
             set_recorder,
@@ -587,7 +575,6 @@ pub fn run() {
             learning_command,
             ext_pair_start,
             ext_unpair,
-            ext_paired,
             get_startup,
             set_startup,
             set_autostart,

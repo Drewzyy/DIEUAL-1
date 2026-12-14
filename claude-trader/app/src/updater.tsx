@@ -146,7 +146,7 @@ export function UpdaterProvider({ openPositions, children }: { openPositions: nu
     set({ phase: "ready" });
   }, [set]);
 
-  // quiet check at startup and every 6 hours; the person still has to click to install
+  // quiet check at startup and every 6 hours; an update installs by itself when no position is open (see autoUpdate.ts), unless switched off
   useEffect(() => {
     const t0 = setTimeout(() => void doCheck(true), 4000);
     const t = setInterval(() => void doCheck(true), SIX_HOURS);
