@@ -276,7 +276,7 @@ pub const DIP_PARAMS: &[Param] = &[
 ];
 
 /// Which family a lane belongs to, from the config's lane names.
-fn family(cfg: &Config, lane: &str) -> &'static str {
+pub fn family(cfg: &Config, lane: &str) -> &'static str {
     let st = &cfg.strategies;
     if lane == MAIN_LANE {
         "momentum"
@@ -441,6 +441,12 @@ fn check_with(p: Option<&'static Param>, family: &str, baseline: &Tuned, current
     }
     let mut t = current.clone();
     (p.set)(&mut t, v);
+    valid_for(family, &t)?;
+    Ok(v)
+}
+
+/// Is this tuning still a valid configuration for a lane of this family? (the same checks the learning loop applies to a change)
+pub fn valid_for(family: &str, t: &Tuned) -> Result<(), String> {
     match family {
         "momentum" | "dip" => t.cfg.validate()?,
         "sprint" => {
@@ -453,7 +459,7 @@ fn check_with(p: Option<&'static Param>, family: &str, baseline: &Tuned, current
     if t.weights.iter().any(|w| *w <= 0.0) {
         return Err("A score weight cannot reach zero.".into());
     }
-    Ok(v)
+    Ok(())
 }
 
 /// The gatekeeper. Refuses anything that is not whitelisted, outside +-20% of the baseline, or that would make
@@ -555,6 +561,9 @@ pub struct EntryFeatures {
     pub thesis_post: String,
     #[serde(default)]
     pub thesis_age_secs: f64,
+    /// The compact extras of the learning-mode feature vector (curve stage, flow, signals, holder data).
+    #[serde(default)]
+    pub extra: crate::curriculum::ExtraFeatures,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1237,6 +1246,8 @@ pub struct Learner {
     pending: std::sync::Mutex<Vec<PendingMiss>>,
     /// Lane -> when it was first seen able to trade in this run (the paper exploration budget counts quiet hours from here).
     explore_armed: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    /// Learning mode (paper curriculum): the strictness dial and the online model.
+    pub cur: Arc<crate::curriculum::Curriculum>,
 }
 
 /// Every change made by the paper exploration budget starts its `why` with this, so it can be found, shown and reverted as a group.
@@ -1274,6 +1285,7 @@ pub struct PendingMiss {
 impl Learner {
     pub fn new(db: Arc<Db>, hub: Option<Arc<Hub>>, baseline_cfg: &Config) -> Learner {
         init(&db);
+        let db_for_cur = db.clone();
         Learner {
             db,
             hub,
@@ -1289,6 +1301,7 @@ impl Learner {
             live: baseline_cfg.mode == Mode::Live,
             pending: std::sync::Mutex::new(vec![]),
             explore_armed: std::sync::Mutex::new(Default::default()),
+            cur: Arc::new(crate::curriculum::Curriculum::new(db_for_cur, baseline_cfg)),
         }
     }
 
@@ -1445,12 +1458,19 @@ impl Learner {
         self.active_test(lane).and_then(|ch| self.param_for(lane, &ch.key)).map(|p| p.kind == Kind::Exit).unwrap_or(false)
     }
 
+    /// What a lane runs on: its learned tuning with the learning-mode dial laid over the soft entry gates (paper only).
+    fn dialed(&self, lane: &str, mut t: Tuned) -> Tuned {
+        self.cur.overlay(&self.cfg, lane, &mut t);
+        t
+    }
+
     fn set_lane_fx(&self, lane: &str) -> Effect {
-        if lane == MAIN_LANE { Effect::SetMain(Box::new(self.current_main())) } else { Effect::SetLane(lane.to_string(), Box::new(self.current_lane(lane))) }
+        let t = Box::new(self.dialed(lane, self.current_lane(lane)));
+        if lane == MAIN_LANE { Effect::SetMain(t) } else { Effect::SetLane(lane.to_string(), t) }
     }
 
     fn set_shadow_fx(&self, lane: &str) -> Effect {
-        let t = self.shadow_tuned_for(lane).map(Box::new);
+        let t = self.shadow_tuned_for(lane).map(|t| Box::new(self.dialed(lane, t)));
         if lane == MAIN_LANE { Effect::SetShadow(t) } else { Effect::SetLaneShadow(lane.to_string(), t) }
     }
 
@@ -1473,6 +1493,11 @@ impl Learner {
     /// Called for every closed real trade of any lane. Returns what the trader must change.
     pub fn on_close(&self, pos: &Position) -> Vec<Effect> {
         let mut fx = vec![];
+        // learning mode: every closed trade of every lane teaches the online model (O(1)); a refit may start in the background
+        self.cur.on_close(pos);
+        if pos.lane == self.cur.explorer_style() {
+            return fx; // learning trades have no journal row, review or test lane: they feed the model and the dial only
+        }
         if !self.enabled || pos.kind != "trade" {
             return fx;
         }
@@ -1789,6 +1814,10 @@ impl Learner {
     pub fn command(&self, cmd: &str) -> (String, Vec<Effect>) {
         let now = crate::rpc::now_ms();
         let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+        if verb.starts_with("lm-") {
+            let out = self.lm_command(verb, arg, now);
+            return out;
+        }
         if verb.starts_with("rules-") {
             let out = self.rules_command(verb, arg, now);
             self.save_memory(now);
@@ -1840,6 +1869,47 @@ impl Learner {
         self.save_memory(now);
         self.emit(now);
         out
+    }
+
+    // ---------------------------------------------------------------- learning mode (paper curriculum)
+
+    fn lm_command(&self, verb: &str, arg: &str, now: i64) -> (String, Vec<Effect>) {
+        let msg = match verb {
+            "lm-on" => self.cur.set_enabled(true, now),
+            "lm-off" => self.cur.set_enabled(false, now),
+            "lm-undo" => self.cur.undo(arg.parse::<i64>().unwrap_or(0), now),
+            "lm-strictness" => match arg.parse::<f64>() {
+                Ok(v) => self.cur.set_strictness(v, now),
+                Err(_) => "That is not a number between 0 and 1.".into(),
+            },
+            "lm-save" => match self.cur.save_settings(arg) {
+                Ok(m) => m,
+                Err(e) => e,
+            },
+            "lm-refit" => match self.cur.refit(now) {
+                Some(r) => r.text,
+                None => "Not enough closed trades to refit yet.".into(),
+            },
+            "lm-view" => serde_json::to_string(&self.cur.view(now)).unwrap_or_default(),
+            _ => "Unknown learning mode command.".into(),
+        };
+        let fx = if self.cur.take_dirty() { self.restore() } else { vec![] };
+        self.after_lm_change(now);
+        (msg, fx)
+    }
+
+    /// Learning mode moved: the card, Memory.md and the Lessons note follow.
+    pub fn after_lm_change(&self, now: i64) {
+        let lines = self.cur.memory_lines(now);
+        self.db.kv_set("lm.memory_lines", &serde_json::to_string(&lines).unwrap_or_default());
+        crate::vault::on_learning_mode(&self.db, now, &lines);
+        self.emit_cur(now);
+    }
+
+    pub fn emit_cur(&self, now: i64) {
+        if let Some(h) = &self.hub {
+            h.emit(EngineEvent::Curriculum(Box::new(self.cur.view(now))));
+        }
     }
 
     // ---------------------------------------------------------------- the paper exploration budget (SPEC 6h)
@@ -2118,7 +2188,7 @@ impl Learner {
         for c in changes.iter().filter(|c| c.status == "awaiting-approval") {
             open.push(format!("{}: {} {} to {} won its test and waits for your approval.", c.lane, c.label, trim(c.before), trim(c.after)));
         }
-        MemoryData { ts: now, lanes, rejected, open_questions: open, best, worst, cross_lane: self.notes_of(Some("cross-lane"), 20).into_iter().map(|n| n.text).collect(), rules: self.rules_applied(), allocator: vec![] }
+        MemoryData { ts: now, lanes, rejected, open_questions: open, best, worst, cross_lane: self.notes_of(Some("cross-lane"), 20).into_iter().map(|n| n.text).collect(), rules: self.rules_applied(), allocator: vec![], learning_mode: vec![] }
     }
 
     /// Keep the memory current: saved in SQLite (the source of truth) and mirrored to the vault's Memory.md when one is connected.
@@ -2481,6 +2551,9 @@ pub struct MemoryData {
     /// What the Strategy allocator decided (plain lines, filled in when Memory.md is written).
     #[serde(default)]
     pub allocator: Vec<String>,
+    /// Learning mode: the dial, the model's top features and the latest changes (plain lines, filled in when Memory.md is written).
+    #[serde(default)]
+    pub learning_mode: Vec<String>,
 }
 
 pub fn memory_saved(db: &Db) -> Option<MemoryData> {
@@ -2695,7 +2768,10 @@ mod tests {
     use crate::position::{Position, StageSell};
 
     fn cfg() -> Config {
-        Config::from_json(include_str!("../../config.json")).unwrap()
+        // these tests are about the bounded learning loop itself: the learning-mode dial has its own tests (curriculum.rs)
+        let mut c = Config::from_json(include_str!("../../config.json")).unwrap();
+        c.learning_mode.enabled = false;
+        c
     }
 
     fn closed_pos(id: i64, lane: &str, pnl: f64, reason: &str, peak_mult: f64, exit_mult: f64) -> Position {

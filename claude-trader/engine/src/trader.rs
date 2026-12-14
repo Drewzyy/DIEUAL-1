@@ -140,6 +140,8 @@ impl Trader {
         }
         // the extra paper-only strategy lanes (SPEC 6d). They always exist; the on/off switch decides whether they enter.
         styles.extend(cfg.strategies.styles());
+        // the paper learning lane (learning mode): it always exists, learning mode decides whether it enters
+        styles.push(cfg.learning_mode.explorer.style.clone());
         // the shadow lane only trades while a learning change is being tested (it is idle otherwise)
         styles.push(SHADOW_LANE.to_string());
         // every other lane gets its own test lane too (idle unless that lane's learning test is on)
@@ -150,10 +152,19 @@ impl Trader {
         let lanes = styles
             .iter()
             .map(|s| {
-                let mut r = RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, now);
+                let learning_lane = *s == cfg.learning_mode.explorer.style;
+                let mut r = if learning_lane { RiskState::new_learning(&cfg.risk, cfg.paper.bankroll_sol, now, cfg.learning_mode.explorer.max_open) } else { RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, now) };
                 let reset = db.kv_get(&format!("reset:{s}")).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
                 let mut after_reset_pnl = 0.0;
-                for p in db.load_closed(s, true) {
+                // the learning lane makes hundreds of trades a day: only the last day is replayed, the older total comes from one SUM
+                let history = if learning_lane {
+                    let since = now - 86_400_000;
+                    r.realized_total += db.pnl_sum_before(s, since);
+                    db.load_closed_since(s, since)
+                } else {
+                    db.load_closed(s, true)
+                };
+                for p in history {
                     let exit = p.exit_ms.unwrap_or(p.entry_ms);
                     if p.kind == "trade" {
                         r.record_open(p.entry_ms, &p.mint, p.size_sol, p.slippage_pct);
@@ -181,6 +192,8 @@ impl Trader {
                 let base_lane = crate::learning::lane_of_shadow(s).filter(|_| s != SHADOW_LANE).unwrap_or_else(|| s.clone());
                 let tuned = if base_lane != *s {
                     crate::learning::lane_baseline(&cfg, &base_lane)
+                } else if learning_lane {
+                    Tuned { cfg: cfg.learning_mode.explorer.lane_config(&cfg), weights: tuned0.weights }
                 } else if cfg.sprint.enabled && *s == cfg.sprint.style {
                     Tuned { cfg: cfg.sprint.lane_config(&cfg), weights: tuned0.weights }
                 } else if let Some(lc) = cfg.strategies.lane_config(s, &cfg) {
@@ -264,6 +277,8 @@ impl Trader {
             st.breakout.enabled
         } else if style == st.second_wave.style {
             st.second_wave.enabled
+        } else if style == self.cfg.learning_mode.explorer.style {
+            self.learner.cur.active()
         } else if let Some(l) = st.extra_lane(style) {
             l.enabled
         } else {
@@ -499,6 +514,7 @@ impl Trader {
 
     /// Set the mode from a new reading. Returns true when the mode changed. Saved, so a restart keeps it until the next reading.
     pub fn set_market_mode(&self, r: &crate::market_mode::Reading, now: i64) -> bool {
+        self.learner.cur.set_market_cold(r.mode == crate::market_mode::Mode::Cold);
         let mut g = self.mode.lock().unwrap();
         let changed = g.mode != r.mode || g.since_ms == 0;
         if changed {
@@ -512,11 +528,25 @@ impl Trader {
         changed
     }
 
+    /// The explorer's trade size: the configured one, or the smallest size the fee gate allows (priority fee plus tip under 1% of it).
+    pub fn explorer_size(&self) -> f64 {
+        let want = self.learner.cur.cfg().explorer.size_sol;
+        let viable = (self.fee_gate_sol() / 0.01 * 1.05 * 100.0).ceil() / 100.0;
+        want.max(viable)
+    }
+
+    /// Is this the paper learning lane (the explorer)?
+    pub fn is_learning_lane(&self, style: &str) -> bool {
+        style == self.cfg.learning_mode.explorer.style
+    }
+
     /// The normal open-position limit of a lane (before the Cold halving).
     pub fn normal_max_open(&self, style: &str) -> usize {
         let base = style.strip_prefix("shadow-").unwrap_or(style);
         let st = &self.cfg.strategies;
-        if let Some(l) = st.extra_lane(base) {
+        if base == self.cfg.learning_mode.explorer.style {
+            self.learner.cur.cfg().explorer.max_open as usize
+        } else if let Some(l) = st.extra_lane(base) {
             l.max_open as usize
         } else if [&st.grad_confirm.style, &st.early_crowd.style, &st.breakout.style, &st.second_wave.style].iter().any(|s| s.as_str() == base) {
             st.max_open_for(base)
@@ -539,6 +569,9 @@ impl Trader {
 
     /// Is this lane paused by the current market mode (Cold pauses the fresh-launch lanes)?
     pub fn mode_pauses(&self, style: &str) -> bool {
+        if self.is_learning_lane(style) {
+            return false; // the learning lane keeps collecting in every market mode (the mode is one of its features)
+        }
         crate::market_mode::lane_paused(&self.cfg.market_mode, self.market_mode(), style)
     }
 
@@ -865,6 +898,18 @@ impl Trader {
             self.block(style, p, "USER_RULE", &why);
             return Err("USER_RULE".into());
         }
+        // learning mode: the compact feature vector of this entry, and the learned score filter (once it proved itself on a holdout;
+        // never for the explorer, never in live mode)
+        let learning_lane = self.is_learning_lane(style);
+        let mut lm_feats = p.features.clone();
+        lm_feats.market_mode = mode.name().to_string();
+        let lm_x = crate::curriculum::vectorize(&lm_feats);
+        if !crate::learning::is_shadow(style) {
+            if let Some(why) = self.learner.cur.gate(style, &lm_x) {
+                self.block(style, p, "LEARNED_SCORE", &why);
+                return Err("LEARNED_SCORE".into());
+            }
+        }
         // last line of defence for every lane: our curve math does not hold for mayhem or non-SOL-quote coins
         {
             let seen = self.feed.store.snapshot(&p.mint);
@@ -896,8 +941,10 @@ impl Trader {
             return Err("NEAR_GRADUATION".into());
         }
         // Cold halves the size; Hot and Normal are the same size (the factor never goes above 1: the dial can only reduce risk)
-        let mode_mult = crate::market_mode::size_mult(&self.cfg.market_mode, mode);
-        let size = scaled_size(self.cfg.strategies.fixed_size_for(style).unwrap_or_else(|| lane.risk.lock().unwrap().size()), p.size_factor * mode_mult);
+        let mode_mult = if learning_lane { 1.0 } else { crate::market_mode::size_mult(&self.cfg.market_mode, mode) };
+        let size_factor = if learning_lane { 1.0 } else { p.size_factor };
+        let fixed = self.cfg.strategies.fixed_size_for(style).or_else(|| if learning_lane { Some(self.explorer_size()) } else { None });
+        let size = scaled_size(fixed.unwrap_or_else(|| lane.risk.lock().unwrap().size()), size_factor * mode_mult);
         // the Strategy allocator scales the size down by the lane's weight (never up), then the correlation guard keeps one coin from double exposure
         let size = self.alloc_size(style, size);
         let size = self.alloc_coin_room(style, &p.mint, size);
@@ -906,7 +953,9 @@ impl Trader {
             return Err("ALLOC_COIN_FULL".into());
         }
         // fill drift (SPEC 6d): what the same buy would have paid at the signal, 1 s later and 2.5 s later, for every lane
-        self.log_fill_drift(style, p, size, now);
+        if !learning_lane {
+            self.log_fill_drift(style, p, size, now);
+        }
         let (tokens, quote_price, after) = self.exec.quote_buy(&curve, size);
         let sell_impact = if tokens > 0.0 { (1.0 - after.sell(tokens).0 / (after.price() * tokens)) * 100.0 } else { 0.0 };
         let impact = self.exec.buy_impact_pct(&curve, size) + sell_impact;
@@ -961,9 +1010,9 @@ impl Trader {
                 pos.fill_buy(f.entry_price, f.tokens, mcap_usd, &f.fees, f.slippage_pct)?;
                 self.db.save_position(&pos);
                 self.alloc_on_entry(pos.id, style, &p.mint, now);
-                let mut feats = p.features.clone();
-                feats.market_mode = mode.name().to_string();
+                let feats = lm_feats.clone();
                 self.learner.record_features(pos.id, style, &feats);
+                self.learner.cur.record_entry(pos.id, style, now, mode.name(), &lm_x);
                 if self.lane_cfg(style).exits.reserve_stops.is_some() {
                     lane.reserves.lock().unwrap().insert(pos.id, (curve.real_sol, curve.real_sol));
                     self.db.kv_set(&format!("entry_real:{}", pos.id), &curve.real_sol.to_string());
@@ -975,8 +1024,10 @@ impl Trader {
                     p.symbol, p.mint, pf(size), f.tokens, pp(f.entry_price), f.slippage_pct, f.delay_ms, pf(f.fees.total()), pf(f.fees.pump_fun), pf(f.fees.pump_portal), pf(f.fees.tx), pf(f.fees.priority)
                 ));
                 self.hub.emit(EngineEvent::Pulse { from: AgentId::Executor, to: AgentId::HoldTimer, text: format!("{} bought, Hold Timer takes over", p.symbol) });
-                self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::Executor, text: format!("[{style}] Paper bought {} for {size} SOL at {}", p.symbol, pf(f.entry_price)), mint: Some(p.mint.clone()), source_url: None });
-                if !crate::learning::is_shadow(style) {
+                if !learning_lane {
+                    self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::Executor, text: format!("[{style}] Paper bought {} for {size} SOL at {}", p.symbol, pf(f.entry_price)), mint: Some(p.mint.clone()), source_url: None });
+                }
+                if !crate::learning::is_shadow(style) && !learning_lane {
                     crate::notify::emit(crate::notify::Event::Buy { ts: now, symbol: p.symbol.clone(), mint: p.mint.clone(), lane: style.to_string(), size_sol: size, entry_price: f.entry_price, score: Some(p.score) });
                 }
                 let me = self.clone();
@@ -1340,24 +1391,33 @@ impl Trader {
             lane.style, pos.symbol, pos.exit_reason, pos.pnl_sol, pos.pnl_pct, line.hold_seconds, pf(pos.fees.total()),
             path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|e| e.clone())
         ));
-        self.hub.log(format!("TRADE[{}] JSONL {}", lane.style, serde_json::to_string(&line).unwrap_or_default()));
-        if let Ok(s) = report::write_daily_summary(&self.logs_dir, &lane.style, &crate::timefmt::date_local(exit_ms)) {
-            self.hub.log(report::print_summary(&lane.style, &s));
+        let learning_lane = self.is_learning_lane(&lane.style);
+        if !learning_lane {
+            self.hub.log(format!("TRADE[{}] JSONL {}", lane.style, serde_json::to_string(&line).unwrap_or_default()));
+            if let Ok(s) = report::write_daily_summary(&self.logs_dir, &lane.style, &crate::timefmt::date_local(exit_ms)) {
+                self.hub.log(report::print_summary(&lane.style, &s));
+            }
         }
         let src = self.learner.features_of(pos.id).map(|f| f.source_url).filter(|u| !u.is_empty());
-        self.hub.emit(EngineEvent::Activity { ts: exit_ms, agent: AgentId::HoldTimer, text: format!("[{}] Closed {}: {} ({:+.4} SOL)", lane.style, pos.symbol, pos.exit_reason, pos.pnl_sol), mint: Some(pos.mint.clone()), source_url: src });
+        if !learning_lane {
+            self.hub.emit(EngineEvent::Activity { ts: exit_ms, agent: AgentId::HoldTimer, text: format!("[{}] Closed {}: {} ({:+.4} SOL)", lane.style, pos.symbol, pos.exit_reason, pos.pnl_sol), mint: Some(pos.mint.clone()), source_url: src });
+        }
         // the learning journal: one entry per closed trade, then a review or a shadow verdict if one is due
         let fx = self.learner.on_close(&pos);
         self.apply_effects(fx);
         // the Strategy allocator learns from every closed paper trade at once
         self.alloc_on_close(&pos, exit_ms);
         // Obsidian vault (does nothing unless connected in Settings > Connectors)
-        crate::vault::on_trade_closed(&self.db, &pos);
-        // outgoing connectors (Discord, generic webhook): the trade as it really closed
-        if !crate::learning::is_shadow(&pos.lane) {
+        if !learning_lane {
+            crate::vault::on_trade_closed(&self.db, &pos);
+        }
+        // outgoing connectors (Discord, generic webhook): the trade as it really closed (learning trades are far too many to send)
+        if !crate::learning::is_shadow(&pos.lane) && !learning_lane {
             crate::notify::emit(crate::notify::Event::Sell { ts: exit_ms, symbol: pos.symbol.clone(), mint: pos.mint.clone(), lane: pos.lane.clone(), pnl_sol: pos.pnl_sol, pnl_pct: line.pnl_pct, exit_reason: pos.exit_reason.clone(), hold_seconds: line.hold_seconds, fees_sol: line.fees_sol });
         }
-        crate::notify::scan_learning(&self.db);
+        if !learning_lane {
+            crate::notify::scan_learning(&self.db);
+        }
     }
 
     // ------------------------------------------------------------ UI snapshots
@@ -1434,6 +1494,13 @@ impl Trader {
         let mut unrealized = 0.0;
         let mut rent_locked = 0.0;
         for l in self.lanes.iter() {
+            if self.is_learning_lane(&l.style) {
+                // hundreds of trades a day: aggregates from SQL, never the rows, and it is not part of the top bar
+                if let Some(st) = self.learning_lane_stats(l, today, now) {
+                    lanes.push(st);
+                }
+                continue;
+            }
             let closed = self.db.load_closed(&l.style, true);
             let live: Vec<Position> = l.live.lock().unwrap().values().filter(|p| p.state != PosState::Buying).cloned().collect();
             if crate::learning::is_shadow(&l.style) && closed.is_empty() && live.is_empty() {
@@ -1504,7 +1571,7 @@ impl Trader {
             st.paused = r.regime_paused(now);
             lanes.push(st);
         }
-        let real: Vec<&LaneStats> = lanes.iter().filter(|l| !crate::learning::is_shadow(&l.lane)).collect();
+        let real: Vec<&LaneStats> = lanes.iter().filter(|l| !crate::learning::is_shadow(&l.lane) && !self.is_learning_lane(&l.lane)).collect();
         let total_pnl_sol: f64 = real.iter().map(|l| l.total_pnl_sol).sum();
         let total_pnl_today_sol: f64 = real.iter().map(|l| l.pnl_today).sum();
         let trades_today_all: u32 = real.iter().map(|l| l.trades_today).sum();
@@ -1528,6 +1595,47 @@ impl Trader {
         }
     }
 
+    /// Hourly upkeep of the database: old rows go, the small tables stay small (see `Db::housekeeping`).
+    pub fn housekeeping(&self, now: i64) {
+        let removed = self.learner.cur.prune(now) + self.db.housekeeping(now, self.learner.cur.cfg().retention_days, &self.cfg.learning_mode.explorer.style);
+        if removed > 0 {
+            self.hub.log(format!("DB upkeep: {removed} old rows removed"));
+        }
+    }
+
+    /// The learning lane's numbers for the UI, from SQL aggregates. Idle (no trades yet and none open) means it is left out.
+    fn learning_lane_stats(&self, l: &Arc<Lane>, today: i64, now: i64) -> Option<LaneStats> {
+        let a = self.db.lane_aggregate(&l.style);
+        let live: Vec<Position> = l.live.lock().unwrap().values().filter(|p| p.state != PosState::Buying).cloned().collect();
+        if a.trades == 0 && live.is_empty() && a.failed_buys == 0 {
+            return None;
+        }
+        let day_ms = 86_400_000i64;
+        let t0 = today * day_ms;
+        let (trades_today, pnl_today) = self.db.lane_closed_between(&l.style, t0, t0 + day_ms);
+        let mut st = LaneStats { lane: l.style.clone(), open: live.len() as u32, trades: a.trades, wins: a.wins, losses: a.trades - a.wins, total_pnl_sol: a.total_pnl, best_sol: a.best, worst_sol: a.worst, failed_buys: a.failed_buys, trades_today, pnl_today, ..Default::default() };
+        st.win_rate_pct = if a.trades > 0 { a.wins as f64 / a.trades as f64 * 100.0 } else { 0.0 };
+        st.avg_win_sol = if a.wins > 0 { a.win_sum / a.wins as f64 } else { 0.0 };
+        st.avg_loss_sol = if a.trades > a.wins { a.loss_sum / (a.trades - a.wins) as f64 } else { 0.0 };
+        st.profit_factor = if a.loss_sum < 0.0 { Some(a.win_sum / -a.loss_sum) } else { None };
+        let days = ((now - a.first_ms.max(1)) as f64 / day_ms as f64).max(1.0);
+        st.trades_per_day = a.trades as f64 / days;
+        st.fee_per_trade = if a.trades > 0 { a.fees / a.trades as f64 } else { 0.0 };
+        st.fees_all.tx = a.fees;
+        st.buys_today = self.db.trades_by_lane_since(t0).into_iter().find(|r| r.0 == l.style).map(|r| r.1).unwrap_or(0);
+        // the last 120 closes as the equity line (cumulative P/L from the bankroll)
+        let last = self.db.lane_last_pnls(&l.style, 120);
+        let before: f64 = a.total_pnl - last.iter().map(|p| p.1).sum::<f64>();
+        let mut cum = self.cfg.paper.bankroll_sol + before;
+        st.equity = last.iter().map(|(ts, p)| { cum += p; [*ts as f64, cum] }).collect();
+        for p in &live {
+            st.fees_all.add(&p.fees);
+        }
+        let r = l.risk.lock().unwrap();
+        st.halted = r.halt.clone();
+        Some(st)
+    }
+
     /// 1 s publisher: positions every tick, stats every 2nd tick, agent statuses.
     pub fn spawn_ticker(self: &Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
         let me = self.clone();
@@ -1544,6 +1652,16 @@ impl Trader {
                 me.hub.emit(EngineEvent::Kill(me.kill_state()));
                 if n % 2 == 0 {
                     me.hub.emit(me.stats_event());
+                }
+                // learning mode: a refit moved the dial (or the switch changed), so every lane's gates are rebuilt; the card follows
+                if me.learner.cur.take_dirty() {
+                    me.restore_learning();
+                    me.learner.after_lm_change(now_ms());
+                } else if n % 10 == 3 {
+                    me.learner.emit_cur(now_ms());
+                }
+                if n % 3600 == 900 {
+                    me.housekeeping(now_ms());
                 }
                 // the live paper leaderboard of every lane, and the auto-pause check (SPEC 6d)
                 if n % 30 == 5 {

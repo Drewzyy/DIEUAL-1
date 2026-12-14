@@ -54,6 +54,7 @@ pub mod meta;
 pub mod market_mode;
 pub mod recheck;
 pub mod allocator;
+pub mod curriculum;
 
 pub use config::Config;
 pub use events::{AgentId, AgentStatus, EngineEvent, StatusColor};

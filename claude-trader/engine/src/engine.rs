@@ -232,6 +232,10 @@ enum ShieldVerdict {
     Pending,
     Passed(Box<ChainFacts>),
     Blocked(String),
+    /// Scam Shield's chain stage ran and only SOFT rules blocked the coin: no lane may enter it, but the paper explorer may (learning mode).
+    Soft(String, Box<ChainFacts>),
+    /// Only a soft rule of the cheap stage blocked it, so the chain stage never ran: the explorer runs it when it is about to enter.
+    SoftA(String),
 }
 
 /// One coin in the lifecycle book: its launch, the cached Scam Shield verdict and what each lane decided so far.
@@ -251,6 +255,9 @@ struct LifeCoin {
     desc_set: bool,
     /// Launch metadata and proven creator boost points (SPEC 6g), measured once when the coin's links are known.
     boost: Option<LaunchMeta>,
+    /// The paper explorer's one decision for this coin happens at this age (ms), drawn at random once; `explore_done` after it.
+    explore_at: i64,
+    explore_done: bool,
 }
 
 /// What the launch itself and the creator's record say about a coin (SPEC 6g).
@@ -484,7 +491,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 }
                 None => serde_json::json!({"enabled": false, "files": 0, "bytes": 0, "off": true}).to_string(),
             },
-            c if c.starts_with("undo-change:") || c.starts_with("approve-change:") || c.starts_with("explore-revert") => {
+            c if c.starts_with("undo-change:") || c.starts_with("approve-change:") || c.starts_with("explore-revert") || c.starts_with("lm-") => {
                 let out = tr.learning_command(c);
                 hub2.emit(EngineEvent::Flow(Box::new(crate::flow::build(&tr, now_ms()))));
                 out
@@ -860,7 +867,9 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     ctx.hub.emit(EngineEvent::Token { ts: t0, mint: t.mint.clone(), symbol: t.symbol.clone(), name: t.name.clone(), creator: t.trader_public_key.clone(), mcap_sol: t.market_cap_sol });
     pulse(&ctx, AgentId::MemecoinMonitor, AgentId::ScamShield, format!("New coin {} handed to Scam Shield", t.symbol), &t.mint);
     // every launched coin enters the lifecycle book of the strategy lanes, whatever Scam Shield says below (it still vetoes any entry)
-    let lanes_on = ctx.cfg.strategies.styles().iter().any(|s| ctx.trader.lane_enabled(s));
+    let explorer_style = ctx.cfg.learning_mode.explorer.style.clone();
+    let explorer_on = ctx.trader.lane_enabled(&explorer_style);
+    let lanes_on = explorer_on || ctx.cfg.strategies.styles().iter().any(|s| ctx.trader.lane_enabled(s));
     if lanes_on {
         life_register(&ctx, &t, t0, ShieldVerdict::Pending, t0 + (ctx.cfg.strategies.watch_max_minutes as i64 + 1) * 60_000);
     }
@@ -870,7 +879,14 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     let a = decide(ctx.shield.stage_a(&t));
     record(&ctx, &t, "cheap-prefilter", &a);
     if let Some(b) = &a.block {
-        life_set_verdict(&ctx, &t.mint, ShieldVerdict::Blocked(b.code.clone()));
+        // only soft rules (a copycat name, a thin launch buy, missing metadata): the paper explorer may still take the coin, so it is kept
+        let hard = a.results.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code));
+        if explorer_on && hard.is_none() {
+            ctx.trader.hold_feed(&t.mint, &t.bonding_curve_key);
+            life_set_verdict(&ctx, &t.mint, ShieldVerdict::SoftA(b.code.clone()));
+        } else {
+            life_set_verdict(&ctx, &t.mint, ShieldVerdict::Blocked(hard.map(|h| h.code.clone()).unwrap_or_else(|| b.code.clone())));
+        }
         ctx.checking.fetch_sub(1, Ordering::Relaxed);
         return;
     }
@@ -924,7 +940,14 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     }
     match &b.block {
         Some(blk) if blk.code == "BACKLOG" => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Unchecked),
-        Some(blk) => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Blocked(blk.code.clone())),
+        Some(blk) => {
+            let hard = b.results.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code));
+            if explorer_on && hard.is_none() {
+                life_set_verdict(&ctx, &t.mint, ShieldVerdict::Soft(blk.code.clone(), Box::new(facts.clone())));
+            } else {
+                life_set_verdict(&ctx, &t.mint, ShieldVerdict::Blocked(hard.map(|h| h.code.clone()).unwrap_or_else(|| blk.code.clone())));
+            }
+        }
         None => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Passed(Box::new(facts.clone()))),
     }
     if b.block.is_some() {
@@ -1333,9 +1356,20 @@ fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
     None
 }
 
+/// Most coins the lifecycle book holds at once.
+const MAX_LIFE_COINS: usize = 4000;
+
 fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: i64) {
     ctx.trader.metas.register(&t.mint, &t.symbol, &t.name, t0);
-    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false, boost: None });
+    let explore_at = ctx.trader.learner.cur.draw_entry_ms();
+    let mut g = ctx.life.lock().unwrap();
+    if g.len() >= MAX_LIFE_COINS && !g.contains_key(&t.mint) {
+        // the book is full: the coin that has been in it longest goes (bounded memory)
+        if let Some(old) = g.iter().min_by_key(|(_, c)| c.t0).map(|(m, _)| m.clone()) {
+            g.remove(&old);
+        }
+    }
+    g.entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false, boost: None, explore_at, explore_done: false });
 }
 
 fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
@@ -1546,7 +1580,7 @@ async fn life_tick(ctx: &Arc<Ctx>, mint: &str, now: i64) -> bool {
     } else {
         // lanes still undecided when the coin leaves the book get their one closing row
         for style in ctx.cfg.strategies.styles() {
-            if !c.done.contains(&style) && ctx.trader.lane_enabled(&style) && ctx.trader.lane_pause_note(&style).is_none() && !matches!(c.shield, ShieldVerdict::Blocked(_)) {
+            if !c.done.contains(&style) && ctx.trader.lane_enabled(&style) && ctx.trader.lane_pause_note(&style).is_none() && !matches!(c.shield, ShieldVerdict::Blocked(_) | ShieldVerdict::Soft(..) | ShieldVerdict::SoftA(_)) {
                 lane_decision(ctx, &c.t, &style, "block", "LANE_WINDOW", &format!("Not entered: the watch ended. Closest: {}", c.closest.get(&style).cloned().unwrap_or_else(|| "nothing recorded".into())));
             }
         }
@@ -1574,20 +1608,27 @@ async fn lazy_shield(ctx: &Ctx, t: &FeedMsg) -> ShieldVerdict {
 }
 
 async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
+    let main_keep = life_eval_main(ctx, c, now).await;
+    // learning mode: the paper explorer judges the coin once, at its own random moment, on the hard safety checks only
+    let ex_keep = explorer_eval(ctx, c, now).await;
+    main_keep || ex_keep
+}
+
+async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
     let st = &ctx.cfg.strategies;
     let styles = st.styles();
     if ctx.trader.is_killed() || ctx.trader.is_updating() || now >= c.until {
         return false;
     }
-    if let ShieldVerdict::Blocked(code) = &c.shield {
-        // blocked once: no lane may ever enter. The coin's state stays in the trade store for the recorder and the counts.
-        let _ = code;
+    if matches!(c.shield, ShieldVerdict::Blocked(_) | ShieldVerdict::Soft(..) | ShieldVerdict::SoftA(_)) {
+        // blocked once: no lane may ever enter (only the paper explorer may take a coin that soft rules blocked). The coin's state stays
+        // in the trade store for the recorder and the counts.
         return false;
     }
     if ctx.mon.no_buys() {
         return true; // the feed is down: nothing can be judged, and the lanes never enter blind
     }
-    let life = ctx.trader.feed.store.life(&c.t.mint);
+    let life = ctx.trader.feed.store.life_light(&c.t.mint, now);
     if life.as_ref().map(|l| l.graduated).unwrap_or(false) {
         return false;
     }
@@ -1687,7 +1728,7 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                     }
                     veto = Some(match &mut c.shield {
                         ShieldVerdict::Passed(f) => shared_veto(ctx, &t, &trades, f).await,
-                        ShieldVerdict::Blocked(code) => Err(format!("Scam Shield: {code}")),
+                        ShieldVerdict::Blocked(code) | ShieldVerdict::Soft(code, _) | ShieldVerdict::SoftA(code) => Err(format!("Scam Shield: {code}")),
                         ShieldVerdict::Pending => Err("Scam Shield has not finished its checks yet".into()),
                         ShieldVerdict::Unchecked => Err("Scam Shield could not check the coin (too busy)".into()),
                     });
@@ -1791,6 +1832,172 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
     }
     let testing = styles.iter().any(|s| ctx.trader.lane_test(s) == Some(false) && !c.done.contains(&learning::shadow_of(s)));
     testing || !styles.iter().filter(|s| ctx.trader.lane_enabled(s) && ctx.trader.lane_pause_note(s).is_none()).all(|s| c.done.contains(s))
+}
+
+
+// ------------------------------------------------------------------ learning mode: the paper explorer
+
+/// The explorer's one decision for a coin (paper only). At its random moment 1 to 10 minutes into the coin's life: busy enough, under the
+/// hourly cap, and past the HARD safety checks only. Returns whether the coin should stay in the book (the moment has not come yet).
+async fn explorer_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
+    let style = ctx.cfg.learning_mode.explorer.style.clone();
+    if c.explore_done || now >= c.until || !ctx.trader.lane_enabled(&style) || ctx.trader.lane_pause_note(&style).is_some() || ctx.trader.is_killed() || ctx.trader.is_updating() {
+        return false;
+    }
+    if matches!(c.shield, ShieldVerdict::Blocked(_)) {
+        return false;
+    }
+    let age = now - c.t0;
+    if age < c.explore_at || ctx.mon.no_buys() {
+        return true;
+    }
+    let cur = ctx.trader.learner.cur.clone();
+    let lm = cur.cfg().explorer;
+    let Some(ls) = ctx.trader.feed.store.life_light(&c.t.mint, now) else {
+        c.explore_done = true;
+        return false;
+    };
+    if ls.graduated {
+        c.explore_done = true;
+        return false;
+    }
+    if matches!(c.shield, ShieldVerdict::Pending) {
+        return true; // Scam Shield's chain stage is still running: look again next second
+    }
+    c.explore_done = true;
+    // busy enough: at least `minTradesPerMin` trades a minute on average since the launch (a quiet coin leaves no row: they are most coins)
+    let per_min = ls.trades as f64 / (age as f64 / 60_000.0).max(1.0 / 6.0);
+    if per_min < lm.min_trades_per_min {
+        return false;
+    }
+    let t = c.t.clone();
+    // the hourly cap and the open-position limit (the explorer's own: nothing else stops it in paper mode)
+    if !cur.explorer_room(now) {
+        lane_decision(ctx, &t, &style, "block", "EXPLORER_CAP", &format!("The hourly cap of {} learning trades is reached.", lm.cap_per_hour));
+        return false;
+    }
+    if ctx.trader.lane_open(&style) >= ctx.trader.max_open_now(&style) {
+        lane_decision(ctx, &t, &style, "block", "EXPLORER_MAX_OPEN", "The explorer's open positions are at their limit.");
+        return false;
+    }
+    let trades = ctx.trader.feed.store.snapshot(&t.mint);
+    // the hard checks, and only those
+    let (mut facts, soft_code) = match &c.shield {
+        ShieldVerdict::Passed(f) => ((**f).clone(), String::new()),
+        ShieldVerdict::Soft(code, f) => ((**f).clone(), code.clone()),
+        ShieldVerdict::SoftA(code) => match explorer_shield(ctx, &t).await {
+            Ok(f) => (f, code.clone()),
+            Err(why) => {
+                lane_decision(ctx, &t, &style, "block", "EXPLORER_HARD", &format!("Hard safety check: {why}"));
+                return false;
+            }
+        },
+        ShieldVerdict::Unchecked => match explorer_shield(ctx, &t).await {
+            Ok(f) => (f, String::new()),
+            Err(why) => {
+                lane_decision(ctx, &t, &style, "block", "EXPLORER_HARD", &format!("Hard safety check: {why}"));
+                return false;
+            }
+        },
+        _ => return false,
+    };
+    if let Err(why) = explorer_veto(ctx, &t, &trades, &mut facts).await {
+        lane_decision(ctx, &t, &style, "block", "EXPLORER_HARD", &format!("Hard safety check: {why}"));
+        return false;
+    }
+    // the compact feature vector: scores, gate values, signals, launch metadata, curve stage, buyers, flow, X data, market mode
+    let t0 = c.t0;
+    let launch_price = if t.v_tokens_in_bonding_curve > 0.0 { t.v_sol_in_bonding_curve / t.v_tokens_in_bonding_curve } else { 0.0 };
+    let age_secs = age as f64 / 1000.0;
+    let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
+    let xe = ctx.xmon.evaluate(&t.mint, now);
+    let mut features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), ..Default::default() };
+    if xe.status == crate::xmon::score::XStatus::Ready {
+        features.x_community = Some(crate::xmon::XLog::from(&xe));
+    }
+    if c.boost.is_none() {
+        c.boost = Some(launch_and_creator(ctx, &t, &facts.links, now));
+    }
+    if let Some(m) = &c.boost {
+        launch_features(m, &mut features);
+    }
+    let sampled = cur.sample_holders(&t.mint);
+    let sigs = if sampled { coin_signals_at_decision(ctx, &t, &trades, &facts, t0, now).await } else { coin_signals(ctx, &t, &trades, &facts, t0, now) };
+    let owners = top_owners(&facts);
+    features.extra = crate::curriculum::ExtraFeatures {
+        progress_pct: ls.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0,
+        trades_per_min: per_min,
+        net_flow_60: ls.flow60,
+        net_flow_300: ls.flow300,
+        price_over_launch: if launch_price > 0.0 { ls.last_price / launch_price } else { 0.0 },
+        drop_from_peak_pct: if ls.peak_price > 0.0 && ls.last_price > 0.0 { ((1.0 - ls.last_price / ls.peak_price) * 100.0).max(0.0) } else { 0.0 },
+        top_holder_pct: owners.first().map(|o| o.1),
+        insiders_pct: if facts.holders.is_empty() { None } else { Some(facts.holders.iter().filter(|h| h.insider).map(|h| h.pct).sum()) },
+        sig_blocks: sigs.iter().filter(|s| s.block).count() as u32,
+        sig_warns: sigs.iter().filter(|s| s.flag).count() as u32,
+        x_score: if xe.status == crate::xmon::score::XStatus::Ready { Some(xe.score) } else { None },
+        buyers_life: ls.unique_buyers as u32,
+        holder_sampled: sampled,
+        soft_block: soft_code,
+    };
+    let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor: 1.0 };
+    match ctx.trader.try_enter(&style, &pick).await {
+        Ok(_) => lane_decision(ctx, &t, &style, "pass", "", &format!("Learning entry at {:.0} s: {:.1} trades a minute, {} buyers", age_secs, per_min, ls.unique_buyers)),
+        Err(e) => lane_decision(ctx, &t, &style, "block", "EXPLORER_ENTRY", &format!("Not entered: {e}")),
+    }
+    false
+}
+
+/// Scam Shield's cheap and chain stages for a coin the explorer wants that main lanes never checked: the hard results only decide.
+async fn explorer_shield(ctx: &Ctx, t: &FeedMsg) -> Result<ChainFacts, String> {
+    let a = ctx.shield.stage_a(t);
+    if let Some(h) = a.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code)) {
+        return Err(h.code.clone());
+    }
+    let Ok(Ok(_p)) = tokio::time::timeout(Duration::from_secs(8), ctx.chain_slots.acquire()).await else { return Err("too many coins were being checked at once".into()) };
+    let (res, mut facts) = ctx.shield.stage_b(t).await;
+    if let Some(h) = res.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code)) {
+        return Err(h.code.clone());
+    }
+    facts.rug = Some(ctx.shield.start_rugcheck(&t.mint));
+    Ok(facts)
+}
+
+/// The explorer's veto: creator record, the launch group, bundle and curve type, and RugCheck danger. Holder concentration, wash share,
+/// graded signals, X Monitor and the serial-launcher screen are soft and are left to the model to judge.
+async fn explorer_veto(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &mut ChainFacts) -> Result<(), String> {
+    let lm = launch_and_creator(ctx, t, &facts.links, now_ms());
+    if let Some(why) = lm.dep.block.clone() {
+        return Err(format!("creator record: {why}"));
+    }
+    let curve = trades.iter().max_by_key(|x| (x.slot, x.recv_ms)).map(|l| crate::curve::Curve { v_sol: l.v_sol, v_tokens: l.v_tokens, real_sol: l.real_sol });
+    let (_, grade) = ctx.shield.launch_grade(&t.trader_public_key, trades, facts, curve);
+    if grade.blocks() && crate::curriculum::is_hard_code(&grade.code) {
+        return Err(format!("launch group {}", grade.code));
+    }
+    for r in ctx.shield.pre_buy_lane(trades, facts) {
+        if r.blocks() && crate::curriculum::is_hard_code(&r.code) {
+            return Err(r.code);
+        }
+    }
+    // RugCheck: a report that has arrived is judged, danger and rugged flags block; no answer is not a block (the on-chain checks passed)
+    if let Some(mut rx) = facts.rug.clone() {
+        for _ in 0..12 {
+            if facts.rug_done.is_some() || !matches!(rx.borrow().outcome, crate::shield::RugOutcome::Pending) {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), rx.changed()).await;
+        }
+        if let Some(d) = ctx.shield.judge_report_if_ready(t, facts) {
+            record(ctx, t, "rugcheck", &d);
+        }
+        if let Some(d) = &facts.rug_done {
+            if let Some(h) = d.results.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code)) {
+                return Err(format!("RugCheck {}", h.code));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A lane said no. If loosening ONE of its own entry gates (as far as the 20% limit allows) would have let the coin in, the learning
@@ -3055,6 +3262,161 @@ mod tests {
         life_register(&ctx, &t, t0, ShieldVerdict::Passed(Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
         run_book(&ctx, &t.mint).await;
         assert_eq!(lane_positions(&ctx, "second-wave"), 1, "{:?}", lane_rows(&ctx, &t.mint, "second-wave"));
+    }
+
+
+    // ---------------------------------------------------------------- learning mode: the paper explorer
+
+    fn busy_coin(ctx: &Ctx, t: &FeedMsg, age_secs: i64) -> i64 {
+        seed_program_wide(ctx, t, age_secs, |s| {
+            for i in 0..40 {
+                s.trade(3.0 + i as f64 * 10.0, &format!("e{i:02}"), i % 5 != 4, 0.4);
+            }
+            keep_alive(s, 420.0, age_secs as f64 - 20.0);
+        })
+    }
+
+    fn other_coin(t: &FeedMsg, n: u32) -> FeedMsg {
+        let mut x = t.clone();
+        x.mint = format!("ExplorerTestMint{n:02}1111111111111111111111111111");
+        x.bonding_curve_key = format!("ExplorerTestCurve{n:02}1111111111111111111111111111");
+        x
+    }
+
+    #[tokio::test]
+    async fn the_explorer_enters_a_busy_coin_that_only_soft_rules_blocked_and_the_main_lanes_never_do() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = busy_coin(&ctx, &t, 700);
+        life_register(&ctx, &t, t0, ShieldVerdict::Soft("METADATA_URI".into(), Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "explorer"), 1, "{:?}", lane_rows(&ctx, &t.mint, "explorer"));
+        for lane in ["momentum", "grad-confirm", "second-wave", "breakout", "early-crowd", "deep-sprint"] {
+            assert_eq!(lane_positions(&ctx, lane), 0, "{lane} may never enter a coin Scam Shield blocked");
+        }
+        // the compact feature vector and the soft reason were stored with the trade
+        let (n, soft): (i64, String) = ctx.db.with_conn(|c| {
+            let n = c.query_row("SELECT COUNT(*) FROM lm_samples WHERE lane='explorer'", [], |r| r.get(0)).unwrap();
+            let json: String = c.query_row("SELECT json FROM trade_features LIMIT 1", [], |r| r.get(0)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            (n, v["extra"]["softBlock"].as_str().unwrap_or("").to_string())
+        });
+        assert_eq!(n, 1);
+        assert_eq!(soft, "METADATA_URI");
+        // the explorer's own exits and a size that passes the fee gate
+        let c = ctx.trader.lane_cfg("explorer");
+        assert_eq!((c.exits.tranches[0].at_pct, c.exits.tranches[0].sell_pct, c.exits.trailing_stop_pct, c.exits.hard_stop_pct, c.exits.max_hold_seconds), (50.0, 50.0, 20.0, -25.0, 600));
+        let size = opened_size(&ctx).unwrap();
+        assert!(size >= ctx.trader.fee_gate_sol() / 0.01, "size {size}");
+    }
+
+    #[tokio::test]
+    async fn the_explorer_never_enters_a_hard_blocked_a_mayhem_or_a_quiet_coin() {
+        // a coin Scam Shield blocked on a HARD rule
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = busy_coin(&ctx, &t, 700);
+        life_register(&ctx, &t, t0, ShieldVerdict::Blocked("MINT_AUTHORITY".into()), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "explorer"), 0);
+        // a coin whose curve is mayhem: try_enter's last line of defence
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_program_wide(&ctx, &t, 700, |s| {
+            for i in 0..40 {
+                s.trade(3.0 + i as f64 * 10.0, &format!("m{i:02}"), true, 0.4);
+            }
+            keep_alive(s, 420.0, 680.0);
+        });
+        ctx.trader.feed.store.add(Trade { mayhem: true, recv_ms: t0 + 5_000, slot: 5000, signature: "mayhem-1".into(), ..ctx.trader.feed.store.last(&t.mint).unwrap() });
+        life_register(&ctx, &t, t0, ShieldVerdict::Passed(Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "explorer"), 0, "{:?}", lane_rows(&ctx, &t.mint, "explorer"));
+        // a quiet coin: 3 trades in 12 minutes is under one a minute
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_program_wide(&ctx, &t, 700, |s| {
+            s.trade(3.0, "q1", true, 0.4);
+            s.trade(200.0, "q2", true, 0.4);
+            s.trade(400.0, "q3", true, 0.4);
+        });
+        life_register(&ctx, &t, t0, ShieldVerdict::Soft("COPYCAT".into(), Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "explorer"), 0);
+    }
+
+    #[tokio::test]
+    async fn the_explorer_never_goes_over_its_hourly_cap_and_its_lane_stops_nothing_else() {
+        let ctx = test_ctx(good_report(), false);
+        ctx.trader.learner.cur.save_settings(r#"{"capPerHour": 2}"#).unwrap();
+        let t = create();
+        for n in 0..5u32 {
+            let tn = other_coin(&t, n);
+            let t0 = busy_coin(&ctx, &tn, 700);
+            life_register(&ctx, &tn, t0, ShieldVerdict::Soft("COMMUNITY".into(), Box::new(lane_facts(&ctx, &tn))), now_ms() + 60_000);
+            run_book(&ctx, &tn.mint).await;
+        }
+        assert_eq!(lane_positions(&ctx, "explorer"), 2, "capped at 2 an hour");
+        assert!(ctx.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM decisions WHERE reason='EXPLORER_CAP'", [], |r| r.get::<_, i64>(0)).unwrap()) >= 1);
+    }
+
+    #[tokio::test]
+    async fn the_explorer_is_not_stopped_by_the_daily_trade_count_a_losing_streak_the_allocator_or_a_cold_market() {
+        let ctx = test_ctx(good_report(), false);
+        ctx.trader.learner.cur.save_settings(r#"{"capPerHour": 120}"#).unwrap();
+        // 3 losses in a row would halt a normal lane for good, and 30 trades would stop it for the day
+        let lane = ctx.trader.lane("explorer").unwrap();
+        {
+            let mut r = lane.risk.lock().unwrap();
+            for i in 0..40 {
+                r.record_open(1_000 + i, &format!("c{i}"), 0.1, 0.0);
+                r.record_close(2_000 + i, &format!("c{i}"), 0.1, -0.02, true);
+            }
+            assert!(r.halt.is_none(), "no sticky halt for the learning lane");
+        }
+        let normal = ctx.trader.lane("momentum").unwrap();
+        {
+            let mut r = normal.risk.lock().unwrap();
+            for i in 0..3 {
+                r.record_open(1_000 + i, &format!("n{i}"), 0.1, 0.0);
+                r.record_close(2_000 + i, &format!("n{i}"), 0.1, -0.02, true);
+            }
+            assert!(r.halt.is_some(), "a normal lane still halts after 3 losses");
+        }
+        ctx.trader.set_market_mode(&crate::market_mode::Reading { mode: crate::market_mode::Mode::Cold, points: -5.0, factors: vec![] }, now_ms());
+        assert!(!ctx.trader.mode_pauses("explorer"));
+        assert!(!ctx.trader.alloc_applies("explorer"), "the allocator never sizes or pauses the explorer");
+        let t = create();
+        let t0 = busy_coin(&ctx, &t, 700);
+        life_register(&ctx, &t, t0, ShieldVerdict::Soft("COMMUNITY".into(), Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "explorer"), 1, "{:?}", lane_rows(&ctx, &t.mint, "explorer"));
+        // Cold does not halve its size: it would fall under the fee gate
+        assert!(opened_size(&ctx).unwrap() >= ctx.trader.fee_gate_sol() / 0.01);
+    }
+
+    #[tokio::test]
+    async fn learning_mode_is_off_in_live_mode_and_when_switched_off() {
+        let ctx = test_ctx(good_report(), false);
+        assert!(ctx.trader.lane_enabled("explorer"));
+        ctx.trader.learner.cur.set_enabled(false, 1);
+        assert!(!ctx.trader.lane_enabled("explorer"));
+        let t = create();
+        let t0 = busy_coin(&ctx, &t, 700);
+        life_register(&ctx, &t, t0, ShieldVerdict::Soft("COMMUNITY".into(), Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "explorer"), 0);
+        // live mode: the dial is 1.0 whatever the switch says
+        let mut cfg = Config::from_json(include_str!("../../config.json")).unwrap();
+        cfg.mode = crate::config::Mode::Live;
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let cur = crate::curriculum::Curriculum::new(db, &cfg);
+        assert!(!cur.active());
+        assert_eq!(cur.strictness(), 1.0);
+        let mut t = crate::learning::lane_baseline(&cfg, "momentum");
+        let before = t.cfg.observation.min_score;
+        cur.overlay(&cfg, "momentum", &mut t);
+        assert_eq!(t.cfg.observation.min_score, before);
     }
 
     #[tokio::test]

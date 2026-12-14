@@ -381,6 +381,24 @@ fn dedup_key(t: &Trade) -> String {
     format!("{}:{}:{}", t.signature, t.user, t.is_buy)
 }
 
+/// A coin's lifecycle numbers (cheap to copy).
+#[derive(Debug, Clone, Default)]
+pub struct LifeLight {
+    pub trades: u64,
+    pub buys: u64,
+    pub sells: u64,
+    pub first_ms: i64,
+    pub last_ms: i64,
+    pub last_price: f64,
+    pub peak_price: f64,
+    pub real_sol: f64,
+    pub graduated: bool,
+    pub version: u64,
+    pub unique_buyers: usize,
+    pub flow60: f64,
+    pub flow300: f64,
+}
+
 #[derive(Default)]
 pub struct TradeStore {
     /// mint -> book. Per-curve mode: only mints that were `start`ed are tracked and `stop` frees them. Program-wide mode
@@ -472,6 +490,12 @@ impl TradeStore {
     /// The lifecycle state of a coin.
     pub fn life(&self, mint: &str) -> Option<crate::lifecycle::CoinLife> {
         self.inner.lock().unwrap().get(mint).map(|b| b.life.clone())
+    }
+    /// The numbers of a coin's lifecycle without copying its price history or buyer set.
+    pub fn life_light(&self, mint: &str, now: i64) -> Option<LifeLight> {
+        let g = self.inner.lock().unwrap();
+        let l = &g.get(mint)?.life;
+        Some(LifeLight { trades: l.trades, buys: l.buys, sells: l.sells, first_ms: l.first_ms, last_ms: l.last_ms, last_price: l.last_price, peak_price: l.peak_price, real_sol: l.real_sol, graduated: l.graduated, version: l.version, unique_buyers: l.unique_buyers(), flow60: l.net_flow(now, 60), flow300: l.net_flow(now, 300) })
     }
     /// (mint, version) of every coin, for the lifecycle loop to see which coins moved.
     pub fn versions(&self) -> Vec<(String, u64)> {

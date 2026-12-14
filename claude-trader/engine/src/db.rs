@@ -27,6 +27,22 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
+/// SQL aggregates of a lane's closed trades (nothing loaded).
+#[derive(Debug, Clone, Default)]
+pub struct LaneAgg {
+    pub trades: u32,
+    pub wins: u32,
+    pub win_sum: f64,
+    pub loss_sum: f64,
+    pub total_pnl: f64,
+    pub best: f64,
+    pub worst: f64,
+    pub first_ms: i64,
+    pub fees: f64,
+    pub failed_buys: u32,
+    pub failed_cost: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecisionRow {
     pub ts: i64,
@@ -44,7 +60,12 @@ impl Db {
         let conn = if path == ":memory:" { Connection::open_in_memory() } else { Connection::open(path) }
             .map_err(|e| format!("db open: {e}"))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA auto_vacuum=INCREMENTAL;
+             PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-8192;
+             PRAGMA wal_autocheckpoint=1000;
+             PRAGMA journal_size_limit=33554432;
              CREATE TABLE IF NOT EXISTS decisions(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, mint TEXT NOT NULL, symbol TEXT,
                 stage TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, verdict TEXT);
@@ -64,6 +85,8 @@ impl Db {
                 last_price REAL, sell_fails INTEGER, exit_ms INTEGER, exit_reason TEXT, stages TEXT, pnl_sol REAL, pnl_pct REAL, slippage_pct REAL);
              CREATE INDEX IF NOT EXISTS positions_state ON positions(state);
              CREATE INDEX IF NOT EXISTS positions_mint ON positions(mint);
+             CREATE INDEX IF NOT EXISTS positions_lane_exit ON positions(lane, state, exit_ms);
+             CREATE INDEX IF NOT EXISTS positions_lane_entry ON positions(lane, entry_ms);
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
              CREATE TABLE IF NOT EXISTS scores(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, mint TEXT NOT NULL, symbol TEXT, score REAL NOT NULL,
@@ -105,6 +128,52 @@ impl Db {
         let _ = conn.execute("ALTER TABLE positions ADD COLUMN fee_creator REAL", []);
         let _ = conn.execute("ALTER TABLE positions ADD COLUMN plan TEXT", []);
         Ok(Db { conn: Mutex::new(conn) })
+    }
+
+    /// Hourly upkeep. Old rows of the high-volume tables go (decisions, scores, coin sightings, fill drift, near misses, learning-mode
+    /// notes and the stored entry features of learning trades), free pages are given back a little at a time, and once a week the file is
+    /// rebuilt (VACUUM) when no position is open. Positions and the learning journal are never pruned. Returns rows removed.
+    pub fn housekeeping(&self, now: i64, retention_days: u32, explorer_style: &str) -> usize {
+        let cutoff = now - retention_days as i64 * 86_400_000;
+        let mut removed = 0usize;
+        {
+            let c = self.conn.lock().unwrap();
+            for (sql, arg) in [
+                ("DELETE FROM decisions WHERE ts < ?", cutoff),
+                ("DELETE FROM scores WHERE ts < ?", cutoff),
+                ("DELETE FROM tokens_seen WHERE ts < ?", cutoff),
+                ("DELETE FROM fill_drift WHERE signal_ms < ?", cutoff),
+                ("DELETE FROM alloc_entries WHERE ts < ?", now - 14 * 86_400_000),
+                ("DELETE FROM learning_notes WHERE kind IN ('learning-mode-refit') AND ts < ?", cutoff),
+                ("DELETE FROM near_misses WHERE ts < ?", cutoff),
+            ] {
+                removed += c.execute(sql, params![arg]).unwrap_or(0);
+            }
+            removed += c.execute("DELETE FROM trade_features WHERE position_id IN (SELECT tf.position_id FROM trade_features tf JOIN positions p ON p.id=tf.position_id WHERE p.lane=? AND p.entry_ms < ?)", params![explorer_style, cutoff]).unwrap_or(0);
+            let _ = c.execute_batch("PRAGMA incremental_vacuum(400); PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        let last = self.kv_get("db.vacuum_ms").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        if now - last > 7 * 86_400_000 && self.position_open_count() == 0 {
+            self.kv_set("db.vacuum_ms", &now.to_string());
+            if last > 0 {
+                let c = self.conn.lock().unwrap();
+                let _ = c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+        }
+        removed
+    }
+
+    fn position_open_count(&self) -> i64 {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*) FROM positions WHERE state IN ('BUYING','OPEN','SELLING')", [], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// Size of the database file in bytes (page count times page size; 0 for an in-memory database).
+    pub fn size_bytes(&self) -> u64 {
+        let c = self.conn.lock().unwrap();
+        let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+        let size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap_or(4096);
+        (pages.max(0) as u64) * size.max(0) as u64
     }
 
     /// Run `f` with the connection (used by the learning journal for its own tables).
@@ -450,6 +519,63 @@ impl Db {
     pub fn load_closed(&self, lane: &str, with_failed: bool) -> Vec<Position> {
         let w = if with_failed { "lane=? AND state='CLOSED' ORDER BY exit_ms,id" } else { "lane=? AND state='CLOSED' AND kind='trade' ORDER BY exit_ms,id" };
         self.query_positions(w, &[&lane])
+    }
+
+    /// Closed rows of a lane that exited at or after `since_ms`.
+    pub fn load_closed_since(&self, lane: &str, since_ms: i64) -> Vec<Position> {
+        self.query_positions("lane=? AND state='CLOSED' AND COALESCE(exit_ms,entry_ms)>=? ORDER BY exit_ms,id", &[&lane, &since_ms])
+    }
+
+    /// Net P/L of a lane's closed trades that exited before `before_ms` (one SUM, nothing loaded).
+    pub fn pnl_sum_before(&self, lane: &str, before_ms: i64) -> f64 {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COALESCE(SUM(CASE WHEN kind='trade' THEN pnl_sol ELSE 0 END),0) - COALESCE(SUM(CASE WHEN kind!='trade' THEN failed_sol ELSE 0 END),0) FROM positions WHERE lane=? AND state='CLOSED' AND COALESCE(exit_ms,entry_ms)<?", params![lane, before_ms], |r| r.get::<_, f64>(0)).unwrap_or(0.0)
+    }
+
+    /// Aggregates of one lane's closed real trades without loading them: (trades, wins, sum of wins, sum of losses, total P/L, best, worst,
+    /// first entry ms, fees paid, failed buys, failed cost).
+    pub fn lane_aggregate(&self, lane: &str) -> LaneAgg {
+        let c = self.conn.lock().unwrap();
+        let mut a = LaneAgg::default();
+        let _ = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(pnl_sol>0),0), COALESCE(SUM(CASE WHEN pnl_sol>0 THEN pnl_sol ELSE 0 END),0), COALESCE(SUM(CASE WHEN pnl_sol<=0 THEN pnl_sol ELSE 0 END),0), COALESCE(SUM(pnl_sol),0), COALESCE(MAX(pnl_sol),0), COALESCE(MIN(pnl_sol),0), COALESCE(MIN(entry_ms),0),
+             COALESCE(SUM(COALESCE(fee_pump_fun,0)+COALESCE(fee_pump_portal,0)+COALESCE(fee_tx,0)+COALESCE(fee_priority,0)+COALESCE(fee_jito,0)+COALESCE(fee_creator,0)),0)
+             FROM positions WHERE lane=? AND state='CLOSED' AND kind='trade'",
+            params![lane],
+            |r| {
+                a.trades = r.get::<_, i64>(0)?.max(0) as u32;
+                a.wins = r.get::<_, i64>(1)?.max(0) as u32;
+                a.win_sum = r.get(2)?;
+                a.loss_sum = r.get(3)?;
+                a.total_pnl = r.get(4)?;
+                a.best = r.get(5)?;
+                a.worst = r.get(6)?;
+                a.first_ms = r.get(7)?;
+                a.fees = r.get(8)?;
+                Ok(())
+            },
+        );
+        let _ = c.query_row("SELECT COUNT(*), COALESCE(SUM(failed_sol),0) FROM positions WHERE lane=? AND state='CLOSED' AND kind!='trade'", params![lane], |r| {
+            a.failed_buys = r.get::<_, i64>(0)?.max(0) as u32;
+            a.failed_cost = r.get(1)?;
+            Ok(())
+        });
+        a
+    }
+
+    /// Today's closed trades of a lane: (trades, net P/L).
+    pub fn lane_closed_between(&self, lane: &str, from_ms: i64, to_ms: i64) -> (u32, f64) {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*), COALESCE(SUM(pnl_sol),0) FROM positions WHERE lane=? AND state='CLOSED' AND kind='trade' AND exit_ms>=? AND exit_ms<?", params![lane, from_ms, to_ms], |r| Ok((r.get::<_, i64>(0)?.max(0) as u32, r.get::<_, f64>(1)?))).unwrap_or((0, 0.0))
+    }
+
+    /// The net P/L of a lane's last `n` closed trades, oldest first: (exit ms, pnl).
+    pub fn lane_last_pnls(&self, lane: &str, n: u32) -> Vec<(i64, f64)> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) = c.prepare("SELECT COALESCE(exit_ms,entry_ms), pnl_sol FROM positions WHERE lane=? AND state='CLOSED' AND kind='trade' ORDER BY exit_ms DESC, id DESC LIMIT ?") else { return vec![] };
+        let mut v: Vec<(i64, f64)> = st.query_map(params![lane, n], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default();
+        v.reverse();
+        v
     }
 
     /// Every closed real trade, any lane, oldest exit first (the Obsidian vault backfill reads this).

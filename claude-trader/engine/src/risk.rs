@@ -80,6 +80,9 @@ pub struct RiskState {
     pnls: VecDeque<f64>,
     regime_pause_until: i64,
     slippages: VecDeque<f64>,
+    /// The paper learning lane: no daily trade count, no streak or regime stop (its own hourly cap and tiny size replace them). The kill
+    /// switch, the fee gate, the break-even gate, the open-position and exposure limits and the per-coin cooldown all still apply.
+    learning: bool,
 }
 
 impl RiskState {
@@ -102,7 +105,18 @@ impl RiskState {
             pnls: VecDeque::new(),
             regime_pause_until: 0,
             slippages: VecDeque::new(),
+            learning: false,
         }
+    }
+
+    /// The risk state of the explorer lane: its own open-position and exposure limits (`max_open` coins at the paper size) and no sticky stops.
+    pub fn new_learning(cfg: &Risk, bankroll: f64, now_ms: i64, max_open: u32) -> Self {
+        let mut c = cfg.clone();
+        c.max_open_positions = max_open;
+        c.max_total_exposure_pct = 100.0;
+        let mut r = RiskState::new(&c, bankroll, now_ms);
+        r.learning = true;
+        r
     }
 
     pub fn equity(&self) -> f64 {
@@ -156,13 +170,13 @@ impl RiskState {
         if exposure > self.equity() * self.cfg.max_total_exposure_pct / 100.0 + 1e-9 {
             return Err(GateBlock::Exposure);
         }
-        if self.trades_today >= MAX_TRADES_PER_DAY {
+        if !self.learning && self.trades_today >= MAX_TRADES_PER_DAY {
             return Err(GateBlock::TradesPerDay);
         }
-        if now_ms < self.regime_pause_until {
+        if !self.learning && now_ms < self.regime_pause_until {
             return Err(GateBlock::RegimePause);
         }
-        if self.slippages.len() >= SLIPPAGE_WINDOW && self.slippages.iter().sum::<f64>() / self.slippages.len() as f64 > SLIPPAGE_PAUSE_PCT {
+        if !self.learning && self.slippages.len() >= SLIPPAGE_WINDOW && self.slippages.iter().sum::<f64>() / self.slippages.len() as f64 > SLIPPAGE_PAUSE_PCT {
             return Err(GateBlock::SlippagePause);
         }
         let fee_sol = fees.priority_sol + fees.jito_sol;
@@ -219,7 +233,7 @@ impl RiskState {
         while self.pnls.len() > REGIME_WINDOW {
             self.pnls.pop_front();
         }
-        if derive_halts {
+        if derive_halts && !self.learning {
             if self.cfg.daily_loss_limit_enabled && self.day_pnl <= -(self.day_start_equity * self.cfg.daily_loss_limit_pct / 100.0) && self.halt.is_none() {
                 self.halt = Some(format!("daily loss limit of {}% reached", self.cfg.daily_loss_limit_pct));
             }

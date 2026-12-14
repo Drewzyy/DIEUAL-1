@@ -19,6 +19,7 @@ struct History {
     stats: Option<EngineEvent>,
     kill: Option<EngineEvent>,
     learning: Option<EngineEvent>,
+    curriculum: Option<EngineEvent>,
     lab: Option<EngineEvent>,
     lanes: Option<EngineEvent>,
     skipped: Option<EngineEvent>,
@@ -94,6 +95,7 @@ impl Hub {
                 EngineEvent::Stats { .. } => h.stats = Some(e.clone()),
                 EngineEvent::Kill(_) => h.kill = Some(e.clone()),
                 EngineEvent::Learning(_) => h.learning = Some(e.clone()),
+                EngineEvent::Curriculum(_) => h.curriculum = Some(e.clone()),
                 EngineEvent::Lab(_) => h.lab = Some(e.clone()),
                 EngineEvent::Lanes(_) => h.lanes = Some(e.clone()),
                 EngineEvent::Skipped { .. } => h.skipped = Some(e.clone()),
@@ -138,6 +140,7 @@ impl Hub {
         out.extend(h.stats.iter().cloned());
         out.extend(h.kill.iter().cloned());
         out.extend(h.learning.iter().cloned());
+        out.extend(h.curriculum.iter().cloned());
         out.extend(h.lab.iter().cloned());
         out.extend(h.lanes.iter().cloned());
         out.extend(h.skipped.iter().cloned());

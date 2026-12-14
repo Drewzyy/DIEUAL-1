@@ -627,7 +627,7 @@ impl Trader {
                 return g.tpd_cache.1;
             }
         }
-        let n: u32 = self.db.trades_by_lane_since(now - 86_400_000).into_iter().filter(|(l, _, _)| !crate::learning::is_shadow(l) && l != crate::learning::SHADOW_LANE).map(|(_, n, _)| n).sum();
+        let n: u32 = self.db.trades_by_lane_since(now - 86_400_000).into_iter().filter(|(l, _, _)| !crate::learning::is_shadow(l) && l != crate::learning::SHADOW_LANE && !self.is_learning_lane(l)).map(|(_, n, _)| n).sum();
         self.alloc.lock().unwrap().tpd_cache = (now, n);
         n
     }

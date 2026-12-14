@@ -133,6 +133,8 @@ pub enum EngineEvent {
     Kill(KillState),
     /// The learning journal: latest entries, changes, next review, efficiency notes.
     Learning(Box<crate::learning::LearningSnapshot>),
+    /// Learning mode (paper curriculum): the "Learning stage" card.
+    Curriculum(Box<crate::curriculum::CurriculumView>),
     /// The Strategy Lab: progress and result of a replay of the recorded feed through every lane (SPEC 6d).
     Lab(Box<crate::lab::LabView>),
     /// Live paper results of every lane side by side, with the lane switches and auto-pause notes (SPEC 6d). About every 10 s.

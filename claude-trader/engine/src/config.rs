@@ -44,6 +44,10 @@ pub struct Config {
     /// The paper lane for the window right after a coin graduates to PumpSwap (SPEC 6g). Off by default.
     #[serde(default)]
     pub post_grad_boost: PostGradBoost,
+    /// Learning mode (paper curriculum): an explorer lane that takes many small paper trades, a strictness dial for the other lanes,
+    /// and an online model that learns from every closed trade. Paper only: it never runs in live mode.
+    #[serde(default)]
+    pub learning_mode: LearningModeCfg,
 }
 
 /// The raw feed recorder. Files live in the app data folder under `recordings/`.
@@ -1952,6 +1956,7 @@ impl Config {
             return Err("marketMode: the interval is at least 30 s, the Cold size and open multipliers are above 0 and at most 1 (it can only reduce risk), the point lines are above 0, the windows above 0".into());
         }
         self.validate_6g()?;
+        self.learning_mode.check()?;
         let s = &self.slicing;
         if s.trigger_impact_pct <= 0.0 || s.chunk_impact_pct <= 0.0 || s.chunk_impact_pct > s.trigger_impact_pct || s.max_chunks < 2 || s.gap_secs_min > s.gap_secs_max {
             return Err("slicing: the piece impact must be above 0 and not above the trigger, at least 2 pieces, the gap range ascending".into());
@@ -2333,5 +2338,112 @@ mod tests_6g {
             edit(&mut c);
             assert!(c.validate().is_err(), "{name} must be refused");
         }
+    }
+}
+
+
+// ---------------------------------------------------------------- learning mode (paper curriculum)
+
+/// The explorer lane: buys almost every coin that passes only the hard safety checks, at a random time 1 to 10 minutes into the coin's
+/// life, with one fixed simple exit set and the smallest viable size. It exists to collect many labelled trades fast. Paper only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct ExplorerCfg {
+    pub style: String,
+    /// Most entries in any rolling hour. The explorer never goes above it.
+    pub cap_per_hour: u32,
+    /// Trade size. The engine raises it if the fee gate (priority fee plus tip under 1% of the size) needs more.
+    pub size_sol: f64,
+    /// The entry moment is drawn once per coin, uniformly between these ages.
+    pub min_entry_secs: u32,
+    pub max_entry_secs: u32,
+    /// The coin must have averaged at least this many trades a minute by then.
+    pub min_trades_per_min: f64,
+    pub tp_pct: f64,
+    pub tp_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+    /// Share of entries (percent) that also get the heavy holder reads (wallet balances, funding times). The rest use cheap signals only.
+    pub holder_sample_pct: f64,
+}
+
+impl Default for ExplorerCfg {
+    fn default() -> Self {
+        ExplorerCfg { style: "explorer".into(), cap_per_hour: 12, size_sol: 0.1, min_entry_secs: 60, max_entry_secs: 600, min_trades_per_min: 1.0, tp_pct: 50.0, tp_sell_pct: 50.0, trail_pct: 20.0, stop_pct: -25.0, max_hold_seconds: 600, max_open: 10, holder_sample_pct: 10.0 }
+    }
+}
+
+impl ExplorerCfg {
+    /// The config the explorer runs on: everything off except one take-half step, a trail, a stop and a time stop. Only exits change here.
+    pub fn lane_config(&self, base: &Config) -> Config {
+        let mut c = base.clone();
+        let e = &mut c.exits;
+        e.tranches = vec![];
+        e.trailing_stop_pct = 100.0;
+        e.soft_stop_pct = -100.0;
+        e.hard_stop_pct = -100.0;
+        e.sell_below_average_entry = false;
+        e.stall_exit.from_seconds = 1_000_000;
+        e.stall_exit.to_seconds = 1_000_001;
+        e.bleeder_exit.after_seconds = 1_000_000;
+        e.volume_taper.last_below_baseline_pct = 0.0;
+        e.momentum_death.min_buys_per_minute = 0.0;
+        e.reserve_stops = None;
+        e.ladder_trails = vec![];
+        percent_exits(e, self.max_hold_seconds, self.stop_pct, self.tp_pct, self.tp_sell_pct, self.trail_pct, 1_000_000, 0.0);
+        c
+    }
+}
+
+/// Learning mode settings. `looseBounds` gives, per entry gate key, the value the gate has at strictness 0; a gate without one starts
+/// `looseFactor` of its shipped value looser. Hard safety checks (Scam Shield), size, fees and loss limits are not gates and never relax.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct LearningModeCfg {
+    pub enabled: bool,
+    pub start_strictness: f64,
+    pub min_strictness: f64,
+    /// Largest move of the dial in one refit.
+    pub step: f64,
+    /// A refit and validation on the stored features after this many closed trades.
+    pub refit_every: u32,
+    /// No refit below this many closed trades.
+    pub min_samples: u32,
+    /// Share of the newest samples (percent) held out of training and used to judge the model.
+    pub holdout_pct: f64,
+    pub bootstrap_resamples: u32,
+    pub loose_factor: f64,
+    pub loose_bounds: std::collections::BTreeMap<String, f64>,
+    /// Stored feature rows and old decision rows are dropped after this many days.
+    pub retention_days: u32,
+    /// Hard cap on stored feature rows (oldest go first).
+    pub max_sample_rows: u32,
+    pub explorer: ExplorerCfg,
+}
+
+impl Default for LearningModeCfg {
+    fn default() -> Self {
+        LearningModeCfg { enabled: true, start_strictness: 0.3, min_strictness: 0.0, step: 0.05, refit_every: 100, min_samples: 150, holdout_pct: 25.0, bootstrap_resamples: 1000, loose_factor: 0.6, loose_bounds: Default::default(), retention_days: 14, max_sample_rows: 60_000, explorer: ExplorerCfg::default() }
+    }
+}
+
+impl LearningModeCfg {
+    pub fn check(&self) -> Result<(), String> {
+        let e = &self.explorer;
+        if !(0.0..=1.0).contains(&self.start_strictness) || !(0.0..=1.0).contains(&self.min_strictness) || self.min_strictness > self.start_strictness || !(0.01..=0.5).contains(&self.step) {
+            return Err("learningMode: strictness values are between 0 and 1 and the step between 0.01 and 0.5".into());
+        }
+        if self.refit_every < 10 || self.min_samples < 30 || !(10.0..=50.0).contains(&self.holdout_pct) || self.bootstrap_resamples < 200 || !(0.0..=0.95).contains(&self.loose_factor) || self.retention_days == 0 || self.max_sample_rows < 1000 {
+            return Err("learningMode: refitEvery at least 10, minSamples at least 30, holdoutPct 10 to 50, resamples at least 200, looseFactor 0 to 0.95, retention above 0".into());
+        }
+        if e.style.is_empty() || e.cap_per_hour == 0 || e.cap_per_hour > 120 || e.size_sol <= 0.0 || e.min_entry_secs < 10 || e.max_entry_secs < e.min_entry_secs || e.max_entry_secs > 1800 || e.min_trades_per_min < 0.0 || e.stop_pct >= 0.0 || e.trail_pct <= 0.0 || e.trail_pct >= 100.0 || !(0.0..=100.0).contains(&e.tp_sell_pct) || e.tp_pct <= 0.0 || e.max_hold_seconds == 0 || e.max_open == 0 || !(0.0..=100.0).contains(&e.holder_sample_pct) {
+            return Err("learningMode.explorer: a cap between 1 and 120 an hour, a positive size, an entry window of 10 to 1800 seconds, a negative stop, a trail between 0 and 100".into());
+        }
+        if self.loose_bounds.values().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err("learningMode.looseBounds: values must be numbers at or above 0".into());
+        }
+        Ok(())
     }
 }
