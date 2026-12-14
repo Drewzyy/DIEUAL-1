@@ -774,3 +774,6 @@ svg.chart .xhair text.up { fill: var(--green); } svg.chart .xhair text.dn { fill
 .ls-key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 3px 0 8px; vertical-align: -1px; }
 .ls-key.learn { background: var(--green); }
 .ls-key.main { background: var(--c-blue); }
+
+/* Low power: while the window is hidden nothing animates (the engine keeps running) */
+:root[data-ui-hidden] *, :root[data-ui-hidden] *::before, :root[data-ui-hidden] *::after { animation-play-state: paused !important; }

@@ -189,6 +189,10 @@ export interface Api {
   /** Dashboard layout as JSON text, or null when none was saved. Desktop app: SQLite. Browser and demo: localStorage. */
   layoutGet(): Promise<string | null>;
   layoutSet(json: string): Promise<void>;
+  /** Everything the engine hub remembers (statuses, latest stats, recent events), oldest first. Empty outside the desktop app. */
+  getSnapshot(): Promise<EngineEvent[]>;
+  /** Low power: tell the desktop app whether the page is visible and whether "Low power when hidden" is on. */
+  setUiState(visible: boolean, lowPower: boolean): Promise<void>;
   // ---- Storage (the one data folder)
   storageGet(): Promise<StorageView>;
   /** Folder picker for the data folder. */
@@ -361,6 +365,8 @@ function tauriApi(): Api {
     setXmonSettings: (settings) => call("set_xmon_settings", { settings }),
     layoutGet: () => call<string | null>("get_dashboard_layout"),
     layoutSet: (json) => call("set_dashboard_layout", { json }),
+    getSnapshot: () => call<EngineEvent[]>("get_snapshot"),
+    setUiState: (visible, lowPower) => call("set_ui_state", { visible, lowPower }),
   };
 }
 
@@ -569,6 +575,8 @@ function localApi(demo: boolean): Api {
     layoutSet: async (json) => {
       try { localStorage.setItem(LAYOUT_KEY, json); } catch { /* storage blocked: the layout lasts until the page closes */ }
     },
+    getSnapshot: async () => [],
+    setUiState: async () => {},
   };
 }
 

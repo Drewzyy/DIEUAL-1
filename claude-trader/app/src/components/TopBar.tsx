@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
+import { useVisible } from "../useVisible";
 import Logo from "../Logo";
 import type { Page } from "../App";
 import type { ExtensionStatus, KillState, StatsState } from "../types";
@@ -13,13 +14,20 @@ const DEMO_SOL_USD = 150;
 const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD" });
 const sol = (n: number, sign = false) => `${sign && n > 0 ? "+" : ""}${Math.abs(n) < 1 && n !== 0 ? n.toFixed(4) : n.toFixed(2)} SOL`;
 
-export default function TopBar({ page, go, mode, bankroll, stats, kill, extension, askKill, askResume }: { page: Page; go: (p: Page) => void; mode: string; bankroll: number; stats: StatsState | null; kill: KillState | null; extension: ExtensionStatus | null; askKill: () => void; askResume: () => void }) {
+/** The seconds clock re-renders only itself, and stops ticking while the window is hidden. */
+const Clock = memo(function Clock() {
+  const visible = useVisible();
   const [now, setNow] = useState(new Date());
   useEffect(() => {
+    if (!visible) return;
+    setNow(new Date());
     const t = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [visible]);
+  return <span className="v">{now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>;
+});
 
+export default function TopBar({ page, go, mode, bankroll, stats, kill, extension, askKill, askResume }: { page: Page; go: (p: Page) => void; mode: string; bankroll: number; stats: StatsState | null; kill: KillState | null; extension: ExtensionStatus | null; askKill: () => void; askResume: () => void }) {
   const upd = useUpdater();
   const chip = extChip(extension);
   const main = stats?.lanes[0];
@@ -44,7 +52,7 @@ export default function TopBar({ page, go, mode, bankroll, stats, kill, extensio
       </div>
       <div className="stat clock">
         <span className="k">Time</span>
-        <span className="v">{now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
+        <Clock />
       </div>
       <div className="stat hover" tabIndex={0}>
         <span className="k">Trades today</span>

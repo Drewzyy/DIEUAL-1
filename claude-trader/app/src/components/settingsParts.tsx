@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "../source";
+import { useVisible } from "../useVisible";
 import type { RecorderStatus } from "../source";
 import { readThemePref, saveThemePref } from "../theme";
 import type { ThemePref } from "../theme";
@@ -410,10 +411,13 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
   const [test, setTest] = useState<ExtTest | "running" | null>(null);
   const [opening, setOpening] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const visible = useVisible();
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000);
+    if (!visible) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 5000); // only two "ago" labels read it, 5 s is plenty
     return () => clearInterval(t);
-  }, []);
+  }, [visible]);
   const runTest = async () => {
     setTest("running");
     try {

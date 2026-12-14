@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useVisible } from "../useVisible";
 import { AGENTS, BOT_ICON, CX, CY, HUES } from "../agents";
 import type { AgentDef } from "../agents";
 import type { EngineState } from "../useEngine";
@@ -75,8 +76,9 @@ export default function Graph({ engine, config, openSettings }: { engine: Engine
   }, []);
 
   const latest = engine.pulses[engine.pulses.length - 1];
+  const visible = useVisible();
   useEffect(() => {
-    if (!latest) return;
+    if (!latest || !visible) return;
     setGlowing(new Set([latest.from, BOT]));
     const t1 = setTimeout(() => setGlowing(new Set([BOT, latest.to])), 700);
     const t2 = setTimeout(() => setGlowing(new Set()), 1500);
@@ -84,7 +86,7 @@ export default function Graph({ engine, config, openSettings }: { engine: Engine
       clearTimeout(t1);
       clearTimeout(t2);
     };
-  }, [latest?.id]);
+  }, [latest?.id, visible]);
 
   const def = selected && selected !== BOT ? AGENTS.find((a) => a.id === selected) : undefined;
 
@@ -95,7 +97,7 @@ export default function Graph({ engine, config, openSettings }: { engine: Engine
           {AGENTS.map((a) => (
             <line key={a.id} className="spoke" x1={CX} y1={CY} x2={a.x} y2={a.y} />
           ))}
-          {latest && <PulseLines key={latest.id} pulse={latest} />}
+          {latest && visible && <PulseLines key={latest.id} pulse={latest} />}
         </svg>
         <button className={`center ${glowing.has(BOT) ? "glow" : ""} ${selected === BOT ? "selected" : ""}`} onClick={() => setSelected(selected === BOT ? null : BOT)} aria-label="Claude Trader: open details">
           <span className="orb">{BOT_ICON}</span>

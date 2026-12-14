@@ -6,6 +6,7 @@ import type { EngineState } from "../useEngine";
 import { META } from "../settingsMeta";
 import { TipsPage } from "../tips/Tips";
 import { command, confirmBody, confirmTitle, lossLimitHelp, needsConfirm, OFF_STILL_ON, PAPER_NOTE } from "../riskText";
+import { LowPowerSwitch } from "./LowPower";
 import { About, Appearance, Connections, Info, StartupBrowser } from "./settingsParts";
 import Connectors from "./Connectors";
 import { FollowedSettings } from "./XMonitor";
@@ -220,6 +221,17 @@ export default function SimpleSettings({ config, engine, onConfig, replay, jump 
             <span className="s-ctl"><Appearance /></span>
           </div>
           <div className="s-help">Light, dark or follow the computer.</div>
+        </div>
+        <div className="s-item" data-anchor="lowpower">
+          <div className="s-head">
+            <span className="s-label">Low power when hidden</span>
+            <Info label="Low power when hidden">
+              <p><b>What it does.</b> When the window is minimized or hidden, the app stops redrawing the screen, the clock and the charts, and the engine sends the screen only what matters (kill switch, positions, extension). Trading, the Chrome extension and notifications keep running exactly the same.</p>
+              <p><b>A good value.</b> On. It saves battery and keeps the computer cool while you work in other windows. When you come back the screen catches up at once.</p>
+            </Info>
+            <span className="s-ctl"><LowPowerSwitch /></span>
+          </div>
+          <div className="s-help">Saves battery while the window is minimized. Trading is not affected.</div>
         </div>
         <div data-anchor="updates">
           <About />

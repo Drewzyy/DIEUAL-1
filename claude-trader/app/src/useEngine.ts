@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { source } from "./source";
+import { api, isTauri, source } from "./source";
+import { collapseBuffer, HIDDEN_CAP } from "./visibility";
+import { isVisible, onVisibleChange } from "./useVisible";
 import type { CurriculumView, FlowView, LabView, LanesView, InsightsView, MarketView, ExtensionStatus, XMonitorView, FeedHealth, Funnel, LearningSnapshot, SourceLinks, KillState, ActivityItem, AgentId, AgentState, EngineEvent, LatestVerdict, PositionView, Pulse, ShieldSummary, StatsState, WatchRow } from "./types";
 
 export interface EngineState {
@@ -55,8 +57,12 @@ export function useEngine(): EngineState {
   const pulseId = useRef(0);
 
   useEffect(() => {
-    const unsub = source.subscribe((e) => buf.current.push(e));
-    const timer = setInterval(() => {
+    const unsub = source.subscribe((e) => {
+      buf.current.push(e);
+      // hidden: the timer is stopped, so keep the buffer small (latest per kind, newest few hundred)
+      if (buf.current.length > HIDDEN_CAP * 2 && !isVisible()) buf.current = collapseBuffer(buf.current);
+    });
+    const flush = () => {
       if (!buf.current.length) return;
       const batch = buf.current;
       buf.current = [];
@@ -181,10 +187,40 @@ export function useEngine(): EngineState {
         if (watch) next.watchlist = [...(watch as Map<string, WatchRow>).values()].sort((a, b) => b.ts - a.ts).slice(0, WATCH_MAX);
         return next;
       });
-    }, FLUSH_MS);
+    };
+    // the engine keeps the latest state; ask for it (on start, and when the window comes back) so the screen is exact at once
+    const resync = () => {
+      if (!isTauri()) return;
+      api.getSnapshot().then((snap) => {
+        if (snap.length) {
+          buf.current = [...snap, ...buf.current];
+          flush();
+        }
+      }).catch(() => {});
+    };
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (!timer) timer = setInterval(flush, FLUSH_MS);
+    };
+    const stop = () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+    };
+    if (isVisible()) start();
+    resync();
+    const offVis = onVisibleChange((v) => {
+      if (v) {
+        start();
+        resync();
+      } else {
+        stop();
+        buf.current = collapseBuffer(buf.current);
+      }
+    });
     return () => {
       unsub();
-      clearInterval(timer);
+      offVis();
+      stop();
     };
   }, []);
 

@@ -8,6 +8,7 @@ use tauri_plugin_autostart::ManagerExt;
 
 mod startup;
 mod storage;
+mod uistate;
 use engine::datadir::{self, DataLayout};
 use startup::KeepAwake;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -463,6 +464,19 @@ fn set_xmon_settings(settings: engine::xmon::XSettings, paths: tauri::State<AppP
 
 // ---------------------------------------------------------------- dashboard layout (kept in SQLite, not in the window's storage)
 
+/// Everything the hub remembers (latest state plus recent events). The page asks for it on start and whenever the window
+/// comes back, because while the window was hidden most live events were not sent to it (low power).
+#[tauri::command]
+fn get_snapshot(hub: tauri::State<Arc<Hub>>) -> Vec<engine::events::EngineEvent> {
+    hub.snapshot()
+}
+
+/// The page reports whether it is visible and whether "Low power when hidden" is on. Never affects the engine.
+#[tauri::command]
+fn set_ui_state(visible: bool, low_power: bool, ui: tauri::State<Arc<uistate::UiState>>) {
+    ui.set_page(visible, low_power);
+}
+
 #[tauri::command]
 fn get_dashboard_layout(paths: tauri::State<AppPaths>) -> Result<Option<String>, String> {
     Ok(engine::startup::layout_get(&open_db(&paths)?))
@@ -584,6 +598,8 @@ pub fn run() {
             get_xmon_settings,
             set_xmon_settings,
             get_dashboard_layout,
+            get_snapshot,
+            set_ui_state,
             set_dashboard_layout,
             storage::get_storage,
             storage::storage_check,
@@ -617,13 +633,19 @@ pub fn run() {
             app.manage(Arc::new(engine::notify::ConnSecrets::system(layout.secrets())));
             let hub = Hub::new();
             app.manage(hub.clone());
+            let ui = Arc::new(uistate::UiState::default());
+            app.manage(ui.clone());
             let mut rx = hub.subscribe();
             let h2 = handle.clone();
+            let ui_emit = ui.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(e) => {
-                            let _ = h2.emit("engine-event", e);
+                            // low power: while the window is hidden only the events that matter go to the page
+                            if ui_emit.allow(&e) {
+                                let _ = h2.emit("engine-event", e);
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(_) => break,
@@ -637,7 +659,20 @@ pub fn run() {
             let wcfg = app.config().app.windows.first().cloned().ok_or("no window in tauri.conf.json")?;
             let wdir = storage::webview_dir(&layout, &default_root, r.first_run);
             let _ = std::fs::create_dir_all(&wdir);
-            tauri::WebviewWindowBuilder::from_config(app, &wcfg)?.data_directory(wdir).build()?;
+            let win = tauri::WebviewWindowBuilder::from_config(app, &wcfg)?.data_directory(wdir).build()?;
+            {
+                // minimized or hidden window: the page is told, so it can stop its own timers and redraws
+                let w2 = win.clone();
+                let h3 = handle.clone();
+                win.on_window_event(move |ev| {
+                    if matches!(ev, tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Resized(_)) {
+                        let hidden = w2.is_minimized().unwrap_or(false) || !w2.is_visible().unwrap_or(true);
+                        if ui.set_win_hidden(hidden) {
+                            let _ = h3.emit("ui-active", !hidden);
+                        }
+                    }
+                });
+            }
             if !r.first_run {
                 boot(&handle);
             }

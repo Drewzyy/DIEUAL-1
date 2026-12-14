@@ -175,6 +175,7 @@ export function manualEntries(): SearchEntry[] {
     simple("target", "Target trades per day", "A soft goal for paper trades across all lanes in a day.", "goal volume explore trades a day"),
     simple("learningmode", "Learning mode", "Starts loose to learn fast, then gets pickier as it learns. Paper only.", "learn explorer strictness dial curriculum collect trades loose tighten model"),
     simple("appearance", "Appearance", "Light, dark or follow the computer.", "theme dark light colors system"),
+    simple("lowpower", "Low power when hidden", "Stops screen redraws and timers while the window is minimized or hidden. Trading keeps running.", "battery hidden minimized background cpu performance idle power saver"),
     simple("autoupdate", "Install updates by themselves", "Installs a signed update when no position is open.", "auto update upgrade install restart"),
     simple("updates", "Updates and version", "The app version and the Check for updates button.", "version build check update"),
     simple("helius", "Helius key", "A free key that gives the app a faster, steadier line to Solana.", "key api rpc connection secret test save remove"),

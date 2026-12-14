@@ -2,6 +2,7 @@
 // Nothing here can place a trade. It only starts the paper bot loose so it gets many trades to learn from, then lets it get pickier.
 import { useEffect, useState } from "react";
 import { api } from "../source";
+import { useVisible } from "../useVisible";
 import type { CurriculumView, ResourceUse } from "../types";
 import type { EngineState } from "../useEngine";
 import { LEARNING_HELP, averagePerDay, barHeights, changeText, qualityText, resourceLine, stage, strictnessText } from "../curriculumText";
@@ -163,6 +164,7 @@ export function LearningModeAdvanced({ engine }: { engine: EngineState }) {
 /** The "Resource use" line: engine memory, database size and events a second. Read from the engine every 10 seconds. */
 export function ResourceLine() {
   const [r, setR] = useState<ResourceUse | null>(null);
+  const visible = useVisible();
   useEffect(() => {
     let dead = false;
     const read = async () => {
@@ -174,10 +176,11 @@ export function ResourceLine() {
         /* the engine is not there (browser mode): the line stays empty */
       }
     };
+    if (!visible) return;
     read();
     const id = setInterval(read, 10_000);
     return () => { dead = true; clearInterval(id); };
-  }, []);
+  }, [visible]);
   return (
     <div className="s-item" data-anchor="resource" data-testid="resource-use">
       <div className="s-head"><span className="s-label">Resource use</span><span className="s-ctl">{r ? resourceLine(r) : "Not available here."}</span></div>
