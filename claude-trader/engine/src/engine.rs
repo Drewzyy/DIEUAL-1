@@ -304,17 +304,7 @@ fn thesis_features(t: Option<&crate::xmon::thesis::ThesisCtx>, f: &mut EntryFeat
 
 /// The cheap curve-stage, flow and buyer numbers of a coin for the learning-mode feature vector.
 fn light_extras(ls: Option<&crate::rpc::LifeLight>, launch_price: f64, age_ms: i64) -> crate::curriculum::ExtraFeatures {
-    let Some(ls) = ls else { return Default::default() };
-    crate::curriculum::ExtraFeatures {
-        progress_pct: ls.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0,
-        trades_per_min: ls.trades as f64 / (age_ms as f64 / 60_000.0).max(1.0 / 6.0),
-        net_flow_60: ls.flow60,
-        net_flow_300: ls.flow300,
-        price_over_launch: if launch_price > 0.0 { ls.last_price / launch_price } else { 0.0 },
-        drop_from_peak_pct: if ls.peak_price > 0.0 && ls.last_price > 0.0 { ((1.0 - ls.last_price / ls.peak_price) * 100.0).max(0.0) } else { 0.0 },
-        buyers_life: ls.unique_buyers as u32,
-        ..Default::default()
-    }
+    ls.map(|ls| crate::curriculum::extras_from_life(ls, launch_price, age_ms)).unwrap_or_default()
 }
 
 fn launch_features(m: &LaunchMeta, f: &mut EntryFeatures) {
@@ -3441,6 +3431,16 @@ mod tests {
             }
             assert!(r.halt.is_some(), "a normal lane still halts after 3 losses");
         }
+        // 40 losing closes would trip the auto-pause of any other lane (95% range of the mean fully below 0): not the explorer's
+        ctx.db.with_conn(|c| {
+            for i in 0..40 {
+                let _ = c.execute("INSERT INTO positions(lane,mint,symbol,state,kind,entry_ms,exit_ms,size_sol,pnl_sol,pnl_pct) VALUES('explorer',?,'S','CLOSED','trade',?,?,0.1,-0.02,-20)", rusqlite::params![format!("L{i}"), 1_000 + i, 2_000 + i]);
+                let _ = c.execute("INSERT INTO positions(lane,mint,symbol,state,kind,entry_ms,exit_ms,size_sol,pnl_sol,pnl_pct) VALUES('quick-scalp',?,'S','CLOSED','trade',?,?,0.1,-0.02,-20)", rusqlite::params![format!("Q{i}"), 1_000 + i, 2_000 + i]);
+            }
+        });
+        let paused = ctx.trader.auto_pause_check();
+        assert!(paused.iter().any(|l| l == "quick-scalp"), "a normal lane with 40 losses is paused: {paused:?}");
+        assert!(ctx.trader.lane_pause_note("explorer").is_none() && !paused.iter().any(|l| l == "explorer"), "the explorer is never auto-paused");
         ctx.trader.set_market_mode(&crate::market_mode::Reading { mode: crate::market_mode::Mode::Cold, points: -5.0, factors: vec![] }, now_ms());
         assert!(!ctx.trader.mode_pauses("explorer"));
         assert!(!ctx.trader.alloc_applies("explorer"), "the allocator never sizes or pauses the explorer");
@@ -3448,9 +3448,26 @@ mod tests {
         let t0 = busy_coin(&ctx, &t, 700);
         life_register(&ctx, &t, t0, ShieldVerdict::Soft("COMMUNITY".into(), Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
         run_book(&ctx, &t.mint).await;
-        assert_eq!(lane_positions(&ctx, "explorer"), 1, "{:?}", lane_rows(&ctx, &t.mint, "explorer"));
+        assert_eq!(lane_positions(&ctx, "explorer"), 41, "the 40 rows added above plus the new entry: {:?}", lane_rows(&ctx, &t.mint, "explorer"));
         // Cold does not halve its size: it would fall under the fee gate
-        assert!(opened_size(&ctx).unwrap() >= ctx.trader.fee_gate_sol() / 0.01);
+        let size: f64 = ctx.db.with_conn(|c| c.query_row("SELECT size_sol FROM positions WHERE lane='explorer' AND mint=?", [&t.mint], |r| r.get(0)).unwrap());
+        assert!(size >= ctx.trader.fee_gate_sol() / 0.01);
+    }
+
+    #[tokio::test]
+    async fn every_lane_stores_the_same_cheap_curve_flow_and_buyer_numbers_so_the_learned_filter_sees_a_complete_vector() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = busy_coin(&ctx, &t, 700);
+        // a lane that fills in no extras of its own (as the momentum path does): try_enter completes the vector from the lifecycle
+        let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 70.0, features: EntryFeatures { score: 70.0, buyers: 12, buys: 30, sells: 5, ratio: 6.0, curve_sol: 8.0, age_seconds: 60.0, mcap_sol: 40.0, picked_ms: t0, ..Default::default() }, size_factor: 1.0 };
+        assert!(ctx.trader.try_enter("momentum", &pick).await.is_ok());
+        let json: String = ctx.db.with_conn(|c| c.query_row("SELECT json FROM trade_features WHERE lane='momentum'", [], |r| r.get(0)).unwrap());
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v["extra"]["tradesPerMin"].as_f64().unwrap() > 1.0, "{json}");
+        assert!(v["extra"]["progressPct"].as_f64().unwrap() > 0.0 && v["extra"]["buyersLife"].as_u64().unwrap() > 5, "{json}");
+        let x: Vec<u8> = ctx.db.with_conn(|c| c.query_row("SELECT x FROM lm_samples WHERE lane='momentum'", [], |r| r.get(0)).unwrap());
+        assert_eq!(x.len(), crate::curriculum::NF * 4, "the vector was stored");
     }
 
     #[tokio::test]

@@ -367,7 +367,8 @@ impl Trader {
         let mut out = vec![];
         for l in &self.lanes {
             let s = l.style.as_str();
-            if crate::learning::is_shadow(s) || (s == crate::learning::MAIN_LANE && !ap.include_momentum) || self.lane_pause_note(s).is_some() {
+            // the learning lane buys almost everything on purpose: pausing it for losing would end the collection of trades
+            if crate::learning::is_shadow(s) || self.is_learning_lane(s) || (s == crate::learning::MAIN_LANE && !ap.include_momentum) || self.lane_pause_note(s).is_some() {
                 continue;
             }
             let pts = self.lane_points_since_reset(s);
@@ -927,6 +928,13 @@ impl Trader {
         let learning_lane = self.is_learning_lane(style);
         let mut lm_feats = p.features.clone();
         lm_feats.market_mode = mode.name().to_string();
+        // every lane's vector carries the same cheap curve-stage, flow and buyer numbers (the model is trained on all of them): a lane that
+        // did not fill them in gets them from the coin's lifecycle here, so a missing value is never read as a zero
+        if lm_feats.extra == crate::curriculum::ExtraFeatures::default() {
+            if let Some(ls) = self.feed.store.life_light(&p.mint, now) {
+                lm_feats.extra = crate::curriculum::extras_from_life(&ls, ls.first_price, now - ls.first_ms);
+            }
+        }
         let lm_x = crate::curriculum::vectorize(&lm_feats);
         if !crate::learning::is_shadow(style) {
             if let Some(why) = self.learner.cur.gate(style, &lm_x) {

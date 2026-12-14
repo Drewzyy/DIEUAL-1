@@ -392,6 +392,8 @@ pub struct LifeLight {
     pub last_ms: i64,
     pub last_price: f64,
     pub peak_price: f64,
+    /// Price of the first stored trade (close to the launch price).
+    pub first_price: f64,
     pub real_sol: f64,
     pub graduated: bool,
     pub version: u64,
@@ -506,7 +508,7 @@ impl TradeStore {
     pub fn life_light(&self, mint: &str, now: i64) -> Option<LifeLight> {
         let g = self.inner.lock().unwrap();
         let l = &g.get(mint)?.life;
-        Some(LifeLight { trades: l.trades, buys: l.buys, sells: l.sells, first_ms: l.first_ms, last_ms: l.last_ms, last_price: l.last_price, peak_price: l.peak_price, real_sol: l.real_sol, graduated: l.graduated, version: l.version, unique_buyers: l.unique_buyers(), flow60: l.net_flow(now, 60), flow300: l.net_flow(now, 300) })
+        Some(LifeLight { trades: l.trades, buys: l.buys, sells: l.sells, first_ms: l.first_ms, last_ms: l.last_ms, last_price: l.last_price, peak_price: l.peak_price, first_price: l.prices.front().map(|p| p.1).unwrap_or(0.0), real_sol: l.real_sol, graduated: l.graduated, version: l.version, unique_buyers: l.unique_buyers(), flow60: l.net_flow(now, 60), flow300: l.net_flow(now, 300) })
     }
     /// Version counter of one coin (moves on every accepted trade). None when the coin is not stored.
     pub fn life_version(&self, mint: &str) -> Option<u64> {

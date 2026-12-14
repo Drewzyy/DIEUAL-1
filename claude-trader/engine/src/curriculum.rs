@@ -61,6 +61,20 @@ pub struct ExtraFeatures {
     pub soft_block: String,
 }
 
+/// The cheap curve-stage, flow and buyer numbers of a coin from its lifecycle (the part of the feature vector every lane can have).
+pub fn extras_from_life(ls: &crate::rpc::LifeLight, launch_price: f64, age_ms: i64) -> ExtraFeatures {
+    ExtraFeatures {
+        progress_pct: ls.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0,
+        trades_per_min: ls.trades as f64 / (age_ms as f64 / 60_000.0).max(1.0 / 6.0),
+        net_flow_60: ls.flow60,
+        net_flow_300: ls.flow300,
+        price_over_launch: if launch_price > 0.0 { ls.last_price / launch_price } else { 0.0 },
+        drop_from_peak_pct: if ls.peak_price > 0.0 && ls.last_price > 0.0 { ((1.0 - ls.last_price / ls.peak_price) * 100.0).max(0.0) } else { 0.0 },
+        buyers_life: ls.unique_buyers as u32,
+        ..Default::default()
+    }
+}
+
 fn sgn_ln(x: f64) -> f64 {
     x.signum() * x.abs().ln_1p()
 }
