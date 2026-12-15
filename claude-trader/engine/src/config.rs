@@ -1627,6 +1627,10 @@ pub enum Mode {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Paper {
     pub bankroll_sol: f64,
+    /// Paper only: take every trade it can (no daily loss limit, no trade count limit, no losing streak halt, no pauses) and track
+    /// "exit twins" so each trade also teaches which exit works best. Live mode ignores it.
+    #[serde(default = "default_true")]
+    pub max_learning: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -129,6 +129,39 @@ function DailyLoss({ config, onConfig }: { config: Config; onConfig: (c: Config)
   );
 }
 
+// ------------------------------------------------------------------ paper: take every trade
+
+function PaperMax({ config, onConfig }: { config: Config; onConfig: (c: Config) => void }) {
+  const on = config.paper.maxLearning !== false;
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  if (config.mode === "live") return null; // paper only: live mode keeps every limit
+  const flip = async (turningOn: boolean) => {
+    try {
+      const r = await api.setPaperMaxLearning(turningOn ? "on" : "off");
+      if (r !== "saved") throw new Error(r);
+      onConfig({ ...config, paper: { ...config.paper, maxLearning: turningOn } } as Config);
+      setMsg({ ok: true, text: turningOn ? "Saved. Practice mode takes every trade it can." : "Saved. The normal daily limits are back on." });
+    } catch (e) {
+      setMsg({ ok: false, text: String(e instanceof Error ? e.message : e) });
+    }
+  };
+  return (
+    <Item
+      anchor="papermax"
+      label="Paper: take every trade it can (no daily loss or trade limits)"
+      help={on ? "On. Practice mode keeps trading after losses and tests many strategies on the same coin, so it learns faster. Pretend money only." : "Off. Practice mode follows the normal daily limits."}
+      info={metaBody("paper.maxLearning")}
+    >
+      <b className={on ? "" : "neg"}>{on ? "On" : "Off"}</b>
+      <label className="switch" title={on ? "Turn it off to bring the daily limits back" : "Turn it on to take every trade"}>
+        <input type="checkbox" role="switch" aria-label="Paper: take every trade it can" checked={on} onChange={(e) => flip(e.target.checked)} data-testid="papermax-switch" />
+        <span className="track" aria-hidden="true" />
+      </label>
+      {msg && <div className={`result ${msg.ok ? "ok" : "bad"}`} role="status" style={{ flexBasis: "100%" }}>{msg.text}</div>}
+    </Item>
+  );
+}
+
 // ------------------------------------------------------------------ target trades per day
 
 function Target({ config, engine }: { config: Config; engine: EngineState }) {
@@ -188,6 +221,7 @@ export default function SimpleSettings({ config, engine, onConfig, replay, jump 
           <b>{r.minTradeSol} to {r.maxTradeSol} SOL</b>
         </Item>
         <DailyLoss config={config} onConfig={onConfig} />
+        <PaperMax config={config} onConfig={onConfig} />
         <Item
           anchor="killswitch"
           label="Kill switch"

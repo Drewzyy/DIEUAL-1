@@ -294,6 +294,12 @@ fn set_paper_fill(values: String, hub: tauri::State<Arc<Hub>>) -> String {
     hub.command(&format!("set-paper-fill:{values}"))
 }
 
+/// Paper only: take every trade it can (no daily loss or trade limits). `on` or `off`.
+#[tauri::command]
+fn set_paper_max_learning(value: String, hub: tauri::State<Arc<Hub>>) -> String {
+    hub.command(&format!("set-paper-max-learning:{value}"))
+}
+
 /// `on`, `off` or `off-confirmed` (live mode needs the confirmed form to turn it off).
 #[tauri::command]
 fn set_daily_loss(value: String, hub: tauri::State<Arc<Hub>>) -> String {
@@ -568,6 +574,7 @@ pub fn run() {
             open_link,
             set_paper_fill,
             set_daily_loss,
+            set_paper_max_learning,
             recorder_status,
             set_recorder,
             feed_mode,

@@ -1,6 +1,6 @@
 {
   "mode": "paper",
-  "paper": { "bankrollSol": 10 },
+  "paper": { "bankrollSol": 10, "maxLearning": true },
   "feed": { "minMarketCapSol": 30, "launchpads": ["pumpfun"] },
   "filters": {
     "mintAuthorityRevoked": true,

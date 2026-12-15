@@ -166,6 +166,9 @@ pub fn apply_user_overrides(cfg: &mut Config, db: &Db) {
     if let Some(v) = db.kv_get(crate::trader::DAILY_LOSS_KEY) {
         cfg.risk.daily_loss_limit_enabled = v != "0";
     }
+    if let Some(v) = db.kv_get(crate::trader::PAPER_UNLIMITED_KEY) {
+        cfg.paper.max_learning = v != "0";
+    }
     if let Some(p) = db.kv_get("paperfill").and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()) {
         let f = |k: &str, d: f64| p[k].as_f64().unwrap_or(d);
         let cand = crate::paper::FillParams { buy_fail_pct: f("buyFailPct", cfg.paper_fill.buy_fail_pct), sell_fail_pct: f("sellFailPct", cfg.paper_fill.sell_fail_pct), delay_ms_min: f("delayMsMin", cfg.paper_fill.delay_ms_min as f64) as u32, delay_ms_max: f("delayMsMax", cfg.paper_fill.delay_ms_max as f64) as u32, slippage_cap_pct: f("slippageCapPct", cfg.paper_fill.slippage_cap_pct) };
@@ -470,6 +473,13 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             }
             // daily loss limit switch: `set-daily-loss:on|off|off-confirmed`, `daily-loss` reads it
             "daily-loss" => serde_json::json!({"enabled": tr.lane("momentum").map(|l| l.risk.lock().unwrap().daily_loss_enabled()).unwrap_or(true), "mode": if tr.cfg.mode == crate::config::Mode::Live { "live" } else { "paper" }}).to_string(),
+            // paper "take every trade" switch: `set-paper-max-learning:on|off`, `paper-max-learning` reads it
+            "paper-max-learning" => serde_json::json!({"enabled": tr.paper_unlimited(), "mode": if tr.cfg.mode == crate::config::Mode::Live { "live" } else { "paper" }}).to_string(),
+            c if c.starts_with("set-paper-max-learning:") => match &c["set-paper-max-learning:".len()..] {
+                "on" => tr.set_paper_unlimited(true, "Settings"),
+                "off" => tr.set_paper_unlimited(false, "Settings"),
+                _ => "use on or off".into(),
+            },
             c if c.starts_with("set-daily-loss:") => match &c["set-daily-loss:".len()..] {
                 "on" => tr.set_daily_loss_limit(true, false, "Settings"),
                 "off" => tr.set_daily_loss_limit(false, false, "Settings"),
@@ -2030,7 +2040,7 @@ async fn explorer_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
     }
     let t = c.t.clone();
     // the hourly cap and the open-position limit (the explorer's own: nothing else stops it in paper mode)
-    if !cur.explorer_room(now) {
+    if !(if ctx.trader.paper_unlimited() { cur.active() } else { cur.explorer_room(now) }) {
         lane_decision(ctx, &t, &style, "block", "EXPLORER_CAP", &format!("The hourly cap of {} learning trades is reached.", lm.cap_per_hour));
         return false;
     }
@@ -2410,6 +2420,7 @@ mod tests {
     /// `fake`: a scripted node for the holder balance and funding reads (the default is a dead local port).
     fn test_ctx_holders(answers: Vec<Result<Option<serde_json::Value>, String>>, require_rugcheck: bool, signals_on: bool, fake: Option<Arc<dyn crate::holder_checks::HolderRpc>>) -> Arc<Ctx> {
         let mut cfg = Config::from_json(include_str!("../../config.json")).unwrap();
+        cfg.paper.max_learning = false; // the older tests check the normal limits; the take-every-trade mode has its own tests
         cfg.filters.signals.enabled = signals_on;
         cfg.filters.require_rugcheck = require_rugcheck;
         cfg.paper_fill.buy_fail_pct = 0.0;

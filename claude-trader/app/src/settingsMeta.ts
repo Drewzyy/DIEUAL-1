@@ -41,6 +41,12 @@ export const META: Record<string, Explain> = {
     "10 SOL is a good round number. Use roughly what you would really put in later, so the practice results mean something.",
     "Type the amount of SOL you would be comfortable risking. Nothing real is used."
   ),
+  "paper.maxLearning": e(
+    "Paper: take every trade it can",
+    "Practice mode only. When on, practice trading has no daily loss limit, no daily trade limit, no stop after a losing streak and no pauses in a cold market, so it collects as many trades as it can. Every strategy can buy the same coin on its own, and each trade is also tracked with other exit styles to see which exit works best. The kill switch, fees, break-even checks, Scam Shield and a cap of 40 open positions still apply. Live mode ignores this switch and keeps every limit.",
+    "On. The losses are pretend, so the only cost is how busy your laptop is, and the cap of 40 open positions keeps that small.",
+    "Use the switch in Settings. Turn it off to bring the normal daily limits back."
+  ),
   "feed.minMarketCapSol": e(
     "Minimum market cap (SOL)",
     "Coins worth less than this many SOL are ignored. Market cap is the price of the coin times how many exist, counted in SOL so it does not shift when the dollar price of SOL moves.",

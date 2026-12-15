@@ -15,6 +15,16 @@ pub const REGIME_MIN_PF: f64 = 0.8;
 pub const REGIME_PAUSE_MS: i64 = 30 * 60_000;
 pub const SLIPPAGE_WINDOW: usize = 10;
 pub const SLIPPAGE_PAUSE_PCT: f64 = 6.0;
+/// Paper "take every trade" mode: the most positions open at once across all lanes (keeps a laptop light).
+pub const PAPER_MAX_OPEN_TOTAL: usize = 40;
+/// Paper "take every trade" mode: the most positions one lane holds at once (the total above still applies).
+pub const PAPER_MAX_OPEN_PER_LANE: usize = 8;
+
+/// True when the paper "take every trade" mode is on: no daily loss limit, no trade count limit, no losing streak halt, no
+/// regime or Cold pause and no allocator throttling. Never true in live mode, whatever the switch says.
+pub fn paper_unlimited(cfg: &crate::config::Config) -> bool {
+    cfg.mode == crate::config::Mode::Paper && cfg.paper.max_learning
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GateBlock {
@@ -83,6 +93,9 @@ pub struct RiskState {
     /// The paper learning lane: no daily trade count, no streak or regime stop (its own hourly cap and tiny size replace them). The kill
     /// switch, the fee gate, the break-even gate, the open-position and exposure limits and the per-coin cooldown all still apply.
     learning: bool,
+    /// Paper "take every trade" mode (see `paper_unlimited`): the sticky stops and pauses are off. Kill switch, fee and break-even
+    /// gates, cooldown and the open-position count still apply. Only the trader sets it, and never in live mode.
+    unlimited: bool,
 }
 
 impl RiskState {
@@ -106,6 +119,7 @@ impl RiskState {
             regime_pause_until: 0,
             slippages: VecDeque::new(),
             learning: false,
+            unlimited: false,
         }
     }
 
@@ -117,6 +131,24 @@ impl RiskState {
         let mut r = RiskState::new(&c, bankroll, now_ms);
         r.learning = true;
         r
+    }
+
+    /// Switch the paper "take every trade" mode on or off. Turning it on lifts a stored halt; the day's numbers keep counting.
+    pub fn set_unlimited(&mut self, on: bool, max_open: u32) {
+        self.unlimited = on;
+        if on {
+            self.halt = None;
+            self.cfg.max_open_positions = self.cfg.max_open_positions.max(max_open);
+            self.cfg.max_total_exposure_pct = 100.0;
+        }
+    }
+
+    pub fn is_unlimited(&self) -> bool {
+        self.unlimited
+    }
+
+    fn no_stops(&self) -> bool {
+        self.learning || self.unlimited
     }
 
     pub fn equity(&self) -> f64 {
@@ -151,7 +183,7 @@ impl RiskState {
     /// All gates for a new entry. `tp1_pct` is the first take-profit level, `impact_pct` the round-trip price impact.
     pub fn check_entry(&mut self, now_ms: i64, mint: &str, size: f64, fees: &FeeModel, tp1_pct: f64, impact_pct: f64) -> Result<(), GateBlock> {
         self.roll_day(now_ms);
-        if let Some(h) = &self.halt {
+        if let Some(h) = self.halt.as_ref().filter(|_| !self.unlimited) {
             return Err(GateBlock::Halted(h.clone()));
         }
         if self.open.iter().any(|(m, _)| m == mint) {
@@ -170,13 +202,13 @@ impl RiskState {
         if exposure > self.equity() * self.cfg.max_total_exposure_pct / 100.0 + 1e-9 {
             return Err(GateBlock::Exposure);
         }
-        if !self.learning && self.trades_today >= MAX_TRADES_PER_DAY {
+        if !self.no_stops() && self.trades_today >= MAX_TRADES_PER_DAY {
             return Err(GateBlock::TradesPerDay);
         }
-        if !self.learning && now_ms < self.regime_pause_until {
+        if !self.no_stops() && now_ms < self.regime_pause_until {
             return Err(GateBlock::RegimePause);
         }
-        if !self.learning && self.slippages.len() >= SLIPPAGE_WINDOW && self.slippages.iter().sum::<f64>() / self.slippages.len() as f64 > SLIPPAGE_PAUSE_PCT {
+        if !self.no_stops() && self.slippages.len() >= SLIPPAGE_WINDOW && self.slippages.iter().sum::<f64>() / self.slippages.len() as f64 > SLIPPAGE_PAUSE_PCT {
             return Err(GateBlock::SlippagePause);
         }
         let fee_sol = fees.priority_sol + fees.jito_sol;
@@ -233,7 +265,7 @@ impl RiskState {
         while self.pnls.len() > REGIME_WINDOW {
             self.pnls.pop_front();
         }
-        if derive_halts && !self.learning {
+        if derive_halts && !self.no_stops() {
             if self.cfg.daily_loss_limit_enabled && self.day_pnl <= -(self.day_start_equity * self.cfg.daily_loss_limit_pct / 100.0) && self.halt.is_none() {
                 self.halt = Some(format!("daily loss limit of {}% reached", self.cfg.daily_loss_limit_pct));
             }
@@ -552,5 +584,21 @@ mod tests {
             s.record_close(T, &format!("s{i}"), 0.1, 0.001, false);
         }
         assert_eq!(s.check_entry(T + 400_000, "q", 0.1, &f, 20.0, 0.5).unwrap_err().code(), "SLIPPAGE_PAUSE");
+    }
+
+    #[test]
+    fn unlimited_lifts_the_stops_the_pauses_and_the_trade_count_but_not_the_fee_and_break_even_gates() {
+        let (mut r, fees) = st();
+        r.set_unlimited(true, 40);
+        for i in 0..40 {
+            r.record_open(T + i, &format!("m{i}"), 0.1, 9.0);
+            r.record_close(T + i + 1, &format!("m{i}"), 0.1, -0.01, true);
+        }
+        assert!(r.halt.is_none() && !r.regime_paused(T + 100));
+        assert!(r.check_entry(T + 50_000, "new", 0.1, &fees, 100.0, 0.0).is_ok(), "no trade count, no slippage pause, no halt");
+        assert!(matches!(r.check_entry(T + 50_000, "new", 0.1, &fees, 1.0, 0.0), Err(GateBlock::BreakEven(..))), "break-even still applies");
+        assert!(matches!(r.check_entry(T + 50_000, "m5", 0.1, &fees, 100.0, 0.0), Err(GateBlock::Cooldown(_))), "the cooldown still applies");
+        r.set_unlimited(false, 40);
+        assert_eq!(r.check_entry(T + 50_000, "other", 0.1, &fees, 100.0, 0.0), Err(GateBlock::TradesPerDay), "switched off, the count is back");
     }
 }

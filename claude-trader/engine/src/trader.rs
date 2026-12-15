@@ -89,6 +89,8 @@ pub struct Trader {
     /// "Closing for an update": not persisted, not the kill switch. No new entries, open positions are sold by the
     /// normal exit path, and a restart (or `cancel_update_close`) clears it.
     updating: std::sync::atomic::AtomicBool,
+    /// Paper "take every trade" mode (see `risk::paper_unlimited`). Always false in live mode.
+    unlimited: std::sync::atomic::AtomicBool,
     /// Lane on/off switches the user set (kv `lanes.switch`) and lanes the auto-pause stopped (kv `lane.paused:<style>`).
     switches: Mutex<HashMap<String, bool>>,
     paused: Mutex<HashMap<String, String>>,
@@ -123,6 +125,8 @@ pub struct ModeState {
 
 /// kv key of the user's daily loss limit switch ("1" on, "0" off). Read at start by `apply_user_overrides`.
 pub const DAILY_LOSS_KEY: &str = "risk.dailyLossLimitEnabled";
+/// kv key of the paper "take every trade" switch ("1" on, "0" off).
+pub const PAPER_UNLIMITED_KEY: &str = "paper.maxLearning";
 
 fn pf(x: f64) -> String {
     format!("{x:.9}")
@@ -165,11 +169,15 @@ impl Trader {
             styles.push(crate::learning::shadow_of(&l));
         }
         let tuned0 = Tuned::from_config(&cfg);
+        let unl = crate::risk::paper_unlimited(&cfg);
         let lanes = styles
             .iter()
             .map(|s| {
                 let learning_lane = *s == cfg.learning_mode.explorer.style;
                 let mut r = if learning_lane { RiskState::new_learning(&cfg.risk, cfg.paper.bankroll_sol, now, cfg.learning_mode.explorer.max_open) } else { RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, now) };
+                if unl {
+                    r.set_unlimited(true, crate::risk::PAPER_MAX_OPEN_PER_LANE as u32);
+                }
                 let reset = db.kv_get(&format!("reset:{s}")).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
                 let mut after_reset_pnl = 0.0;
                 // the learning lane makes hundreds of trades a day: only the last day is replayed, the older total comes from one SUM
@@ -200,7 +208,7 @@ impl Trader {
                         r.day_pnl = after_reset_pnl;
                     }
                 }
-                r.halt = db.kv_get(&format!("halt:{s}")).filter(|h| !h.is_empty());
+                r.halt = db.kv_get(&format!("halt:{s}")).filter(|h| !h.is_empty()).filter(|_| !unl);
                 if !cfg.risk.daily_loss_limit_enabled && r.halt.as_deref().is_some_and(crate::risk::is_daily_loss_halt) {
                     r.halt = None; // the daily loss limit is switched off: its old halt does not come back
                     db.kv_del(&format!("halt:{s}"));
@@ -250,6 +258,7 @@ impl Trader {
             poll_checks: std::sync::atomic::AtomicU32::new(0),
             killed: std::sync::atomic::AtomicBool::new(killed),
             updating: std::sync::atomic::AtomicBool::new(false),
+            unlimited: std::sync::atomic::AtomicBool::new(unl),
             switches: Mutex::new(switches),
             paused: Mutex::new(paused),
             testing: Mutex::new(HashMap::new()),
@@ -343,7 +352,36 @@ impl Trader {
         Ok(())
     }
 
+    /// Is the paper "take every trade" mode on right now? Never in live mode.
+    pub fn paper_unlimited(&self) -> bool {
+        self.cfg.mode == crate::config::Mode::Paper && self.unlimited.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Switch the paper "take every trade" mode on or off for every lane. Paper only: in live mode nothing changes.
+    pub fn set_paper_unlimited(&self, on: bool, source: &str) -> String {
+        if self.cfg.mode != crate::config::Mode::Paper {
+            return "paper-only: this switch does nothing in live mode".into();
+        }
+        let was = self.unlimited.swap(on, std::sync::atomic::Ordering::SeqCst);
+        for l in &self.lanes {
+            l.risk.lock().unwrap().set_unlimited(on, crate::risk::PAPER_MAX_OPEN_PER_LANE as u32);
+            if on {
+                self.db.kv_del(&format!("halt:{}", l.style));
+            }
+        }
+        self.db.kv_set(PAPER_UNLIMITED_KEY, if on { "1" } else { "0" });
+        if was != on {
+            let text = if on { "Paper: taking every trade it can (no daily loss or trade limits)." } else { "Paper: the normal daily limits are back on." };
+            self.hub.log(format!("RISK paper take-every-trade {} (from {source})", if on { "on" } else { "off" }));
+            self.hub.emit(EngineEvent::Activity { ts: now_ms(), agent: AgentId::Executor, text: text.into(), mint: None, source_url: None });
+        }
+        "saved".into()
+    }
+
     pub fn lane_pause_note(&self, style: &str) -> Option<String> {
+        if self.paper_unlimited() {
+            return None; // a stored auto-pause is ignored while the paper "take every trade" mode is on
+        }
         self.paused.lock().unwrap().get(style).cloned()
     }
 
@@ -383,7 +421,7 @@ impl Trader {
     /// Check every lane against the auto-pause rule. Returns the lanes paused now.
     pub fn auto_pause_check(&self) -> Vec<String> {
         let ap = &self.cfg.strategies.auto_pause;
-        if !ap.enabled {
+        if !ap.enabled || self.paper_unlimited() {
             return vec![];
         }
         let mut out = vec![];
@@ -586,6 +624,9 @@ impl Trader {
 
     /// The open-position limit in the current mode.
     pub fn max_open_now(&self, style: &str) -> usize {
+        if self.paper_unlimited() {
+            return self.normal_max_open(style).max(crate::risk::PAPER_MAX_OPEN_PER_LANE); // no Cold halving, no allocator limit (the total cap is in try_enter)
+        }
         let by_mode = crate::market_mode::max_open(&self.cfg.market_mode, self.market_mode(), self.normal_max_open(style));
         // the Strategy allocator: a lane that loses or is still unproven holds fewer positions at once
         match self.alloc_open_limit(style, by_mode) {
@@ -596,6 +637,9 @@ impl Trader {
 
     /// Is this lane paused by the current market mode (Cold pauses the fresh-launch lanes)?
     pub fn mode_pauses(&self, style: &str) -> bool {
+        if self.paper_unlimited() {
+            return false;
+        }
         if self.is_learning_lane(style) {
             return false; // the learning lane keeps collecting in every market mode (the mode is one of its features)
         }
@@ -922,6 +966,12 @@ impl Trader {
             self.block(style, p, "LANE_PAUSED", &note);
             return Err("LANE_PAUSED".into());
         }
+        // paper "take every trade": one cap on the positions open across all lanes keeps a laptop light
+        let unl = self.paper_unlimited();
+        if unl && self.open_count() >= crate::risk::PAPER_MAX_OPEN_TOTAL {
+            self.block(style, p, "PAPER_OPEN_CAP", &format!("{} paper positions are open across all lanes (the paper limit).", crate::risk::PAPER_MAX_OPEN_TOTAL));
+            return Err("PAPER_OPEN_CAP".into());
+        }
         // the market mode (SPEC 6e): Cold pauses the fresh-launch lanes and halves the open positions of every lane
         let mode = self.market_mode();
         if self.mode_pauses(style) {
@@ -930,7 +980,7 @@ impl Trader {
         }
         // the Strategy allocator: no entries while the lane is paused in this market mode, and no more open positions than its weight allows
         let alloc_w = self.alloc_weight(style);
-        if self.alloc_applies(style) {
+        if self.alloc_applies(style) && !unl {
             if alloc_w <= 0.0 {
                 let why = self.alloc.lock().unwrap().rows.get(style).and_then(|r| r.iter().find(|w| w.mode == mode.name()).map(|w| w.reason.clone())).unwrap_or_else(|| "Paused: losing".into());
                 self.block(style, p, "ALLOC_PAUSED", &format!("Strategy allocator: {why}."));
@@ -941,7 +991,7 @@ impl Trader {
                 return Err("ALLOC_MAX_OPEN".into());
             }
         }
-        if mode == crate::market_mode::Mode::Cold && self.lane_open(style) >= self.max_open_now(style) {
+        if !unl && mode == crate::market_mode::Mode::Cold && self.lane_open(style) >= self.max_open_now(style) {
             self.block(style, p, "MARKET_COLD_MAX_OPEN", &format!("The market mode is Cold: at most {} open position(s) in this lane.", self.max_open_now(style)));
             return Err("MARKET_COLD_MAX_OPEN".into());
         }
@@ -1008,7 +1058,7 @@ impl Trader {
         let size = if learning_lane { size } else { lift_to_viable(size, scaled_size(uncut, 1.0), self.fee_gate_min_size()) };
         // the Strategy allocator scales the size down by the lane's weight (never up), then the correlation guard keeps one coin from double exposure
         let size = self.alloc_size(style, size);
-        let size = self.alloc_coin_room(style, &p.mint, size);
+        let size = if unl { size } else { self.alloc_coin_room(style, &p.mint, size) };
         if size <= 0.0 {
             self.block(style, p, "ALLOC_COIN_FULL", "Strategy allocator: lanes that keep buying the same coins already hold the most one coin may carry.");
             return Err("ALLOC_COIN_FULL".into());
@@ -1822,6 +1872,7 @@ mod tests {
 
     fn test_cfg() -> Config {
         let mut c = Config::from_json(include_str!("../../config.json")).unwrap();
+        c.paper.max_learning = false; // the older tests check the normal limits; the take-every-trade mode has its own tests
         c.exits.exit_loop_ms = 20;
         c.paper_fill.buy_fail_pct = 0.0;
         c.paper_fill.sell_fail_pct = 0.0;
@@ -2354,6 +2405,118 @@ mod tests {
         let (t3, _) = mk(off, db.clone(), &dir);
         t3.set_market_mode(&reading(crate::market_mode::Mode::Cold), now_ms());
         assert_eq!(t3.market_mode(), crate::market_mode::Mode::Normal, "switched off: always Normal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unlimited_cfg(mode: crate::config::Mode) -> Config {
+        let mut c = test_cfg();
+        c.paper.max_learning = true;
+        c.mode = mode;
+        c
+    }
+
+    #[tokio::test]
+    async fn paper_take_every_trade_ignores_halts_pauses_cold_and_the_allocator_and_lanes_share_a_coin() {
+        let dir = std::env::temp_dir().join(format!("ct-unl-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        db.kv_set("halt:proof-momentum", "3 losing trades in a row");
+        db.kv_set("lane.paused:grad-confirm", "auto-pause test");
+        let mut cfg = unlimited_cfg(crate::config::Mode::Paper);
+        cfg.strategies.allocator.enabled = true;
+        let (t, _h) = mk(cfg, db.clone(), &dir);
+        assert!(t.paper_unlimited());
+        assert!(t.lane("proof-momentum").unwrap().risk.lock().unwrap().halt.is_none(), "a stored halt does not come back");
+        assert!(t.lane_pause_note("grad-confirm").is_none());
+        assert!(t.auto_pause_check().is_empty());
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        assert!(t.set_market_mode(&reading(crate::market_mode::Mode::Cold), now_ms()));
+        assert!(!t.mode_pauses("quick-scalp"), "Cold does not pause a lane");
+        assert!(t.max_open_now("proof-momentum") >= crate::risk::PAPER_MAX_OPEN_PER_LANE, "Cold does not halve the open positions");
+        // several lanes buy the same coin, each on its own
+        let a = t.try_enter("proof-momentum", &pick()).await.unwrap();
+        let b = t.try_enter("grad-confirm", &pick()).await.unwrap();
+        let c = t.try_enter("quick-scalp", &pick()).await.unwrap();
+        assert!(a != b && b != c);
+        // 40 trades in a day and 5 losses in a row stop nothing
+        let lane = t.lane("momentum").unwrap();
+        {
+            let mut r = lane.risk.lock().unwrap();
+            for i in 0..45 {
+                r.record_open(1_000 + i, &format!("c{i}"), 0.1, 0.0);
+                r.record_close(2_000 + i, &format!("c{i}"), 0.1, -0.5, true);
+            }
+            assert!(r.halt.is_none() && !r.regime_paused(10_000));
+        }
+        // the switch turns the limits back on, and a streak then halts again
+        assert_eq!(t.set_paper_unlimited(false, "test"), "saved");
+        assert!(!t.paper_unlimited() && t.mode_pauses("quick-scalp"));
+        assert_eq!(db.kv_get(PAPER_UNLIMITED_KEY).as_deref(), Some("0"));
+        {
+            let mut r = lane.risk.lock().unwrap();
+            for i in 0..3 {
+                r.record_open(5_000 + i, &format!("d{i}"), 0.1, 0.0);
+                r.record_close(6_000 + i, &format!("d{i}"), 0.1, -0.01, true);
+            }
+            assert!(r.halt.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn paper_take_every_trade_keeps_one_cap_on_the_positions_open_across_all_lanes() {
+        let dir = std::env::temp_dir().join(format!("ct-unl-cap-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(unlimited_cfg(crate::config::Mode::Paper), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        // fill the total with stand-in positions
+        let lane = t.lane("quick-scalp").unwrap();
+        for i in 0..crate::risk::PAPER_MAX_OPEN_TOTAL as i64 {
+            let mut p = Position::new_buying("quick-scalp", &format!("FILL{i}"), "F", "C", "K", 0.1, now_ms(), 150.0);
+            p.id = 1_000 + i;
+            lane.live.lock().unwrap().insert(p.id, p);
+        }
+        assert_eq!(t.try_enter("proof-momentum", &pick()).await.unwrap_err(), "PAPER_OPEN_CAP");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_mode_ignores_the_paper_switch_and_keeps_every_limit() {
+        let dir = std::env::temp_dir().join(format!("ct-unl-live-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        db.kv_set("halt:proof-momentum", "3 losing trades in a row");
+        db.kv_set("lane.paused:grad-confirm", "auto-pause test");
+        let mut cfg = unlimited_cfg(crate::config::Mode::Live);
+        cfg.strategies.allocator.enabled = true;
+        assert!(!crate::risk::paper_unlimited(&cfg));
+        let (t, _h) = mk(cfg, db.clone(), &dir);
+        assert!(!t.paper_unlimited());
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        assert!(t.set_paper_unlimited(true, "test").starts_with("paper-only"), "the switch does nothing in live mode");
+        assert!(!t.paper_unlimited());
+        assert!(t.lane("proof-momentum").unwrap().risk.lock().unwrap().halt.is_some(), "the stored halt still holds");
+        assert!(t.lane_pause_note("grad-confirm").is_some(), "the stored pause still holds");
+        assert!(t.lane("proof-momentum").unwrap().risk.lock().unwrap().halt.as_deref().is_some());
+        assert_eq!(t.try_enter("proof-momentum", &pick()).await.unwrap_err(), "HALTED");
+        assert_eq!(t.try_enter("grad-confirm", &pick()).await.unwrap_err(), "LANE_PAUSED");
+        assert!(t.set_market_mode(&reading(crate::market_mode::Mode::Cold), now_ms()));
+        assert!(t.mode_pauses("quick-scalp"));
+        assert_eq!(t.max_open_now("proof-momentum"), 1, "Cold still halves the open positions");
+        assert_eq!(t.try_enter("quick-scalp", &pick()).await.unwrap_err(), "MARKET_COLD_LANE");
+        // the daily trade count, the losing streak and the daily loss halt all still fire on a live-mode lane
+        let lane = t.lane("momentum").unwrap();
+        let mut r = lane.risk.lock().unwrap();
+        for i in 0..crate::risk::MAX_TRADES_PER_DAY as i64 {
+            r.record_open(1_000 + i, &format!("c{i}"), 0.1, 0.0);
+            r.record_close(1_100 + i, &format!("c{i}"), 0.1, 0.001, true);
+        }
+        let blocked = r.check_entry(1_200, "new", 0.1, &t.fees, 100.0, 0.0);
+        assert_eq!(blocked, Err(crate::risk::GateBlock::TradesPerDay));
+        r.record_open(1_300, "l1", 0.1, 0.0);
+        r.record_close(1_310, "l1", 0.1, -0.9, true);
+        assert!(r.halt.is_some(), "the daily loss halt still fires");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

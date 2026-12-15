@@ -38,6 +38,7 @@ export const SIMPLE_ROWS = new Set<string>([
   "risk.maxTradeSol",
   "risk.dailyLossLimitPct",
   "risk.dailyLossLimitEnabled",
+  "paper.maxLearning",
   "learning.explore.targetTradesPerDay",
 ]);
 
@@ -48,6 +49,7 @@ export const SIMPLE_ANCHOR: Record<string, string> = {
   "risk.maxTradeSol": "tradesize",
   "risk.dailyLossLimitPct": "dailyloss",
   "risk.dailyLossLimitEnabled": "dailyloss",
+  "paper.maxLearning": "papermax",
   "learning.explore.targetTradesPerDay": "target",
 };
 
