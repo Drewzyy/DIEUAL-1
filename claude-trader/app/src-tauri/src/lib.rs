@@ -146,6 +146,79 @@ async fn test_helius_key(key: Option<String>, paths: tauri::State<'_, AppPaths>)
     Ok(engine::secrets::test_helius(&k).await)
 }
 
+// ---------------------------------------------------------------- stocks keys (paper only; the keys never come back to the page)
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StockKeys {
+    #[serde(flatten)]
+    keys: engine::stocks::secrets::KeyStatus,
+    sec_email: String,
+}
+
+fn stock_keys(sec: &engine::stocks::secrets::StockSecrets, paths: &AppPaths) -> StockKeys {
+    let sec_email = open_db(paths).ok().and_then(|d| d.kv_get(engine::stocks::EMAIL_KEY)).unwrap_or_default();
+    StockKeys { keys: sec.status(), sec_email }
+}
+
+#[tauri::command]
+fn stocks_key_status(sec: tauri::State<Arc<engine::stocks::secrets::StockSecrets>>, paths: tauri::State<AppPaths>) -> StockKeys {
+    stock_keys(&sec, &paths)
+}
+
+#[tauri::command]
+fn stocks_save_alpaca_keys(key_id: String, secret: String, sec: tauri::State<Arc<engine::stocks::secrets::StockSecrets>>, paths: tauri::State<AppPaths>, hub: tauri::State<Arc<Hub>>) -> Result<StockKeys, String> {
+    sec.save_alpaca(&key_id, &secret)?;
+    hub.log("settings: Alpaca paper keys saved".to_string());
+    hub.command("stocks-reload");
+    Ok(stock_keys(&sec, &paths))
+}
+
+#[tauri::command]
+fn stocks_remove_alpaca_keys(sec: tauri::State<Arc<engine::stocks::secrets::StockSecrets>>, paths: tauri::State<AppPaths>, hub: tauri::State<Arc<Hub>>) -> StockKeys {
+    sec.remove_alpaca();
+    hub.log("settings: Alpaca paper keys removed".to_string());
+    hub.command("stocks-reload");
+    stock_keys(&sec, &paths)
+}
+
+#[tauri::command]
+fn stocks_save_finnhub_key(key: String, sec: tauri::State<Arc<engine::stocks::secrets::StockSecrets>>, paths: tauri::State<AppPaths>, hub: tauri::State<Arc<Hub>>) -> Result<StockKeys, String> {
+    sec.save_finnhub(&key)?;
+    hub.log("settings: Finnhub key saved".to_string());
+    hub.command("stocks-reload");
+    Ok(stock_keys(&sec, &paths))
+}
+
+#[tauri::command]
+fn stocks_remove_finnhub_key(sec: tauri::State<Arc<engine::stocks::secrets::StockSecrets>>, paths: tauri::State<AppPaths>, hub: tauri::State<Arc<Hub>>) -> StockKeys {
+    sec.remove_finnhub();
+    hub.command("stocks-reload");
+    stock_keys(&sec, &paths)
+}
+
+#[tauri::command]
+fn stocks_save_sec_email(email: String, sec: tauri::State<Arc<engine::stocks::secrets::StockSecrets>>, paths: tauri::State<AppPaths>, hub: tauri::State<Arc<Hub>>) -> Result<StockKeys, String> {
+    let e = engine::stocks::secrets::validate_email(&email)?;
+    open_db(&paths)?.kv_set(engine::stocks::EMAIL_KEY, &e);
+    hub.command("stocks-reload");
+    Ok(stock_keys(&sec, &paths))
+}
+
+/// Read the paper account and the clock with the saved keys. Changes nothing.
+#[tauri::command]
+async fn stocks_test_alpaca(sec: tauri::State<'_, Arc<engine::stocks::secrets::StockSecrets>>) -> Result<engine::stocks::alpaca::ConnTest, String> {
+    let (k, s) = sec.alpaca().ok_or("Save the Key ID and the Secret first.")?;
+    let c = engine::stocks::alpaca::Client::new(Arc::new(engine::stocks::http::Real), &k, &s);
+    Ok(engine::stocks::alpaca::test_connection(&c).await)
+}
+
+#[tauri::command]
+async fn stocks_test_finnhub(sec: tauri::State<'_, Arc<engine::stocks::secrets::StockSecrets>>) -> Result<String, String> {
+    let k = sec.get(engine::stocks::secrets::FINNHUB_KEY).ok_or("Save the Finnhub key first.")?;
+    engine::stocks::finnhub::Finnhub::new(Arc::new(engine::stocks::http::Real), &k).test().await
+}
+
 // ---------------------------------------------------------------- updates and links
 
 /// The app version is the one in tauri.conf.json (CI sets it to 0.1.<run number> for every build).
@@ -562,6 +635,14 @@ pub fn run() {
             save_helius_key,
             remove_helius_key,
             test_helius_key,
+            stocks_key_status,
+            stocks_save_alpaca_keys,
+            stocks_remove_alpaca_keys,
+            stocks_save_finnhub_key,
+            stocks_remove_finnhub_key,
+            stocks_save_sec_email,
+            stocks_test_alpaca,
+            stocks_test_finnhub,
             build_info,
             check_for_updates,
             prepare_update,
@@ -632,6 +713,7 @@ pub fn run() {
             app.manage(AppPaths { db: db_path, dir: layout.root().to_path_buf(), layout: layout.clone(), default_root: default_root.clone(), config_dir, warning: r.warning.clone(), first: AtomicBool::new(r.first_run) });
             app.manage(EngineCtl::default());
             app.manage(Arc::new(engine::notify::ConnSecrets::system(layout.secrets())));
+            app.manage(Arc::new(engine::stocks::secrets::StockSecrets::system(layout.secrets())));
             let hub = Hub::new();
             app.manage(hub.clone());
             let ui = Arc::new(uistate::UiState::default());

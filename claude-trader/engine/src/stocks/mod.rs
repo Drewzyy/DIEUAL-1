@@ -7,3 +7,11 @@ pub mod ledger;
 pub mod lanes;
 pub mod news;
 pub mod scanner;
+pub mod alpaca;
+pub mod edgar;
+pub mod finnhub;
+pub mod http;
+pub mod secrets;
+
+/// Where the SEC contact email is kept (a setting, not a secret).
+pub const EMAIL_KEY: &str = "stocks.sec_email";
