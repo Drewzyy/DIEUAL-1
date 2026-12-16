@@ -76,9 +76,9 @@ test("width toggle", () => {
 });
 
 test("move by one step skips hidden widgets and stops at the ends", () => {
-  let l = setHidden(defaultLayout(), "feed", true);
+  let l = setHidden(defaultLayout(), "stocksbar", true);
   l = moveBy(l, "graph", 1);
-  assert.deepEqual(ids(l).slice(0, 3), ["funnel", "feed", "graph"]);
+  assert.deepEqual(ids(l).slice(0, 3), ["feed", "stocksbar", "graph"]);
   assert.deepEqual(moveBy(defaultLayout(), "graph", -1), defaultLayout());
   const last = WIDGETS[WIDGETS.length - 1].id;
   assert.deepEqual(moveBy(defaultLayout(), last, 1), defaultLayout());
@@ -88,8 +88,8 @@ test("drag and drop moves a widget to the place of the one it is dropped on", ()
   let l = moveTo(defaultLayout(), "fees", "graph");
   assert.equal(ids(l)[0], "fees");
   assert.equal(ids(l)[1], "graph");
-  l = moveTo(defaultLayout(), "graph", "feed");
-  assert.deepEqual(ids(l).slice(0, 2), ["feed", "graph"]);
+  l = moveTo(defaultLayout(), "graph", "stocksbar");
+  assert.deepEqual(ids(l).slice(0, 2), ["stocksbar", "graph"]);
   assert.deepEqual(moveTo(defaultLayout(), "graph", "graph"), defaultLayout());
   assert.deepEqual(moveTo(defaultLayout(), "nope", "graph"), defaultLayout());
   assert.equal(moveTo(defaultLayout(), "fees", "graph").items.length, WIDGETS.length);
@@ -100,4 +100,106 @@ test("reset gives the default whatever was changed", () => {
   l = setHidden(setSpan(l, "feed", "half"), "shield", true);
   assert.notDeepEqual(l, defaultLayout());
   assert.deepEqual(resetLayout(), defaultLayout());
+});
+
+import { COLS, arrange, heightPx, limitsOf, setSize, stepSize, widthOf, sizeText } from "./layout.ts";
+
+test("every widget has a clear market tag where it is market specific, and crypto and stocks come in pairs", () => {
+  const byId = new Map(WIDGETS.map((w) => [w.id, w]));
+  for (const pair of [["positions", "stockspos"], ["chart", "stockschart"], ["performance", "stockspnl"], ["learningstage", "stockslearning"], ["recenttrades", "stockstrades"], ["watchlist", "stockswatch"], ["feed", "stocksnews"]]) {
+    assert.equal(byId.get(pair[0])!.market, "crypto", pair[0]);
+    assert.equal(byId.get(pair[1])!.market, "stocks", pair[1]);
+  }
+  assert.equal(byId.get("stocksbar")!.market, undefined);
+  assert.equal(new Set(WIDGETS.map((w) => w.id)).size, WIDGETS.length);
+  for (const w of WIDGETS) assert.doesNotMatch(w.label, /\u2014/);
+});
+
+test("size: width in columns and height in rows stay inside each widget's limits", () => {
+  const l = defaultLayout();
+  const a = setSize(l, "chart", { w: 99, h: 99 });
+  const lim = limitsOf(WIDGETS.find((w) => w.id === "chart"));
+  const e = a.items.find((x) => x.id === "chart")!;
+  assert.equal(e.w, lim.maxW);
+  assert.equal(e.h, lim.maxH);
+  assert.equal(e.span, "full");
+  const b = setSize(a, "chart", { w: 1, h: 1 });
+  const e2 = b.items.find((x) => x.id === "chart")!;
+  assert.equal(e2.w, lim.minW);
+  assert.equal(e2.h, lim.minH);
+  assert.equal(e2.span, "half");
+  assert.equal(widthOf(e2), lim.minW);
+  // automatic height again
+  assert.equal(setSize(b, "chart", { h: 0 }).items.find((x) => x.id === "chart")!.h, undefined);
+  // the other widgets are not touched
+  assert.deepEqual(b.items.filter((x) => x.id !== "chart"), l.items.filter((x) => x.id !== "chart"));
+});
+
+test("size: steps and the width of a default entry", () => {
+  const l = defaultLayout();
+  assert.equal(widthOf(l.items.find((e) => e.id === "positions")!), COLS / 2);
+  assert.equal(widthOf(l.items.find((e) => e.id === "graph")!), COLS);
+  const w = stepSize(l, "positions", "w", 1);
+  assert.equal(widthOf(w.items.find((e) => e.id === "positions")!), COLS / 2 + 1);
+  const h = stepSize(l, "chart", "h", -1);
+  assert.equal(h.items.find((e) => e.id === "chart")!.h, 8); // from automatic: the widget's default rows
+  assert.equal(heightPx({ id: "x", span: "full", hidden: false, h: 3 }), 3 * 60 + 2 * 16);
+  assert.equal(heightPx({ id: "x", span: "full", hidden: false }), null);
+  assert.match(sizeText({ id: "x", span: "half", hidden: false }), /6 of 12 columns, automatic height/);
+});
+
+test("size is saved with the layout and bad saved sizes are repaired", () => {
+  const l = setSize(defaultLayout(), "fees", { w: 4, h: 5 });
+  const back = parseLayout(JSON.stringify(l));
+  assert.deepEqual(back.items.find((e) => e.id === "fees"), l.items.find((e) => e.id === "fees"));
+  const bad = mergeLayout({ items: [{ id: "fees", span: "half", hidden: false, w: "wide", h: -3 }, { id: "chart", span: "half", hidden: false, w: 500, h: 500 }] });
+  const fees = bad.items.find((e) => e.id === "fees")!;
+  assert.equal(fees.w, undefined);
+  assert.equal(fees.h, undefined);
+  assert.equal(bad.items.find((e) => e.id === "chart")!.w, COLS);
+});
+
+const opened = { stocksOn: true, stocksClosed: false, takeOver: true };
+const stockIds = WIDGETS.filter((w) => w.market === "stocks").map((w) => w.id);
+
+test("arrange: market open keeps the saved order and nothing dims", () => {
+  const l = defaultLayout();
+  const r = arrange(l, opened);
+  assert.deepEqual(r.shown.map((e) => e.id), l.items.map((e) => e.id));
+  assert.ok(r.shown.every((e) => !e.dim));
+});
+
+test("arrange: market closed dims stock widgets and puts crypto first, without changing the saved layout", () => {
+  const l = defaultLayout();
+  const before = JSON.stringify(l);
+  const r = arrange(l, { ...opened, stocksClosed: true });
+  assert.equal(JSON.stringify(l), before);
+  const ids = r.shown.map((e) => e.id);
+  const firstStock = ids.findIndex((i) => stockIds.includes(i));
+  assert.ok(ids.slice(0, firstStock).every((i) => !stockIds.includes(i)));
+  assert.ok(ids.slice(firstStock).every((i) => stockIds.includes(i)));
+  assert.ok(r.shown.every((e) => e.dim === stockIds.includes(e.id)));
+  // stock widgets keep their saved order among themselves; the shared Markets box stays with the first group
+  assert.deepEqual(ids.slice(firstStock), l.items.map((e) => e.id).filter((i) => stockIds.includes(i)));
+  assert.ok(ids.slice(0, firstStock).includes("stocksbar"));
+  // the next render with the market open gives the saved order again
+  assert.deepEqual(arrange(l, opened).shown.map((e) => e.id), l.items.map((e) => e.id));
+});
+
+test("arrange: with the takeover switch off, closed stock widgets only dim; editing shows the saved order", () => {
+  const l = defaultLayout();
+  const off = arrange(l, { ...opened, stocksClosed: true, takeOver: false });
+  assert.deepEqual(off.shown.map((e) => e.id), l.items.map((e) => e.id));
+  assert.ok(off.shown.some((e) => e.dim));
+  const editing = arrange(l, { ...opened, stocksClosed: true }, true);
+  assert.deepEqual(editing.shown.map((e) => e.id), l.items.map((e) => e.id));
+});
+
+test("arrange: Stocks off hides the stock widgets and offers them for the picker", () => {
+  const l = setHidden(defaultLayout(), "stockschart", true);
+  const r = arrange(l, { stocksOn: false, stocksClosed: true, takeOver: true });
+  assert.ok(r.shown.every((e) => !stockIds.includes(e.id)));
+  assert.deepEqual(r.offered.map((e) => e.id).sort(), stockIds.slice().sort());
+  assert.ok(r.shown.some((e) => e.id === "stocksbar"), "the Markets box stays so Stocks can be turned on");
+  assert.equal(r.offered.find((e) => e.id === "stockschart")!.hidden, true);
 });

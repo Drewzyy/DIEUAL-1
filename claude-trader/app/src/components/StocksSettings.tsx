@@ -4,6 +4,7 @@ import type { StockKeys } from "../types";
 import type { EngineState } from "../useEngine";
 import { SEC_NOTE, SETUP_STEPS, nextStep } from "../stocksText";
 import { SetupSteps } from "./Stocks";
+import { setTakeover, useTakeover } from "../uiPrefs";
 
 const none: StockKeys = { alpacaSaved: false, alpacaHint: "No keys saved", finnhubSaved: false, finnhubHint: "No key saved", secEmail: "" };
 const err = (e: unknown) => String(e instanceof Error ? e.message : e);
@@ -118,6 +119,7 @@ function StocksOptions({ engine }: { engine: EngineState }) {
   const [msg, setMsg] = useState("");
   const [cash, setCash] = useState("10000");
   const [ask, setAsk] = useState(false);
+  const takeOver = useTakeover();
   const send = async (cmd: string) => {
     try {
       setMsg(await api.learning(cmd));
@@ -136,6 +138,15 @@ function StocksOptions({ engine }: { engine: EngineState }) {
           </span>
         </div>
         <div className="s-help">On: no daily loss stop for the pretend stock account, so it collects as many trades as it can to learn from. Off: new trades stop for the day after a loss of 3 percent of the account.</div>
+      </div>
+      <div className="s-item" data-anchor="cryptotakeover">
+        <div className="s-head">
+          <span className="s-label">Crypto takes over when stocks are closed</span>
+          <span className="s-ctl">
+            <label className="switch"><input type="checkbox" role="switch" aria-label="Crypto takes over when stocks are closed" checked={takeOver} onChange={(e) => setTakeover(e.target.checked)} /><span className="track" aria-hidden="true" /></label>
+          </span>
+        </div>
+        <div className="s-help">On: while the US stock market is closed, the stock widgets dim and move below the crypto widgets, and your saved order comes back when the market opens. Off: stock widgets only dim. This changes how the dashboard is drawn, never your saved layout. It is kept on this computer.</div>
       </div>
       <div className="s-item">
         <div className="s-head">

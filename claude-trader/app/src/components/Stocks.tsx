@@ -108,10 +108,10 @@ export function SetupSteps({ step }: { step: number }) {
 
 export function StocksPositions({ engine }: { engine: EngineState }) {
   const v = engine.stocks;
-  if (!v?.enabled) return <section className="card"><h3>Stocks: positions</h3><Empty>Stocks is off. Turn it on in the Markets box.</Empty></section>;
+  if (!v?.enabled) return <section className="card"><h3>Stocks: open positions</h3><Empty>Stocks is off. Turn it on in the Markets box.</Empty></section>;
   return (
     <section className="card">
-      <h3>Stocks: positions <span className="hint">{v.positions.length} open, paper</span></h3>
+      <h3>Stocks: open positions <span className="hint">{v.positions.length} open, paper</span></h3>
       {v.positions.length === 0 ? (
         <Empty>No open stock positions. Every lane looks at the same symbols and each takes its own position.</Empty>
       ) : (
@@ -131,23 +131,6 @@ export function StocksPositions({ engine }: { engine: EngineState }) {
             ))}
           </tbody>
         </table>
-      )}
-      {v.recent.length > 0 && (
-        <>
-          <div className="s-help" style={{ marginTop: 10 }}>Latest closed trades</div>
-          <table className="plain">
-            <tbody>
-              {v.recent.slice(0, 6).map((t, i) => (
-                <tr key={`${t.exitMs}-${i}`}>
-                  <td><b>{t.symbol}</b></td>
-                  <td>{t.lane}</td>
-                  <td>{t.reason}</td>
-                  <td className={`num ${cls(t.pnl)}`}>{usd(t.pnl, true)} ({retPct(t.ret)})</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
       )}
     </section>
   );

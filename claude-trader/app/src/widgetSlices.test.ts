@@ -21,3 +21,15 @@ test("an unknown widget compares everything", () => {
   const a = st({});
   assert.equal(sameSlices("nope", a, { ...a, stats: {} } as EngineState), false);
 });
+
+test("the stock widgets redraw on a stocks change only; recent crypto trades on positions only", () => {
+  const a = st({});
+  for (const id of ["stockschart", "stockspnl", "stockslearning", "stockstrades", "stockspos"]) {
+    assert.deepEqual(SLICES[id], ["stocks"], id);
+    assert.equal(sameSlices(id, a, { ...a, stats: {} } as EngineState), true, id);
+    assert.equal(sameSlices(id, a, { ...a, stocks: {} } as unknown as EngineState), false, id);
+  }
+  assert.deepEqual(SLICES.recenttrades, ["positions"]);
+  assert.equal(sameSlices("recenttrades", a, { ...a, positions: [] } as EngineState), false);
+  assert.equal(sameSlices("recenttrades", a, { ...a, stats: {} } as EngineState), true);
+});

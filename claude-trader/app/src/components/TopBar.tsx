@@ -5,12 +5,10 @@ import type { Page } from "../App";
 import type { ExtensionStatus, KillState, StatsState, StocksView } from "../types";
 import { usd as usdS } from "../stocksText";
 import { extChip } from "../extStatus";
+import { balance as combine } from "../balanceText";
 import { openSection } from "../nav";
 import { UpdateButton } from "./UpdateUi";
 import { useUpdater } from "../updater";
-
-// Demo SOL price used only until the live price feed exists.
-const DEMO_SOL_USD = 150;
 
 const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD" });
 const sol = (n: number, sign = false) => `${sign && n > 0 ? "+" : ""}${Math.abs(n) < 1 && n !== 0 ? n.toFixed(4) : n.toFixed(2)} SOL`;
@@ -40,7 +38,10 @@ export default function TopBar({ page, go, mode, bankroll, stats, stocks, kill, 
   const tradesToday = stats?.tradesTodayAll ?? main?.tradesToday ?? 0;
   const perLane = (stats?.lanes ?? []).filter((l) => l.lane !== "shadow" && l.lane !== "explorer" && (l.trades > 0 || l.open > 0 || l.tradesToday > 0));
   const balance = stats?.balanceSol ?? bankroll;
-  const solUsd = stats?.solUsd ?? DEMO_SOL_USD;
+  const solKnown = (stats?.solUsd ?? 0) > 0;
+  const solUsd = solKnown ? (stats!.solUsd) : 0;
+  const stocksOn = stocks?.enabled === true;
+  const bal = combine({ balanceSol: balance, solUsd: stats?.solUsd, stocksEquity: stocksOn ? stocks!.equity : null });
   const cls = (n: number) => (n < 0 ? "neg" : "pos");
 
   return (
@@ -63,24 +64,35 @@ export default function TopBar({ page, go, mode, bankroll, stats, stocks, kill, 
           <span className="s">Sells {sells}</span>
         </span>
       </div>
-      <div className="stat hover" tabIndex={0}>
-        <span className="k">Balance</span>
-        <span className="v">{sol(balance)}<small>{usd(balance * solUsd)}</small></span>
+      <div className="stat hover" tabIndex={0} data-testid="balance-stat">
+        <span className="k">{bal.mode === "combined" ? "Total balance" : "Balance"}</span>
+        {bal.mode === "combined" ? (
+          <span className="v" data-testid="balance-total">{usd(bal.totalUsd as number)}<small>crypto + stocks</small></span>
+        ) : (
+          <span className="v">{sol(balance)}{bal.cryptoUsd !== null && <small>{usd(bal.cryptoUsd)}</small>}</span>
+        )}
         <span className="tip" role="tooltip" data-testid="balance-tip">
-          {stats?.replay ? "REPLAYED market, pretend money. " : "Pretend money. "}All paper lanes together. USD uses {usd(solUsd)} per SOL.
+          {stats?.replay ? "REPLAYED market, pretend money. " : "Pretend money. "}
+          {bal.mode === "combined" && <span className="b">Crypto {sol(balance)} (about {usd(bal.cryptoUsd as number)}, at {usd(solUsd)} per SOL)</span>}
+          {bal.mode === "combined" && <span className="b">Stocks {usdS(stocks!.equity)} (paper account)</span>}
+          {bal.mode === "separate" && <span className="b">Crypto {sol(balance)}</span>}
+          {bal.mode === "separate" && <span className="b">Stocks {usdS(stocks!.equity)}</span>}
+          {bal.mode === "separate" && <span className="s">The SOL price is not known yet, so there is no combined total. Each market is shown on its own.</span>}
+          {bal.mode === "crypto" && <>All paper lanes together.{bal.cryptoUsd !== null && <> USD uses {usd(solUsd)} per SOL.</>}</>}
           {perLane.map((l) => (
             <span className="b" key={l.lane}>{l.lane}: {sol(l.totalPnlSol, true)}{l.open > 0 ? `, ${l.open} open` : ""}</span>
           ))}
-          {(stats?.unrealizedSol ?? 0) !== 0 && <span className="s">Open positions now: {sol(stats?.unrealizedSol ?? 0, true)}</span>}
+          {(stats?.unrealizedSol ?? 0) !== 0 && <span className="s">Open crypto positions now: {sol(stats?.unrealizedSol ?? 0, true)}</span>}
+          {bal.mode !== "crypto" && <span className="s">Each market keeps its own profit and loss. Learning and test lanes are not counted.</span>}
         </span>
       </div>
       <div className="stat">
-        <span className="k">P/L today</span>
-        <span className={`v ${cls(pnlToday)}`}>{sol(pnlToday, true)}<small>{usd(pnlToday * solUsd)}</small></span>
+        <span className="k">{stocksOn ? "Crypto P/L today" : "P/L today"}</span>
+        <span className={`v ${cls(pnlToday)}`}>{sol(pnlToday, true)}{solKnown && <small>{usd(pnlToday * solUsd)}</small>}</span>
       </div>
       <div className="stat">
-        <span className="k">P/L total</span>
-        <span className={`v ${cls(pnlTotal)}`}>{sol(pnlTotal, true)}<small>{usd(pnlTotal * solUsd)}</small></span>
+        <span className="k">{stocksOn ? "Crypto P/L total" : "P/L total"}</span>
+        <span className={`v ${cls(pnlTotal)}`}>{sol(pnlTotal, true)}{solKnown && <small>{usd(pnlTotal * solUsd)}</small>}</span>
       </div>
       {stocks?.enabled && (
         <div className="stat hover" tabIndex={0} data-testid="stocks-topbar">

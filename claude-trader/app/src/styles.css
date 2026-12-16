@@ -122,14 +122,38 @@ h1, h2, h3, p { margin: 0; }
 .dash-help { color: var(--muted); font-size: 13px; margin-right: auto; }
 .dash-note { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; color: var(--heading); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
-.wcell { min-width: 0; display: flex; flex-direction: column; border-radius: 14px; }
-.wcell.full { grid-column: 1 / -1; }
+.dash-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+.wcell { min-width: 0; display: flex; flex-direction: column; border-radius: 14px; grid-column: span var(--w, 6); position: relative; }
 .wbody { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.wbody > .card { flex: 1; }
-@media (max-width: 1000px) { .dash-grid { grid-template-columns: 1fr; } .wcell.full { grid-column: auto; } }
+.wbody > .card { flex: 1; min-width: 0; }
+.wbody.fixed { flex: none; height: var(--hpx); overflow: auto; }
+@media (max-width: 1000px) { .dash-grid { grid-template-columns: 1fr; } .wcell { grid-column: auto; } }
+/* Crypto and Stocks versions of a widget: a small tag and a coloured top edge; stock widgets dim while the market is closed */
+:root { --mk-crypto: #d97757; --mk-stocks: #2f7de1; }
+:root[data-theme="dark"] { --mk-crypto: #f0976f; --mk-stocks: #6aa6f2; }
+.wstrip { display: flex; align-items: center; gap: 8px; margin: 0 2px 4px; min-height: 20px; flex-wrap: wrap; min-width: 0; }
+.mtag { font-size: 11px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; }
+.mtag.crypto { color: var(--mk-crypto); background: color-mix(in srgb, var(--mk-crypto) 12%, var(--card)); }
+.mtag.stocks { color: var(--mk-stocks); background: color-mix(in srgb, var(--mk-stocks) 12%, var(--card)); }
+.mclosed { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.wcell[data-market="crypto"] .wbody > .card { border-top: 3px solid var(--mk-crypto); }
+.wcell[data-market="stocks"] .wbody > .card { border-top: 3px solid var(--mk-stocks); }
+.wcell.dim .wbody { opacity: .45; filter: saturate(.55); transition: opacity .2s; }
+.wcell.dim:hover .wbody, .wcell.dim:focus-within .wbody { opacity: .85; }
+.wsize { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.wval { font-size: 12px; color: var(--muted); min-width: 38px; text-align: center; }
+.wresize { position: absolute; right: 4px; bottom: 4px; width: 22px; height: 22px; display: grid; place-items: center; cursor: nwse-resize; color: var(--muted); background: var(--card); border: 1px solid var(--line-idle); border-radius: 6px; touch-action: none; z-index: 2; }
+.wresize:hover { color: var(--heading); background: var(--surface-2); }
+.tradelist { display: flex; flex-direction: column; gap: 6px; }
+.trow { display: grid; grid-template-columns: minmax(48px, 1fr) minmax(0, 1.2fr) minmax(0, 1.6fr) auto; gap: 8px; align-items: baseline; font-size: 13px; padding: 4px 0; border-bottom: 1px solid var(--line); min-width: 0; }
+.trow > * { min-width: 0; overflow-wrap: anywhere; }
+.trow .tlane, .trow .treason { color: var(--muted); font-size: 12px; }
+.trow .tpl { font-weight: 700; text-align: right; white-space: nowrap; }
+.rbar.learnbar .rt i.ok { background: var(--green); }
+.chartwrap { min-width: 0; }
 .dash-grid.editing .wcell { outline: 2px dashed var(--line-idle); outline-offset: 3px; }
-.dash-grid.editing .wbody { pointer-events: none; user-select: none; max-height: 340px; overflow: hidden; }
+.dash-grid.editing .wbody { pointer-events: none; user-select: none; }
+.dash-grid.editing .wbody:not(.fixed) { max-height: 340px; overflow: hidden; }
 .dash-grid.editing .wcell.dragging { opacity: .45; }
 .dash-grid.editing .wcell.drop { outline: 2px solid var(--brand); }
 .wedit { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; margin-bottom: 8px; }
@@ -799,3 +823,21 @@ table.plain tr.stale td { opacity: .55; }
 .newslist { display: flex; flex-direction: column; gap: 8px; }
 .nrow { display: grid; grid-template-columns: 44px 1fr; gap: 8px; align-items: start; font-size: 13px; }
 .nscore { font-variant-numeric: tabular-nums; font-weight: 700; text-align: right; }
+
+/* agent graph: the stock cluster under the crypto ring */
+.stage svg.lines .divider { stroke: var(--line); stroke-width: 1; stroke-dasharray: 4 6; }
+.spoke.stk { stroke: color-mix(in srgb, var(--mk-stocks) 55%, var(--line-idle)); }
+.spoke.stk.dim { opacity: .35; }
+.spoke-pulse.stk { stroke: var(--mk-stocks); }
+.gtag { position: absolute; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 1px 10px; border-radius: 999px; border: 1px solid currentColor; background: var(--card); }
+.gtag.crypto { color: var(--mk-crypto); }
+.gtag.stocks { color: var(--mk-stocks); }
+.stkhub { position: absolute; width: 200px; margin: -26px 0 0 -100px; text-align: center; background: var(--card); border: 1px solid var(--mk-stocks); border-radius: 14px; padding: 5px 10px; box-shadow: 0 1px 2px var(--shadow); display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.stkhub b { color: var(--heading); font-size: 13px; }
+.stkhub span { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; line-height: 1.2; }
+.stkhub.glow { box-shadow: 0 0 0 2px var(--mk-stocks), 0 0 16px color-mix(in srgb, var(--mk-stocks) 40%, transparent); }
+.stkhub.dim, .node.stk.dim { opacity: .55; }
+.node.stk { border-color: color-mix(in srgb, var(--mk-stocks) 45%, var(--line)); }
+.node.stk .ico { color: var(--mk-stocks); }
+.node.stk.glow { box-shadow: 0 0 0 2px var(--mk-stocks), 0 0 16px color-mix(in srgb, var(--mk-stocks) 40%, transparent); border-color: var(--mk-stocks); }
+.stkico { font-weight: 800; font-size: 17px; line-height: 1; }

@@ -411,8 +411,26 @@ export function demoEvents(): EngineEvent[] {
 }
 
 
+/** Made up one minute candles that end near `last`, for the demo stock chart. */
+function demoBars(last: number, seed: number): number[][] {
+  const out: number[][] = [];
+  let px = last * 0.992;
+  for (let i = 0; i < 60; i++) {
+    const wob = Math.sin(i * 0.7 + seed) * 0.0012 + Math.cos(i * 0.31 + seed * 2) * 0.0009 + 0.00013;
+    const o = px, c = o * (1 + wob);
+    out.push([NOW - (60 - i) * 60_000, o, Math.max(o, c) * 1.0007, Math.min(o, c) * 0.9993, c]);
+    px = c;
+  }
+  const k = last / px;
+  return out.map(([t, o, h, l, c]) => [t, o * k, h * k, l * k, c * k]);
+}
+
+/** Open the page with ?demo=1&session=closed to see the stock widgets while the market is closed. */
+const demoClosed = () => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("session") === "closed";
+
 /** DEMO stock venue: made up numbers, clearly labelled in the status line. */
 function demoStocks(): EngineEvent {
+  const closed = demoClosed();
   const lanes = [
     ["orb5", "Opening range breakout, 5 minutes", 14, 6, 41.2, 0.0021], ["orb15", "Opening range breakout, 15 minutes", 9, 3, -12.4, -0.0008],
     ["vwap-pullback", "VWAP trend pullback", 11, 6, 22.9, 0.0012], ["vwap-reversion", "VWAP mean reversion", 8, 3, -5.1, -0.0004],
@@ -421,13 +439,13 @@ function demoStocks(): EngineEvent {
   ] as const;
   return {
     type: "stocks", ts: NOW, enabled: true, cryptoEnabled: true, money: "paper", realLocked: "Locked until 100 stock paper trades are reviewed (12 so far).", keysSaved: true, emailSaved: true, finnhubSaved: false,
-    connected: true, status: "DEMO: connected to the Alpaca data stream (made up numbers).", session: "regular", minutesToClose: 187, nextOpenMs: null, symbols: 24, cap: 30,
+    connected: true, status: "DEMO: connected to the Alpaca data stream (made up numbers).", session: closed ? "after hours" : "regular", minutesToClose: closed ? null : 187, nextOpenMs: closed ? NOW + 17 * 3_600_000 : null, symbols: 24, cap: 30,
     cash: 9120, unsettled: 0, equity: 10095.4, startCash: 10000, unrealized: 25.4, pnlToday: 41.5, pnlTotal: 95.4, tradesToday: 7, tradesTotal: 66, openCount: 3, paperUnlimited: true, account: "margin", halted: false, killed: false, reviewed: 12, reviewTarget: 100,
     lanes: lanes.map(([id, name, trades, wins, pnl, avg]) => ({ id, name, evidence: "DEMO evidence text. Evidence: weak.", enabled: true, swing: id === "rsi2-daily", trades, wins, open: id === "orb5" ? 1 : 0, pnl, pnlToday: pnl / 4, avgRet: avg, ciLow: avg - 0.004, ciHigh: avg + 0.004, verdict: "Not enough trades yet to judge (needs 20)." })),
     positions: [
-      { id: 1, lane: "orb5", symbol: "NVDA", shares: 8, entryPx: 131.2, lastPx: 132.4, stop: 129.9, target: null, pnl: 9.6, entryMs: NOW - 1_200_000, swing: false },
-      { id: 2, lane: "rvol-momentum", symbol: "AMD", shares: 12, entryPx: 164.1, lastPx: 164.9, stop: 162.2, target: null, pnl: 9.6, entryMs: NOW - 800_000, swing: false },
-      { id: 3, lane: "vwap-pullback", symbol: "SPY", shares: 3, entryPx: 602.3, lastPx: 602.9, stop: 600.1, target: 606.7, pnl: 1.8, entryMs: NOW - 400_000, swing: false },
+      { id: 1, lane: "orb5", symbol: "NVDA", shares: 8, entryPx: 131.2, lastPx: 132.4, stop: 129.9, target: null, pnl: 9.6, entryMs: NOW - 1_200_000, swing: false, bars: demoBars(132.4, 1) },
+      { id: 2, lane: "rvol-momentum", symbol: "AMD", shares: 12, entryPx: 164.1, lastPx: 164.9, stop: 162.2, target: null, pnl: 9.6, entryMs: NOW - 800_000, swing: false, bars: demoBars(164.9, 2) },
+      { id: 3, lane: "vwap-pullback", symbol: "SPY", shares: 3, entryPx: 602.3, lastPx: 602.9, stop: 600.1, target: 606.7, pnl: 1.8, entryMs: NOW - 400_000, swing: false, bars: demoBars(602.9, 3) },
     ],
     watch: [
       { symbol: "SPY", price: 602.9, spreadBps: 0.3, rvol: 1.3, gapPct: 0.2, vwap: 602.1, vwapDistPct: 0.13, rsi2: 71, ema9: 602.4, ema20: 601.8, atrPct: 0.9, or5High: 601.9, or5Low: 600.7, dayHigh: 603.1, inPlay: false, stale: false, gapper: false },
@@ -439,6 +457,10 @@ function demoStocks(): EngineEvent {
       { id: "demo:2", ts: NOW - 3_000_000, source: "SEC 8-K", headline: "DEMO: XYZ filed an 8-K: unregistered sale of shares", url: "", symbols: ["XYZ"], score: -2, class: "unregistered sale of shares", flags: ["offering or dilution"], ret5: -0.4, ret15: -0.9, ret60: -1.6 },
     ],
     twins: [{ lane: "orb5", exit: "stop and 2R target", trades: 14, avgRet: 0.0031 }, { lane: "orb5", exit: "hold to the close", trades: 14, avgRet: 0.0009 }],
-    recent: [{ lane: "orb5", symbol: "TSLA", shares: 4, entryMs: NOW - 5_000_000, exitMs: NOW - 3_800_000, entryPx: 240.1, exitPx: 242.0, fees: 0.03, pnl: 7.57, ret: 0.0079, reason: "target" }],
+    recent: [
+      { lane: "orb5", symbol: "TSLA", shares: 4, entryMs: NOW - 5_000_000, exitMs: NOW - 3_800_000, entryPx: 240.1, exitPx: 242.0, fees: 0.03, pnl: 7.57, ret: 0.0079, reason: "target" },
+      { lane: "rvol-momentum", symbol: "AAPL", shares: 6, entryMs: NOW - 9_000_000, exitMs: NOW - 7_100_000, entryPx: 231.4, exitPx: 230.2, fees: 0.03, pnl: -7.23, ret: -0.0052, reason: "stop" },
+      { lane: "vwap-pullback", symbol: "QQQ", shares: 3, entryMs: NOW - 12_000_000, exitMs: NOW - 10_000_000, entryPx: 521.6, exitPx: 523.9, fees: 0.03, pnl: 6.87, ret: 0.0044, reason: "target" },
+    ],
   };
 }

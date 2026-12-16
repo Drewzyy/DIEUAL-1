@@ -2,35 +2,63 @@
 // The top bar and the kill switch are NOT widgets: they are not in this list, so they can never be moved or hidden.
 
 export type Span = "half" | "full";
-export interface WidgetDef { id: string; label: string; span: Span }
-export interface Entry { id: string; span: Span; hidden: boolean }
+export type Market = "crypto" | "stocks";
+/** The grid has 12 columns: half is 6, full is 12. Height is in rows of ROW_PX; no height means "as tall as the content". */
+export const COLS = 12;
+export const ROW_PX = 60;
+export const ROW_GAP = 16;
+export interface WidgetDef {
+  id: string; label: string; span: Span;
+  /** Which market the widget is about. Shared widgets (the Markets box, the settings summary) have none. */
+  market?: Market;
+  minW?: number; maxW?: number; minH?: number; maxH?: number;
+  /** Height in rows to start from when the user first makes an automatic height fixed. */
+  defH?: number;
+}
+export interface Entry { id: string; span: Span; hidden: boolean; /** Width in columns, 1 to 12. Missing: from span. */ w?: number; /** Height in rows. Missing: automatic. */ h?: number }
 export interface Layout { v: 1; items: Entry[] }
 
-/** Default order and width. A widget added in a later version is placed after the one that precedes it here. */
+/** Default order and width. A widget added in a later version is placed after the one that precedes it here.
+ *  Crypto and stocks versions sit next to each other so a new user sees them in pairs. */
 export const WIDGETS: WidgetDef[] = [
-  { id: "graph", label: "Agent graph", span: "full" },
-  { id: "feed", label: "Activity feed", span: "full" },
-  { id: "funnel", label: "Why no trades?", span: "full" },
-  { id: "stocksbar", label: "Markets and Stocks", span: "full" },
+  { id: "graph", label: "Agent graph", span: "full", minW: 6, minH: 6, defH: 9 },
+  { id: "stocksbar", label: "Markets and Stocks", span: "full", minW: 4 },
+  { id: "feed", label: "Crypto: activity feed", span: "full", market: "crypto" },
+  { id: "stocksnews", label: "Stocks: news", span: "full", market: "stocks" },
+  { id: "funnel", label: "Crypto: why no trades?", span: "full", market: "crypto" },
   { id: "xcommunity", label: "X community", span: "half" },
   { id: "thesis", label: "Thesis Finder", span: "half" },
   { id: "followed", label: "From accounts you follow", span: "full" },
-  { id: "watchlist", label: "Watchlist", span: "full" },
-  { id: "positions", label: "Open positions", span: "half" },
-  { id: "shield", label: "Scam Shield", span: "half" },
-  { id: "chart", label: "Position chart", span: "full" },
-  { id: "learningstage", label: "Learning stage", span: "full" },
-  { id: "learning", label: "What it learned", span: "full" },
-  { id: "champion", label: "Best strategy right now", span: "full" },
-  { id: "lab", label: "Strategy Lab", span: "full" },
-  { id: "fees", label: "Fees paid", span: "half" },
-  { id: "performance", label: "Performance", span: "half" },
-  { id: "stockspos", label: "Stocks: positions", span: "half" },
-  { id: "stockslanes", label: "Stocks: strategies", span: "half" },
-  { id: "stockswatch", label: "Stocks: watchlist", span: "full" },
-  { id: "stocksnews", label: "Stocks: news", span: "full" },
+  { id: "watchlist", label: "Crypto: watchlist", span: "full", market: "crypto" },
+  { id: "stockswatch", label: "Stocks: watchlist", span: "full", market: "stocks" },
+  { id: "positions", label: "Crypto: open positions", span: "half", market: "crypto" },
+  { id: "stockspos", label: "Stocks: open positions", span: "half", market: "stocks" },
+  { id: "recenttrades", label: "Crypto: recent trades", span: "half", market: "crypto" },
+  { id: "stockstrades", label: "Stocks: recent trades", span: "half", market: "stocks" },
+  { id: "performance", label: "Crypto: P/L and equity", span: "half", market: "crypto" },
+  { id: "stockspnl", label: "Stocks: P/L and equity", span: "half", market: "stocks" },
+  { id: "chart", label: "Crypto: position chart", span: "full", market: "crypto", minW: 4, minH: 5, defH: 8 },
+  { id: "stockschart", label: "Stocks: position chart", span: "full", market: "stocks", minW: 4, minH: 5, defH: 8 },
+  { id: "learningstage", label: "Crypto: learning stage", span: "full", market: "crypto" },
+  { id: "stockslearning", label: "Stocks: learning stage", span: "full", market: "stocks" },
+  { id: "learning", label: "Crypto: what it learned", span: "full", market: "crypto" },
+  { id: "champion", label: "Crypto: best strategy right now", span: "full", market: "crypto" },
+  { id: "stockslanes", label: "Stocks: strategies", span: "full", market: "stocks" },
+  { id: "lab", label: "Crypto: Strategy Lab", span: "full", market: "crypto" },
+  { id: "shield", label: "Crypto: Scam Shield", span: "half", market: "crypto" },
+  { id: "fees", label: "Crypto: fees paid", span: "half", market: "crypto" },
   { id: "settings", label: "Settings summary", span: "full" },
 ];
+
+const DEF_LIMITS = { minW: 3, maxW: COLS, minH: 3, maxH: 24 };
+export const limitsOf = (d: WidgetDef | undefined) => ({
+  minW: d?.minW ?? DEF_LIMITS.minW, maxW: d?.maxW ?? DEF_LIMITS.maxW, minH: d?.minH ?? DEF_LIMITS.minH, maxH: d?.maxH ?? DEF_LIMITS.maxH,
+});
+const clampInt = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(n)));
+/** Width in columns of an entry. */
+export const widthOf = (e: Entry): number => e.w ?? (e.span === "full" ? COLS : COLS / 2);
+/** Pixel height of a fixed-height widget, or null for automatic. */
+export const heightPx = (e: Entry): number | null => (e.h ? e.h * ROW_PX + (e.h - 1) * ROW_GAP : null);
 
 /** Ids that can never be hidden. Empty today: the kill switch and top bar are outside the widget list altogether. */
 export const NEVER_HIDDEN: string[] = [];
@@ -52,7 +80,11 @@ export function mergeLayout(saved: unknown, defs: WidgetDef[] = WIDGETS): Layout
     const def = typeof r.id === "string" ? known.get(r.id) : undefined;
     if (!def || seen.has(def.id)) continue;
     seen.add(def.id);
-    items.push({ id: def.id, span: isSpan(r.span) ? r.span : def.span, hidden: r.hidden === true && !NEVER_HIDDEN.includes(def.id) });
+    const lim = limitsOf(def);
+    const e: Entry = { id: def.id, span: isSpan(r.span) ? r.span : def.span, hidden: r.hidden === true && !NEVER_HIDDEN.includes(def.id) };
+    if (typeof r.w === "number" && Number.isFinite(r.w)) { e.w = clampInt(r.w, lim.minW, lim.maxW); e.span = e.w >= COLS ? "full" : "half"; }
+    if (typeof r.h === "number" && Number.isFinite(r.h) && r.h > 0) e.h = clampInt(r.h, lim.minH, lim.maxH);
+    items.push(e);
   }
   defs.forEach((d, i) => {
     if (seen.has(d.id)) return;
@@ -75,7 +107,48 @@ export function parseLayout(text: string | null | undefined, defs: WidgetDef[] =
 
 const patch = (l: Layout, id: string, f: (e: Entry) => Entry): Layout => ({ v: 1, items: l.items.map((e) => (e.id === id ? f(e) : e)) });
 
-export const setSpan = (l: Layout, id: string, span: Span): Layout => patch(l, id, (e) => ({ ...e, span }));
+export const setSpan = (l: Layout, id: string, span: Span): Layout => patch(l, id, (e) => ({ id: e.id, span, hidden: e.hidden, ...(e.h ? { h: e.h } : {}) }));
+
+/** Set width (columns) and/or height (rows; 0 or null means automatic), kept inside the widget's own limits. */
+export function setSize(l: Layout, id: string, size: { w?: number; h?: number | null }, defs: WidgetDef[] = WIDGETS): Layout {
+  const lim = limitsOf(defs.find((d) => d.id === id));
+  return patch(l, id, (e) => {
+    const n: Entry = { ...e };
+    if (size.w !== undefined) { n.w = clampInt(size.w, lim.minW, lim.maxW); n.span = n.w >= COLS ? "full" : "half"; }
+    if (size.h !== undefined) { if (!size.h) delete n.h; else n.h = clampInt(size.h, lim.minH, lim.maxH); }
+    return n.w === e.w && n.h === e.h && n.span === e.span ? e : n;
+  });
+}
+
+/** One step wider or narrower, shorter or taller. Automatic height starts from the widget's default rows. */
+export function stepSize(l: Layout, id: string, axis: "w" | "h", dir: -1 | 1, defs: WidgetDef[] = WIDGETS): Layout {
+  const e = l.items.find((x) => x.id === id);
+  if (!e) return l;
+  if (axis === "w") return setSize(l, id, { w: widthOf(e) + dir }, defs);
+  const base = e.h ?? defs.find((d) => d.id === id)?.defH ?? 8;
+  return setSize(l, id, { h: e.h ? e.h + dir : base }, defs);
+}
+
+export const sizeText = (e: Entry): string => `${widthOf(e)} of ${COLS} columns, ${e.h ? `${e.h} rows` : "automatic height"}`;
+
+export interface ArrangeCtx { stocksOn: boolean; stocksClosed: boolean; takeOver: boolean }
+export interface Shown extends Entry { dim: boolean }
+
+/** What to draw, worked out at render time from the saved layout. The saved layout is never changed by this.
+ *  Stocks off: stock widgets are left out (and returned so the picker can offer them).
+ *  Stocks closed and takeover on: stock widgets move after the others, keeping their saved order; open again: the saved order.
+ *  Stocks closed: stock widgets are dimmed either way. `editing` shows the true saved order. */
+export function arrange(l: Layout, ctx: ArrangeCtx, editing = false, defs: WidgetDef[] = WIDGETS): { shown: Shown[]; offered: Entry[] } {
+  const market = new Map(defs.map((d) => [d.id, d.market]));
+  const isStock = (e: Entry) => market.get(e.id) === "stocks";
+  const vis = l.items.filter((e) => !e.hidden);
+  const offered = ctx.stocksOn ? [] : l.items.filter(isStock);
+  const list = ctx.stocksOn ? vis : vis.filter((e) => !isStock(e));
+  const moved = !editing && ctx.stocksOn && ctx.stocksClosed && ctx.takeOver ? [...list.filter((e) => !isStock(e)), ...list.filter(isStock)] : list;
+  return { shown: moved.map((e) => ({ ...e, dim: ctx.stocksOn && ctx.stocksClosed && isStock(e) })), offered };
+}
+
+
 export const setHidden = (l: Layout, id: string, hidden: boolean): Layout =>
   NEVER_HIDDEN.includes(id) ? l : patch(l, id, (e) => ({ ...e, hidden }));
 

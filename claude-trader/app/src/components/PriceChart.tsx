@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { SizeCtx, chartHeight, useBoxWidth } from "./chartBox";
 import type { PositionView } from "../types";
 import {
   aggregate, bodyRect, candleWidth, DEFAULT_SETTINGS, fmtPrice, INTERVALS, levelSide, parseSettings, pickInterval,
@@ -33,25 +34,16 @@ export function PriceChart({ p }: { p: PositionView }) {
   const [set, setSet] = useState<ChartSettings>(loadSettings);
   const [view, setView] = useState<{ span: number | null; end: number | null }>(() => ({ span: ZOOM_MS[set.zoom], end: null }));
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
-  const [W, setW] = useState(900);
   const wrap = useRef<HTMLDivElement>(null);
+  const W = useBoxWidth(wrap, 280, 900);
+  const box = useContext(SizeCtx);
   const svgRef = useRef<SVGSVGElement>(null);
   const drag = useRef<{ x: number; end: number; ptrs: Map<number, number>; pinch: number } | null>(null);
 
   const update = (patch: Partial<ChartSettings>) => setSet((s) => { const n = { ...s, ...patch }; saveSettings(n); return n; });
 
-  useLayoutEffect(() => {
-    const el = wrap.current;
-    if (!el) return;
-    const fit = () => setW(Math.max(280, Math.round(el.clientWidth - 12)));
-    fit();
-    const ro = new ResizeObserver(fit);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
   const narrow = W < 560;
-  const H0 = narrow ? 240 : 290, L = 8, R = narrow ? 80 : 104;
+  const H0 = chartHeight(box, narrow ? 240 : 290, 230), L = 8, R = narrow ? 80 : 104;
   const plotW = W - L - R;
 
   const ticks = p.ticks;
