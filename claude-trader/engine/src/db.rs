@@ -162,6 +162,11 @@ impl Db {
                 pos_id INTEGER PRIMARY KEY, lane TEXT NOT NULL, mint TEXT NOT NULL, mode TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL,
                 pnl_sol REAL NOT NULL, ret REAL NOT NULL);
              CREATE INDEX IF NOT EXISTS alloc_trades_lane ON alloc_trades(lane);
+             CREATE TABLE IF NOT EXISTS twin_trades(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, pos_id INTEGER NOT NULL, lane TEXT NOT NULL, mint TEXT NOT NULL, variant TEXT NOT NULL,
+                entry_ms INTEGER NOT NULL, exit_ms INTEGER NOT NULL, size_sol REAL NOT NULL, pnl_sol REAL NOT NULL, ret REAL NOT NULL,
+                reason TEXT NOT NULL DEFAULT '', truncated INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS twin_trades_exit ON twin_trades(exit_ms);
              CREATE TABLE IF NOT EXISTS alloc_entries(
                 pos_id INTEGER PRIMARY KEY, lane TEXT NOT NULL, mint TEXT NOT NULL, ts INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS alloc_entries_ts ON alloc_entries(ts);
@@ -204,6 +209,8 @@ impl Db {
                 ("DELETE FROM launch_outcomes WHERE ts < ?", now - 90 * 86_400_000),
                 ("DELETE FROM creators WHERE blacklisted=0 AND COALESCE(ts,0) < ?", now - 90 * 86_400_000),
                 ("DELETE FROM alloc_trades WHERE ts < ?", now - 180 * 86_400_000),
+                ("DELETE FROM twin_trades WHERE exit_ms < ?", now - crate::twins::KEEP_DAYS * 86_400_000),
+                ("DELETE FROM twin_trades WHERE id <= (SELECT COALESCE(MAX(id),0) FROM twin_trades) - ?", crate::twins::KEEP_ROWS),
                 // X Monitor tables are append-only; nothing reads past a month (a missing table just returns an error that is ignored)
                 ("DELETE FROM x_results WHERE ts < ?", now - 30 * 86_400_000),
                 ("DELETE FROM x_follow WHERE ts < ?", now - 30 * 86_400_000),
@@ -243,6 +250,39 @@ impl Db {
     pub fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
         let c = self.conn.lock().unwrap();
         f(&c)
+    }
+
+    /// Exit twins of one closed position, in one transaction.
+    pub fn insert_twin_rows(&self, rows: &[crate::twins::TwinRow]) {
+        let mut c = self.conn.lock().unwrap();
+        let Ok(tx) = c.transaction() else { return };
+        for r in rows {
+            let _ = tx.execute(
+                "INSERT INTO twin_trades(pos_id,lane,mint,variant,entry_ms,exit_ms,size_sol,pnl_sol,ret,reason,truncated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                params![r.pos_id, r.lane, r.mint, r.variant, r.entry_ms, r.exit_ms, r.size_sol, r.pnl_sol, r.ret, r.reason, r.truncated as i64],
+            );
+        }
+        let _ = tx.commit();
+    }
+
+    pub fn twin_rows_since(&self, since_ms: i64) -> Vec<crate::twins::TwinRow> {
+        self.with_conn(|c| {
+            let Ok(mut st) = c.prepare("SELECT pos_id,lane,mint,variant,entry_ms,exit_ms,size_sol,pnl_sol,ret,reason,truncated FROM twin_trades WHERE exit_ms>=? ORDER BY exit_ms") else { return vec![] };
+            st.query_map([since_ms], |r| {
+                Ok(crate::twins::TwinRow { pos_id: r.get(0)?, lane: r.get(1)?, mint: r.get(2)?, variant: r.get(3)?, entry_ms: r.get(4)?, exit_ms: r.get(5)?, size_sol: r.get(6)?, pnl_sol: r.get(7)?, ret: r.get(8)?, reason: r.get(9)?, truncated: r.get::<_, i64>(10)? != 0 })
+            })
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+        })
+    }
+
+    /// Drop twin rows older than `days` and keep at most `keep_rows` of the newest. Returns how many went.
+    pub fn prune_twins(&self, now_ms: i64, days: i64, keep_rows: i64) -> usize {
+        self.with_conn(|c| {
+            let a = c.execute("DELETE FROM twin_trades WHERE exit_ms < ?", params![now_ms - days * 86_400_000]).unwrap_or(0);
+            let b = c.execute("DELETE FROM twin_trades WHERE id <= (SELECT COALESCE(MAX(id),0) FROM twin_trades) - ?", params![keep_rows]).unwrap_or(0);
+            a + b
+        })
     }
 
     pub fn insert_decision(&self, d: &DecisionRow) {

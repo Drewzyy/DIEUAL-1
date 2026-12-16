@@ -1,4 +1,4 @@
-import type { ConnName, ConnStatus, NotifyEvents, BackfillResult, BuildInfo, Config, ConnTest, EngineEvent, KeyStatus, StartupView, ExtTest, FeedMode, XSettings, UpdateCheck, UpdaterInfo, VaultSettings, VaultStatus, VaultTest } from "./types";
+import type { TwinTable, ConnName, ConnStatus, NotifyEvents, BackfillResult, BuildInfo, Config, ConnTest, EngineEvent, KeyStatus, StartupView, ExtTest, FeedMode, XSettings, UpdateCheck, UpdaterInfo, VaultSettings, VaultStatus, VaultTest } from "./types";
 import { demoEvents, demoUpdate } from "./demo";
 import defaultConfig from "../../config.json";
 
@@ -170,6 +170,8 @@ export interface Api {
   setDailyLoss(value: "on" | "off" | "off-confirmed"): Promise<string>;
   /** Paper only: take every trade it can (no daily loss or trade limits). Live mode ignores it. */
   setPaperMaxLearning(value: "on" | "off"): Promise<string>;
+  /** Strategy Lab: the same trades followed with different exits (paper only). */
+  twinsTable(): Promise<TwinTable>;
   recorderStatus(): Promise<RecorderStatus>;
   feedMode(): Promise<FeedMode>;
   setFeedMode(all: boolean): Promise<string>;
@@ -350,6 +352,7 @@ function tauriApi(): Api {
     setPaperFill: (v) => call("set_paper_fill", { values: JSON.stringify(v) }),
     setDailyLoss: (value) => call("set_daily_loss", { value }),
     setPaperMaxLearning: (value) => call("set_paper_max_learning", { value }),
+    twinsTable: async () => JSON.parse(await call<string>("twins_table")) as TwinTable,
     recorderStatus: async () => JSON.parse(await call<string>("recorder_status")) as RecorderStatus,
     feedMode: async () => JSON.parse(await call<string>("feed_mode")) as FeedMode,
     setFeedMode: (all) => call("set_feed_mode", { all }),
@@ -528,6 +531,10 @@ function localApi(demo: boolean): Api {
       needApp();
       return "saved";
     },
+    twinsTable: async () => {
+      needApp();
+      return { lines: [], minTrades: 20, note: "" };
+    },
     recorderStatus: async () => {
       needApp();
       return { enabled: true, retentionDays: 14, maxMegabytes: 2000, files: 3, bytes: 41_000_000, newest: "2026-11-28", dir: "C:\\Users\\you\\AppData\\Roaming\\claude-trader\\recordings" };
@@ -637,6 +644,7 @@ function wsApi(): Api {
       return { ok: false, error: "The ping was sent. Its result is in the engine log here, and on screen in the desktop app." };
     },
     extOpenPages: async () => await source.command("ext-open-pages"),
+    twinsTable: async () => JSON.parse(await source.command("twins-table")) as TwinTable,
     recorderStatus: async () => JSON.parse(await source.command("recorder-status")) as RecorderStatus,
     feedMode: async () => JSON.parse(await source.command("feed-mode")) as FeedMode,
     setFeedMode: async (all) => source.command(`set-feed-mode:${all ? "all" : "curve"}`),

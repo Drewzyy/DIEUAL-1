@@ -48,6 +48,17 @@ export function buildSteps(c: Config): Step[] {
       todo: "Nothing. Skim the next few steps, then leave it running.",
     },
     {
+      id: "take-every-trade", title: "Paper: take every trade it can", target: null,
+      what: [
+        "In paper mode this switch (on by default, in Settings) removes the daily loss limit, the daily trade limit, the stop after a losing streak and the pauses in a cold market. The practice lanes keep trading so they collect as many lessons as possible.",
+        "Every strategy can buy the same coin on its own, and each trade is also followed with other exits (a 25 percent trail, a take-profit ladder, 50 percent out at 2x, a timed sell) on the same entry. The Strategy Lab table Same trade, different strategies shows which exit did best after fees.",
+        "The kill switch, fees, break-even checks and Scam Shield still apply, and at most 40 positions are open at once so your laptop stays light. Live mode ignores this switch and keeps every limit.",
+      ],
+      good: "Many paper trades a day, and one exit clearly ahead of the others with a range above the lane's own exit.",
+      bad: "Trusting a result from fewer than about 30 trades per exit. The what-if exits are estimates, not real fills.",
+      todo: "Leave it on while you study. Turn it off in Settings to bring the normal daily limits back.",
+    },
+    {
       id: "mode", title: "Paper mode and the live lock", target: ".topbar .badge",
       what: [
         "The green PAPER badge means every trade is pretend. No real money, no wallet.",

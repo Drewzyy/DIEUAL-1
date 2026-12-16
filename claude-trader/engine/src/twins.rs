@@ -1,0 +1,489 @@
+//! Exit twins (paper only). When a paper lane opens a position, the same entry is also followed by a few "what if" exits on the very
+//! same coin and entry price: the lane's own exit, a 25% trail, a fixed take-profit ladder, 50% out at 2x then a trail, a plain time exit
+//! and (when `learning.labExtraExitSets` is on) the three research exits. Each twin runs the REAL exit engine (`exits::evaluate_r`) on a
+//! copy of the position, sells into the same curve with the same percent and fixed fees, and so answers "which exit would have done
+//! better on exactly this trade". Twins never touch the balance, the top bar, the lane totals or the risk limits.
+//!
+//! Cost: no extra network calls (they reuse the price, curve and trades the real position's loop already has), pure arithmetic once a
+//! second per open position, at most `MAX_TWINS` per position, and nothing is written to SQLite until the real position closes (one
+//! transaction, a handful of small rows). The table is pruned by age and by row count.
+//!
+//! A twin still open when the real position closes is sold there at the current price and marked `truncated`; the table shows how many
+//! rows of each exit were cut short, because that cut favours exits that act early.
+
+use crate::backtest::ExitSet;
+use crate::config::Config;
+use crate::curve::{Curve, FeeBreakdown, FeeModel};
+use crate::exits::{self, ExitAction, Market};
+use crate::leaderboard::{self, Point};
+use crate::position::{PosState, Position, StageSell};
+use crate::pump::Trade;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Most twins one position carries.
+pub const MAX_TWINS: usize = 8;
+/// Twins look at the market at most this often.
+pub const EVAL_EVERY_MS: i64 = 1000;
+/// Rows kept in SQLite (the newest), and how old they may get.
+pub const KEEP_ROWS: i64 = 60_000;
+pub const KEEP_DAYS: i64 = 30;
+/// A group needs this many closed twins before it can be called best.
+pub const MIN_TRADES: u32 = 20;
+/// The "time exit" twin sells after this many seconds.
+pub const TIME_EXIT_SECS: u32 = 180;
+/// Newest rows per (lane, exit) used for the table, and bootstrap resamples (kept small: the table is read on demand on a laptop).
+const TABLE_ROWS_PER_GROUP: usize = 400;
+const TABLE_RESAMPLES: u32 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Variant {
+    Own,
+    Trail25,
+    Ladder,
+    HalfAt2x,
+    TimeExit,
+    StaleCut,
+    DecayTrail,
+    VolumeDry,
+}
+
+impl Variant {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Variant::Own => "own",
+            Variant::Trail25 => "trail25",
+            Variant::Ladder => "ladder",
+            Variant::HalfAt2x => "half2x",
+            Variant::TimeExit => "time",
+            Variant::StaleCut => "stale",
+            Variant::DecayTrail => "decay",
+            Variant::VolumeDry => "volumedry",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Variant> {
+        [Variant::Own, Variant::Trail25, Variant::Ladder, Variant::HalfAt2x, Variant::TimeExit, Variant::StaleCut, Variant::DecayTrail, Variant::VolumeDry].into_iter().find(|v| v.key() == k)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Variant::Own => "The lane's own exit".into(),
+            Variant::Trail25 => ExitSet::TrailOnly.label().into(),
+            Variant::Ladder => ExitSet::Ladder.label().into(),
+            Variant::HalfAt2x => ExitSet::HalfAt2xThenTrail.label().into(),
+            Variant::TimeExit => format!("Sell after {} min", TIME_EXIT_SECS / 60),
+            Variant::StaleCut => ExitSet::StaleCut.label().into(),
+            Variant::DecayTrail => ExitSet::DecayTrail.label().into(),
+            Variant::VolumeDry => ExitSet::VolumeDry.label().into(),
+        }
+    }
+
+    /// The variants that run: the five shipped ones, plus the research exits when they are switched on. Never more than `MAX_TWINS`.
+    pub fn all(extra: bool) -> Vec<Variant> {
+        let mut v = vec![Variant::Own, Variant::Trail25, Variant::Ladder, Variant::HalfAt2x, Variant::TimeExit];
+        if extra {
+            v.extend([Variant::StaleCut, Variant::DecayTrail, Variant::VolumeDry]);
+        }
+        v.truncate(MAX_TWINS);
+        v
+    }
+
+    /// The config this variant exits with: the lane's own config with the exit rules of the set put on.
+    pub fn config_for(&self, lane_cfg: &Config) -> Config {
+        let mut c = lane_cfg.clone();
+        match self {
+            Variant::Own => {}
+            Variant::Trail25 => ExitSet::TrailOnly.apply(&mut c.exits),
+            Variant::Ladder => ExitSet::Ladder.apply(&mut c.exits),
+            Variant::HalfAt2x => ExitSet::HalfAt2xThenTrail.apply(&mut c.exits),
+            Variant::TimeExit => {
+                ExitSet::TrailOnly.apply(&mut c.exits);
+                c.exits.trailing_stop_pct = 100.0; // no trail: only the -30% stop and the clock
+                c.exits.max_hold_seconds = TIME_EXIT_SECS;
+            }
+            Variant::StaleCut => ExitSet::StaleCut.apply(&mut c.exits),
+            Variant::DecayTrail => ExitSet::DecayTrail.apply(&mut c.exits),
+            Variant::VolumeDry => ExitSet::VolumeDry.apply(&mut c.exits),
+        }
+        c
+    }
+}
+
+struct Twin {
+    variant: Variant,
+    pos: Position,
+    cfg: Arc<Config>,
+    truncated: bool,
+}
+
+/// One finished twin, ready for SQLite.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwinRow {
+    pub pos_id: i64,
+    pub lane: String,
+    pub mint: String,
+    pub variant: String,
+    pub entry_ms: i64,
+    pub exit_ms: i64,
+    pub size_sol: f64,
+    pub pnl_sol: f64,
+    pub ret: f64,
+    pub reason: String,
+    pub truncated: bool,
+}
+
+/// All the twins of one real position.
+pub struct TwinSet {
+    pub pos_id: i64,
+    pub lane: String,
+    mint: String,
+    entry_ms: i64,
+    twins: Vec<Twin>,
+    last_eval_ms: i64,
+}
+
+impl TwinSet {
+    /// Start the twins from a position that has just been filled. `lane_cfg` is the config the lane trades with.
+    pub fn new(real: &Position, lane_cfg: &Config) -> TwinSet {
+        let extra = lane_cfg.learning.lab_extra_exit_sets;
+        let mut twins = vec![];
+        for v in Variant::all(extra) {
+            if v == Variant::Own && lane_cfg.exits.reserve_stops.is_some() {
+                continue; // the sprint lane's SOL-reserve stops need the live reserve peak; its own exit is the real trade itself
+            }
+            twins.push(Twin { variant: v, pos: real.clone(), cfg: Arc::new(v.config_for(lane_cfg)), truncated: false });
+        }
+        TwinSet { pos_id: real.id, lane: real.lane.clone(), mint: real.mint.clone(), entry_ms: real.entry_ms, twins, last_eval_ms: real.entry_ms }
+    }
+
+    pub fn len(&self) -> usize {
+        self.twins.len()
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.twins.iter().filter(|t| t.pos.state != PosState::Closed).count()
+    }
+
+    /// Look at the market (at most once per `EVAL_EVERY_MS`) and let every open twin decide. No I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(&mut self, now_ms: i64, curve: Option<&Curve>, trades: &[Trade], feed_ok_since_ms: i64, migrated: bool, fees: &FeeModel) {
+        if now_ms - self.last_eval_ms < EVAL_EVERY_MS || self.open_count() == 0 {
+            return;
+        }
+        let Some(curve) = curve else { return };
+        self.last_eval_ms = now_ms;
+        for t in self.twins.iter_mut().filter(|t| t.pos.state == PosState::Open) {
+            let rem = t.pos.tokens_remaining;
+            if rem <= 0.0 {
+                continue;
+            }
+            let price = curve.sell(rem).0 / rem;
+            if price <= 0.0 || !price.is_finite() {
+                continue;
+            }
+            let m = Market { now_ms, price, real_sol: curve.real_sol, trades, feed_ok_since_ms, migrated };
+            if let Some(a) = exits::evaluate_r(&mut t.pos, &m, &t.cfg, None) {
+                sell(&mut t.pos, &a, curve, now_ms, fees);
+            }
+        }
+    }
+
+    /// The real position closed: sell every twin that is still open at the current price (marked truncated) and return every row.
+    pub fn finish(mut self, now_ms: i64, curve: Option<&Curve>, fees: &FeeModel) -> Vec<TwinRow> {
+        let mut rows = vec![];
+        for t in self.twins.iter_mut() {
+            if t.pos.state != PosState::Closed {
+                t.truncated = true;
+                let last = t.pos.last_price;
+                let c = curve.copied().unwrap_or_else(|| flat_curve(last, t.pos.tokens_remaining));
+                if t.pos.state == PosState::Open {
+                    sell(&mut t.pos, &ExitAction::all("real-closed"), &c, now_ms, fees);
+                } else {
+                    t.pos.force_close(now_ms, "real-closed");
+                }
+            }
+            let p = &t.pos;
+            rows.push(TwinRow {
+                pos_id: self.pos_id,
+                lane: self.lane.clone(),
+                mint: self.mint.clone(),
+                variant: t.variant.key().to_string(),
+                entry_ms: self.entry_ms,
+                exit_ms: p.exit_ms.unwrap_or(now_ms),
+                size_sol: p.size_sol,
+                pnl_sol: p.pnl_sol,
+                ret: if p.size_sol > 0.0 { p.pnl_sol / p.size_sol } else { 0.0 },
+                reason: p.exit_reason.clone(),
+                truncated: t.truncated,
+            });
+        }
+        rows
+    }
+}
+
+/// A curve with no price impact worth speaking of at the given price, for a twin closed when no curve is known (a migrated coin).
+fn flat_curve(price: f64, tokens: f64) -> Curve {
+    let big = (tokens.max(1.0)) * 1e9;
+    Curve { v_sol: price.max(1e-18) * big, v_tokens: big, real_sol: 0.0 }
+}
+
+/// Sell part or all of a twin into the curve with the same fees the real fills pay, using the position's own bookkeeping.
+fn sell(pos: &mut Position, a: &ExitAction, curve: &Curve, now_ms: i64, fees: &FeeModel) {
+    let rem = pos.tokens_remaining;
+    if rem <= 0.0 || pos.begin_sell().is_err() {
+        return;
+    }
+    let mut qty = if a.sell_all { rem } else if a.of_remaining { rem * a.fraction } else { (pos.tokens_initial * a.fraction).min(rem) };
+    if rem - qty < pos.tokens_initial * 1e-6 {
+        qty = rem;
+    }
+    let gross = curve.sell(qty).0;
+    let f = fees.trade_fees(gross, fees.priority_sol);
+    let net = gross - f.total();
+    let stage = StageSell { ts: now_ms, reason: a.reason.clone(), tokens: qty, price: if qty > 0.0 { gross / qty } else { 0.0 }, gross_sol: gross, net_sol: net, fees_sol: f.total() };
+    let _ = pos.end_sell(Some((stage, f)), &FeeBreakdown::default(), now_ms, &a.reason);
+    if pos.state != PosState::Closed {
+        if let Some(t) = a.tranche {
+            pos.tranches_done = t as u32 + 1;
+        }
+        if a.taper {
+            pos.taper_done = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the table
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TwinLine {
+    /// A lane name, or "all" for every lane together.
+    pub lane: String,
+    pub variant: String,
+    pub label: String,
+    pub trades: u32,
+    pub win_rate_pct: f64,
+    /// Mean net P/L per trade in SOL, after every fee.
+    pub avg_pnl_sol: f64,
+    /// Mean net return per trade, percent of the trade size, with its 95% bootstrap range.
+    pub mean_ret_pct: f64,
+    pub ci_low_pct: Option<f64>,
+    pub ci_high_pct: Option<f64>,
+    /// Trades of this exit that were sold early because the real position closed first.
+    pub cut_short: u32,
+    /// The best exit of its lane (highest mean return, at least `MIN_TRADES` trades).
+    pub best: bool,
+    /// Best and the low end of its range is above the lane's own exit's mean return.
+    pub clearly_better: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TwinTable {
+    pub lines: Vec<TwinLine>,
+    pub min_trades: u32,
+    pub note: String,
+}
+
+pub const NOTE: &str = "Same trade, different exits. Every trade a paper lane opened was also followed with the other exits below, on the same coin and entry price, using the same fees. These are what-if numbers: nothing was bought or sold for them and they never touch your balance. Exits that were still open when the real trade ended were sold at that moment (shown as cut short).";
+
+/// Build the table from the stored twin rows of the last 14 days. Lanes with fewer than `MIN_TRADES` per exit still show their numbers.
+pub fn table(db: &crate::db::Db, now_ms: i64) -> TwinTable {
+    let rows = db.twin_rows_since(now_ms - 14 * 86_400_000);
+    let mut groups: BTreeMap<(String, Variant), Vec<(Point, bool)>> = BTreeMap::new();
+    for r in rows {
+        let Some(v) = Variant::from_key(&r.variant) else { continue };
+        let p = Point { ts: r.exit_ms, pnl_sol: r.pnl_sol, ret: r.ret };
+        groups.entry((r.lane.clone(), v)).or_default().push((p, r.truncated));
+        groups.entry(("all".to_string(), v)).or_default().push((p, r.truncated));
+    }
+    let mut lines: Vec<TwinLine> = vec![];
+    for ((lane, v), mut pts) in groups {
+        pts.sort_by_key(|(p, _)| p.ts);
+        let skip = pts.len().saturating_sub(TABLE_ROWS_PER_GROUP);
+        let pts = &pts[skip..];
+        let points: Vec<Point> = pts.iter().map(|(p, _)| *p).collect();
+        let b = leaderboard::board(&points, MIN_TRADES, TABLE_RESAMPLES);
+        lines.push(TwinLine {
+            lane,
+            variant: v.key().into(),
+            label: v.label(),
+            trades: b.trades,
+            win_rate_pct: b.win_rate_pct,
+            avg_pnl_sol: b.avg_pnl_sol,
+            mean_ret_pct: b.mean_ret_pct,
+            ci_low_pct: b.ci_low_pct,
+            ci_high_pct: b.ci_high_pct,
+            cut_short: pts.iter().filter(|(_, t)| *t).count() as u32,
+            best: false,
+            clearly_better: false,
+        });
+    }
+    // the best exit of each lane, and whether it clearly beats the lane's own exit
+    let lanes: Vec<String> = lines.iter().map(|l| l.lane.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    for lane in lanes {
+        let own_mean = lines.iter().find(|l| l.lane == lane && l.variant == "own").map(|l| l.mean_ret_pct);
+        let best = lines.iter().enumerate().filter(|(_, l)| l.lane == lane && l.trades >= MIN_TRADES).max_by(|a, b| a.1.mean_ret_pct.partial_cmp(&b.1.mean_ret_pct).unwrap_or(std::cmp::Ordering::Equal)).map(|(i, _)| i);
+        if let Some(i) = best {
+            lines[i].best = true;
+            lines[i].clearly_better = lines[i].variant != "own" && matches!((lines[i].ci_low_pct, own_mean), (Some(lo), Some(o)) if lo > o);
+        }
+    }
+    TwinTable { lines, min_trades: MIN_TRADES, note: NOTE.into() }
+}
+
+/// Plain sentences for the learning notes: for each lane with enough twins, which exit did best and whether it clearly beats the lane's own.
+pub fn lessons(t: &TwinTable) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for l in t.lines.iter().filter(|l| l.best && l.lane != "all") {
+        let own = t.lines.iter().find(|o| o.lane == l.lane && o.variant == "own");
+        let text = if l.variant == "own" {
+            format!("Lane {}: its own exit is the best of the exits tried on the same trades ({:+.1}% per trade after fees, {} trades).", l.lane, l.mean_ret_pct, l.trades)
+        } else {
+            let own_txt = own.map(|o| format!("{:+.1}% for its own exit", o.mean_ret_pct)).unwrap_or_else(|| "no result for its own exit yet".into());
+            let sure = if l.clearly_better { "Clearly better" } else { "Better, but the range still overlaps" };
+            format!("Lane {}: the exit \"{}\" averaged {:+.1}% per trade after fees over {} trades, against {}. {sure}. This is advice only; nothing was changed.", l.lane, l.label, l.mean_ret_pct, l.trades, own_txt)
+        };
+        out.push((l.lane.clone(), text));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+
+    fn cfg() -> Config {
+        Config::from_json(include_str!("../../config.json")).unwrap()
+    }
+
+    fn fees() -> FeeModel {
+        FeeModel::from_config(&cfg())
+    }
+
+    fn real(curve: &Curve, size: f64) -> Position {
+        let mut p = Position::new_buying("quick-scalp", "MINT", "TST", "CR", "CV", size, 1_000, 150.0);
+        p.id = 7;
+        let (tokens, _) = tokens_for(curve, size);
+        let entry = size / tokens;
+        let f = fees().trade_fees(size, fees().priority_sol);
+        p.fill_buy(entry, tokens, 0.0, &f, 0.0).unwrap();
+        p
+    }
+
+    fn tokens_for(c: &Curve, sol: f64) -> (f64, Curve) {
+        let k = c.v_sol * c.v_tokens;
+        let new_sol = c.v_sol + sol;
+        let new_tokens = k / new_sol;
+        (c.v_tokens - new_tokens, Curve { v_sol: new_sol, v_tokens: new_tokens, real_sol: c.real_sol + sol })
+    }
+
+    fn start() -> Curve {
+        Curve { v_sol: 30.0, v_tokens: 1_073_000_000.0, real_sol: 5.0 }
+    }
+
+    /// A curve whose price is `mult` times the start price (same token reserve, scaled SOL).
+    fn scaled(c: &Curve, mult: f64) -> Curve {
+        Curve { v_sol: c.v_sol * mult, v_tokens: c.v_tokens, real_sol: c.real_sol }
+    }
+
+    #[test]
+    fn five_exits_run_and_the_research_exits_only_when_switched_on() {
+        let mut c = cfg();
+        let p = real(&start(), 0.1);
+        assert_eq!(TwinSet::new(&p, &c).len(), 5);
+        c.learning.lab_extra_exit_sets = true;
+        assert_eq!(TwinSet::new(&p, &c).len(), 8);
+        assert!(TwinSet::new(&p, &c).len() <= MAX_TWINS);
+    }
+
+    #[test]
+    fn a_big_pump_then_a_fall_pays_each_exit_differently_and_always_after_fees() {
+        let c = cfg();
+        let s = start();
+        let p = real(&s, 0.1);
+        let mut set = TwinSet::new(&p, &c);
+        let f = fees();
+        // 3x in two seconds, then back down to 1.2x
+        set.tick(3_000, Some(&scaled(&s, 3.0)), &[], 0, false, &f);
+        set.tick(6_000, Some(&scaled(&s, 3.0)), &[], 0, false, &f);
+        set.tick(9_000, Some(&scaled(&s, 2.0)), &[], 0, false, &f);
+        set.tick(12_000, Some(&scaled(&s, 1.2)), &[], 0, false, &f);
+        let rows = set.finish(13_000, Some(&scaled(&s, 1.2)), &f);
+        assert_eq!(rows.len(), 5);
+        let get = |k: &str| rows.iter().find(|r| r.variant == k).unwrap();
+        // the 25% trail sold on the way down from 3x (well above where the price ended) and beat holding to the end
+        assert!(get("trail25").pnl_sol > get("time").pnl_sol, "{rows:?}");
+        assert!(!get("trail25").truncated);
+    }
+
+    #[test]
+    fn a_flat_coin_costs_the_fees_and_exits_still_open_are_cut_short_at_the_real_close() {
+        let c = cfg();
+        let s = start();
+        let p = real(&s, 0.1);
+        let set = TwinSet::new(&p, &c);
+        let rows = set.finish(2_000, Some(&s), &fees());
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|r| r.truncated && r.pnl_sol < 0.0), "{rows:?}");
+        // about the break-even cost: fees plus a little curve impact, never a gain
+        assert!(rows.iter().all(|r| r.pnl_sol > -0.05));
+    }
+
+    #[test]
+    fn twins_look_at_the_market_once_a_second_and_never_when_there_is_no_curve() {
+        let c = cfg();
+        let s = start();
+        let p = real(&s, 0.1);
+        let mut set = TwinSet::new(&p, &c);
+        let f = fees();
+        // a crash that the stop would sell, but too soon after the last look
+        set.tick(1_500, Some(&scaled(&s, 0.3)), &[], 0, false, &f);
+        assert_eq!(set.open_count(), 5, "under a second since the start: nothing evaluated");
+        set.tick(5_000, None, &[], 0, false, &f);
+        assert_eq!(set.open_count(), 5, "no curve, no look");
+        set.tick(6_000, Some(&scaled(&s, 0.3)), &[], 0, false, &f);
+        assert_eq!(set.open_count(), 0, "the -30% stop sold every twin");
+    }
+
+    #[test]
+    fn the_table_ranks_exits_per_lane_marks_the_best_and_counts_cut_short_rows() {
+        let db = Db::open(":memory:").unwrap();
+        let now = 100 * 86_400_000i64;
+        let mut rows = vec![];
+        for i in 0..40i64 {
+            for (v, ret) in [("own", -0.02), ("trail25", 0.05), ("ladder", 0.01)] {
+                // small differences between trades so the bootstrap range is not a single point
+                let r = ret + (i % 5) as f64 * 0.001;
+                rows.push(TwinRow { pos_id: i, lane: "quick-scalp".into(), mint: format!("M{i}"), variant: v.to_string(), entry_ms: now - 1_000 - i, exit_ms: now - i, size_sol: 0.1, pnl_sol: r * 0.1, ret: r, reason: "x".into(), truncated: v == "ladder" && i < 3 });
+            }
+        }
+        db.insert_twin_rows(&rows);
+        let t = table(&db, now);
+        let best: Vec<&TwinLine> = t.lines.iter().filter(|l| l.best && l.lane == "quick-scalp").collect();
+        assert_eq!(best.len(), 1);
+        assert_eq!(best[0].variant, "trail25");
+        assert!(best[0].clearly_better);
+        let ladder = t.lines.iter().find(|l| l.lane == "quick-scalp" && l.variant == "ladder").unwrap();
+        assert_eq!((ladder.trades, ladder.cut_short), (40, 3));
+        assert!(t.lines.iter().any(|l| l.lane == "all"));
+        let notes = lessons(&t);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].1.contains("Clearly better") && notes[0].1.contains("advice only"), "{}", notes[0].1);
+    }
+
+    #[test]
+    fn the_stored_rows_are_pruned_by_age_and_by_count() {
+        let db = Db::open(":memory:").unwrap();
+        let now = 100 * 86_400_000i64;
+        let mk = |i: i64, exit: i64| TwinRow { pos_id: i, lane: "l".into(), mint: "m".into(), variant: "own".to_string(), entry_ms: exit - 10, exit_ms: exit, size_sol: 0.1, pnl_sol: 0.0, ret: 0.0, reason: "x".into(), truncated: false };
+        db.insert_twin_rows(&[mk(1, now - 40 * 86_400_000), mk(2, now - 1_000), mk(3, now - 500)]);
+        assert_eq!(db.prune_twins(now, KEEP_DAYS, KEEP_ROWS), 1, "the 40 day old row goes");
+        assert_eq!(db.twin_rows_since(0).len(), 2);
+        assert_eq!(db.prune_twins(now, KEEP_DAYS, 1), 1, "over the row cap: the oldest goes");
+        assert_eq!(db.twin_rows_since(0).len(), 1);
+    }
+}

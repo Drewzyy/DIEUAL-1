@@ -294,6 +294,12 @@ fn set_paper_fill(values: String, hub: tauri::State<Arc<Hub>>) -> String {
     hub.command(&format!("set-paper-fill:{values}"))
 }
 
+/// The "Same trade, different exits" table of the Strategy Lab (JSON).
+#[tauri::command]
+fn twins_table(hub: tauri::State<Arc<Hub>>) -> String {
+    hub.command("twins-table")
+}
+
 /// Paper only: take every trade it can (no daily loss or trade limits). `on` or `off`.
 #[tauri::command]
 fn set_paper_max_learning(value: String, hub: tauri::State<Arc<Hub>>) -> String {
@@ -575,6 +581,7 @@ pub fn run() {
             set_paper_fill,
             set_daily_loss,
             set_paper_max_learning,
+            twins_table,
             recorder_status,
             set_recorder,
             feed_mode,

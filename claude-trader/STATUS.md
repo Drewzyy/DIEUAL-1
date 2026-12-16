@@ -1,5 +1,14 @@
 # Claude Trader — STATUS
 
+## M3v: Paper "take every trade" mode and exit twins (paper only, live unchanged)
+
+- **Switch** `paper.maxLearning` (default on, Settings Simple view; saved in SQLite kv `paper.maxLearning`, command `set-paper-max-learning:on|off`). `risk::paper_unlimited(cfg)` is true only in paper mode. When on: no daily loss halt, no 30 trades a day count, no losing-streak halt, no regime or slippage pause (RiskState `unlimited`), stored halts and lane auto-pauses are ignored, auto-pause check does nothing, Cold neither pauses lanes nor halves open positions, the allocator cannot hold a lane at zero (its size scaling stays, floored at the fee-gate minimum), the same-coin correlation guard is skipped, the explorer's hourly cap is lifted. Kept: kill switch, update close, fee gate, break-even gate, per-coin cooldown, Scam Shield checks, and open caps: 8 per lane and 40 in total (`PAPER_OPEN_CAP`).
+- **Live mode** ignores the switch (`set_paper_unlimited` answers "paper-only"); tests prove the trades-per-day, losing-streak, daily-loss, Cold, auto-pause and halt limits still fire. `scripts/check-live-gate.sh` untouched and passing.
+- **Same coin, many lanes:** each lane has its own RiskState, so any enabled lane can enter a coin another lane holds (tested).
+- **Exit twins** (`engine/src/twins.rs`): on every paper entry (test lanes excluded) the real exit engine runs on copies of the position with: the lane's own exit, 25% trail, take-profit ladder, 50% at 2x then trail, a 3 minute time exit, plus stale cut, decay trail and volume dry when `learning.labExtraExitSets` is on (max 8). They use the price, curve and trades the position loop already has, at most once a second, no extra RPC, no per-tick DB writes. One transaction of rows is written to `twin_trades` when the real position closes (pruned at 30 days and 60,000 rows). Twins still open then are sold at that moment and marked cut short. They never touch the balance or lane totals.
+- **Strategy Lab table** "Same trade, different strategies": per lane and for all lanes, each exit's trades, win rate, average P/L after fees, average return with its 95% bootstrap range, cut-short count; best exit highlighted. Every 100 stored sets a learning note and a vault Situations note say which exit is best per lane (advice only, nothing is changed).
+- Unverified: not run against the live feed; the real-world trade count effect is expected to be several times higher on quiet days because only the 8 per lane and 40 total open caps and the fee and break-even gates now limit entries.
+
 ## M3u: Mac build (paper only, live stays locked)
 
 The user wants to run the app on a Mac. Added a macOS job to `.github/workflows/windows-build.yml` (same file, so the in-app "newest successful build" fallback still finds it) and a Mac path for everything Windows-specific.

@@ -43,7 +43,7 @@ export const META: Record<string, Explain> = {
   ),
   "paper.maxLearning": e(
     "Paper: take every trade it can",
-    "Practice mode only. When on, practice trading has no daily loss limit, no daily trade limit, no stop after a losing streak and no pauses in a cold market, so it collects as many trades as it can. Every strategy can buy the same coin on its own, and each trade is also tracked with other exit styles to see which exit works best. The kill switch, fees, break-even checks, Scam Shield and a cap of 40 open positions still apply. Live mode ignores this switch and keeps every limit.",
+    "Practice mode only. When on, practice trading has no daily loss limit, no daily trade limit, no stop after a losing streak and no pauses in a cold market, so it collects as many trades as it can. Every strategy can buy the same coin on its own, and each trade is also followed with other exit styles to see which exit works best (see Strategy Lab, Same trade, different strategies). The kill switch, fees, break-even checks, Scam Shield and a cap of 40 open positions still apply. Live mode ignores this switch and keeps every limit.",
     "On. The losses are pretend, so the only cost is how busy your laptop is, and the cap of 40 open positions keeps that small.",
     "Use the switch in Settings. Turn it off to bring the normal daily limits back."
   ),

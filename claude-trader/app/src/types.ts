@@ -1186,3 +1186,26 @@ export interface CurriculumView {
 }
 
 export interface ResourceUse { ramMb: number; dbMb: number; eventsPerSec: number; sentPerSec: number; coinsTracked: number; tradesStored: number; lifeCoins: number; line: string }
+
+/** Strategy Lab, "Same trade, different exits" (paper only). Mirrors engine/src/twins.rs. */
+export interface TwinLine {
+  /** A lane name, or "all" for every lane together. */
+  lane: string;
+  variant: string;
+  label: string;
+  trades: number;
+  winRatePct: number;
+  avgPnlSol: number;
+  meanRetPct: number;
+  ciLowPct: number | null;
+  ciHighPct: number | null;
+  cutShort: number;
+  best: boolean;
+  clearlyBetter: boolean;
+}
+
+export interface TwinTable {
+  lines: TwinLine[];
+  minTrades: number;
+  note: string;
+}

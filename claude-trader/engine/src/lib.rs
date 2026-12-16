@@ -54,6 +54,7 @@ pub mod meta;
 pub mod market_mode;
 pub mod recheck;
 pub mod allocator;
+pub mod twins;
 pub mod curriculum;
 pub mod resource;
 

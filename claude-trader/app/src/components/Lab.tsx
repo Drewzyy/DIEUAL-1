@@ -1,8 +1,9 @@
 // Strategy Lab (SPEC 6d): replay the recorded feed through every lane, and the live paper leaderboard of all lanes.
 // Paper only. Nothing on this screen can place a trade: the buttons only start or stop a replay and switch paper lanes on or off.
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { api } from "../source";
-import type { Board, LabLane, LabView, LaneLive } from "../types";
+import type { Board, LabLane, LabView, LaneLive, TwinTable } from "../types";
+import { ALL_LANES, lanesOf, rangeText, rowsOf, signed, verdictText } from "../twinsText";
 import type { EngineState } from "../useEngine";
 import { InsightsSettings } from "./Insights";
 
@@ -150,6 +151,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           <p className="lab-note">{lab.limits || UPPER_BOUND}</p>
         </>
       )}
+      <TwinsBox engine={engine} />
       <SignalCardBox lab={lab} />
       <ExitCompareBox lab={lab} engine={engine} send={send} days={days} />
       <InsightsSettings engine={engine} send={send} days={days} />
@@ -172,6 +174,55 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           <BoardRows rows={live.lanes.map((l) => ({ key: l.lane, name: l.name, b: l.board, extra: laneTag(l) }))} />
         </>
       )}
+    </div>
+  );
+}
+
+/** "Same trade, different strategies": every paper trade was also followed with other exits on the same entry (paper only). */
+function TwinsBox({ engine }: { engine: EngineState }) {
+  const [t, setT] = useState<TwinTable | null>(null);
+  const [err, setErr] = useState("");
+  const names = new Map((engine.lanes?.lanes ?? []).map((l) => [l.lane, l.name]));
+  useEffect(() => {
+    let off = false;
+    const load = () => api.twinsTable().then((x) => { if (!off) { setT(x); setErr(""); } }).catch((e) => { if (!off) setErr(String(e instanceof Error ? e.message : e)); });
+    load();
+    const id = window.setInterval(() => { if (!document.hidden) load(); }, 60_000);
+    return () => { off = true; window.clearInterval(id); };
+  }, []);
+  const lines = t?.lines ?? [];
+  const lanes = lanesOf(lines);
+  return (
+    <div data-testid="twins-box">
+      <h4>Same trade, different strategies</h4>
+      <p className="acc-blurb">{t?.note || "Every paper trade is also followed with other exits on the same coin and entry price. What-if numbers only: they never touch your balance."}</p>
+      {err && <p className="lab-err">{err}</p>}
+      {lanes.length === 0 && !err && <div className="empty">No results yet. They appear as paper trades close, with the take-every-trade switch on.</div>}
+      {lanes.map((lane) => {
+        const rows = rowsOf(lines, lane);
+        return (
+          <div key={lane}>
+            <h5>{lane === ALL_LANES ? "All lanes together" : names.get(lane) ?? lane}</h5>
+            <div className="lab-table" role="table">
+              <div className="lab-row lab-head" role="row" style={{ gridTemplateColumns: "minmax(200px, 2fr) repeat(5, minmax(70px, 1fr)) minmax(160px, 1.6fr)" }}>
+                <span>Exit</span><span>Trades</span><span>Win rate</span><span>Average (SOL)</span><span>Average return</span><span>Cut short</span><span>95% range of the average</span>
+              </div>
+              {rows.map((r) => (
+                <div className="lab-row" role="row" key={r.variant} style={{ gridTemplateColumns: "minmax(200px, 2fr) repeat(5, minmax(70px, 1fr)) minmax(160px, 1.6fr)", fontWeight: r.best ? 700 : undefined }} data-best={r.best ? "true" : undefined}>
+                  <span>{r.label}{r.best && <span className="chip picked lab-tag">best</span>}</span>
+                  <span>{r.trades}</span>
+                  <span>{r.winRatePct.toFixed(0)}%</span>
+                  <span className={r.avgPnlSol >= 0 ? "lab-pos" : "lab-neg"}>{signed(r.avgPnlSol, 4)}</span>
+                  <span className={r.meanRetPct >= 0 ? "lab-pos" : "lab-neg"}>{signed(r.meanRetPct)}%</span>
+                  <span>{r.cutShort}</span>
+                  <span>{rangeText(r)}</span>
+                </div>
+              ))}
+            </div>
+            <p className="lab-note">{verdictText(rows)}</p>
+          </div>
+        );
+      })}
     </div>
   );
 }

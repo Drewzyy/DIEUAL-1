@@ -89,6 +89,8 @@ pub struct Trader {
     /// "Closing for an update": not persisted, not the kill switch. No new entries, open positions are sold by the
     /// normal exit path, and a restart (or `cancel_update_close`) clears it.
     updating: std::sync::atomic::AtomicBool,
+    /// Exit twins of the open paper positions (position id -> twins). In memory only; written to SQLite when the position closes.
+    twins: Mutex<HashMap<i64, crate::twins::TwinSet>>,
     /// Paper "take every trade" mode (see `risk::paper_unlimited`). Always false in live mode.
     unlimited: std::sync::atomic::AtomicBool,
     /// Lane on/off switches the user set (kv `lanes.switch`) and lanes the auto-pause stopped (kv `lane.paused:<style>`).
@@ -259,6 +261,7 @@ impl Trader {
             killed: std::sync::atomic::AtomicBool::new(killed),
             updating: std::sync::atomic::AtomicBool::new(false),
             unlimited: std::sync::atomic::AtomicBool::new(unl),
+            twins: Mutex::new(HashMap::new()),
             switches: Mutex::new(switches),
             paused: Mutex::new(paused),
             testing: Mutex::new(HashMap::new()),
@@ -1130,6 +1133,11 @@ impl Trader {
                 }
                 lane.live.lock().unwrap().insert(pos.id, pos.clone());
                 lane.risk.lock().unwrap().set_last_slippage(f.slippage_pct);
+                // exit twins: the same entry followed with other exits (paper "take every trade" mode only; test lanes are left out)
+                if self.paper_unlimited() && !crate::learning::is_shadow(style) {
+                    let set = crate::twins::TwinSet::new(&pos, &self.lane_cfg(style));
+                    self.twins.lock().unwrap().insert(pos.id, set);
+                }
                 self.hub.log(format!(
                     "TRADE[{style}] FILL BUY {} mint={} spent={} SOL tokens={:.2} avgPrice={} slippage={:.2}% delay={}ms fees={} SOL (pump.fun {} + PumpPortal {} + tx {} + priority {})",
                     p.symbol, p.mint, pf(size), f.tokens, pp(f.entry_price), f.slippage_pct, f.delay_ms, pf(f.fees.total()), pf(f.fees.pump_fun), pf(f.fees.pump_portal), pf(f.fees.tx), pf(f.fees.priority)
@@ -1278,6 +1286,10 @@ impl Trader {
             } else {
                 None
             };
+            // exit twins: pure arithmetic on the price and trades this loop already has (at most once a second inside)
+            if let Some(set) = self.twins.lock().unwrap().get_mut(&id) {
+                set.tick(now, curve.as_ref(), trades, ok_since, migrated, &self.fees);
+            }
             let key_before = pos.persisted_key();
             let action = exits::evaluate_r(&mut pos, &market, &lane_cfg, reserve);
             // narrative lanes: the runner of the meta fell from its peak, the meta is dying (SPEC 6e)
@@ -1484,6 +1496,29 @@ impl Trader {
         if filled { Some(closed) } else { None }
     }
 
+    /// The real position closed: sell the twins that are still open at the current price, store all of them in one transaction, and
+    /// now and then turn the numbers into a learning note (advice only).
+    fn twins_finish(&self, pos: &Position, exit_ms: i64) {
+        let Some(set) = self.twins.lock().unwrap().remove(&pos.id) else { return };
+        let curve = self.current_curve(&pos.mint);
+        let rows = set.finish(exit_ms, curve.as_ref(), &self.fees);
+        self.db.insert_twin_rows(&rows);
+        // every 100 stored sets, read the table and tell the learning notes which exit is best per lane (the note says "advice only")
+        let n = self.db.kv_get("twins.sets").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
+        self.db.kv_set("twins.sets", &n.to_string());
+        if n % 100 == 0 {
+            for (lane, text) in crate::twins::lessons(&crate::twins::table(&self.db, exit_ms)) {
+                self.learner.add_note(exit_ms, "exit-twins", &text, "", "");
+                crate::vault::situation(&self.db, exit_ms, "exit-twins", &format!("Best exit for {lane}"), &text, "");
+            }
+        }
+    }
+
+    /// The "Same trade, different exits" table for the Strategy Lab.
+    pub fn twins_table(&self) -> crate::twins::TwinTable {
+        crate::twins::table(&self.db, now_ms())
+    }
+
     fn finalize_close(&self, lane: &Arc<Lane>, pos: Position) {
         let exit_ms = pos.exit_ms.unwrap_or_else(now_ms);
         let mut line = TradeLine::from_position(&pos);
@@ -1510,6 +1545,7 @@ impl Trader {
                 rc.pop_back();
             }
         }
+        self.twins_finish(&pos, exit_ms);
         lane.live.lock().unwrap().remove(&pos.id);
         lane.reserves.lock().unwrap().remove(&pos.id);
         self.release_feed(&pos.mint);
@@ -2478,6 +2514,35 @@ mod tests {
             lane.live.lock().unwrap().insert(p.id, p);
         }
         assert_eq!(t.try_enter("proof-momentum", &pick()).await.unwrap_err(), "PAPER_OPEN_CAP");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn every_paper_entry_gets_exit_twins_that_are_stored_once_when_it_closes_and_never_count_as_trades() {
+        let dir = std::env::temp_dir().join(format!("ct-twins-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(unlimited_cfg(crate::config::Mode::Paper), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        let a = t.try_enter("proof-momentum", &pick()).await.unwrap();
+        let b = t.try_enter("quick-scalp", &pick()).await.unwrap();
+        assert_eq!(t.twins.lock().unwrap().len(), 2, "one set of twins per real position");
+        assert!(db.twin_rows_since(0).is_empty(), "nothing is written while the position is open");
+        let lane = t.lane("proof-momentum").unwrap();
+        t.do_sell(&lane, a, ExitAction::all("test")).await;
+        assert_eq!(t.twins.lock().unwrap().len(), 1);
+        let rows = db.twin_rows_since(0);
+        assert_eq!(rows.len(), 5, "own, 25% trail, ladder, half at 2x, time exit");
+        assert!(rows.iter().all(|r| r.pos_id == a && r.lane == "proof-momentum"));
+        assert_eq!(db.load_closed("proof-momentum", false).len(), 1, "twins are not trades");
+        assert!(t.twins_table().lines.iter().any(|l| l.lane == "proof-momentum" && l.variant == "ladder"));
+        let _ = b;
+        // switched off: no new twins; live mode never has any
+        t.set_paper_unlimited(false, "test");
+        let mut sim2 = Sim::new("MINT2");
+        seed_mint(&t, &mut sim2, "MINT2");
+        t.try_enter("grad-confirm", &pick_of("MINT2")).await.unwrap();
+        assert_eq!(t.twins.lock().unwrap().len(), 1, "no twins while the paper switch is off");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

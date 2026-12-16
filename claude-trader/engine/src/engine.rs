@@ -473,6 +473,8 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             }
             // daily loss limit switch: `set-daily-loss:on|off|off-confirmed`, `daily-loss` reads it
             "daily-loss" => serde_json::json!({"enabled": tr.lane("momentum").map(|l| l.risk.lock().unwrap().daily_loss_enabled()).unwrap_or(true), "mode": if tr.cfg.mode == crate::config::Mode::Live { "live" } else { "paper" }}).to_string(),
+            // Strategy Lab: the "Same trade, different exits" table
+            "twins-table" => serde_json::to_string(&tr.twins_table()).unwrap_or_default(),
             // paper "take every trade" switch: `set-paper-max-learning:on|off`, `paper-max-learning` reads it
             "paper-max-learning" => serde_json::json!({"enabled": tr.paper_unlimited(), "mode": if tr.cfg.mode == crate::config::Mode::Live { "live" } else { "paper" }}).to_string(),
             c if c.starts_with("set-paper-max-learning:") => match &c["set-paper-max-learning:".len()..] {
