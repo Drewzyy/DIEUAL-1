@@ -4,3 +4,6 @@
 pub mod calendar;
 pub mod indicators;
 pub mod ledger;
+pub mod lanes;
+pub mod news;
+pub mod scanner;
