@@ -47,6 +47,45 @@ pub struct Settings {
     pub news_stream: bool,
     /// Run the exit comparison (the same entry with several exit rules).
     pub twins: bool,
+    /// Pattern memory: stored history and the pattern vote.
+    pub memory: PatternSettings,
+    /// Time Travel: replay past days after hours.
+    pub time_travel: TimeTravelSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PatternSettings {
+    /// Load history and keep the scenario store up to date (runs in the background when the market is closed).
+    pub enabled: bool,
+    /// How many years of one minute history to keep (older days are deleted).
+    pub retention_years: u32,
+    /// How many similar past days the matcher averages.
+    pub k: usize,
+    /// Let each stock lane consult the vote. It still changes nothing until the walk forward check passes.
+    pub vote: bool,
+}
+
+impl Default for PatternSettings {
+    fn default() -> Self {
+        PatternSettings { enabled: true, retention_years: 10, k: 50, vote: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TimeTravelSettings {
+    pub enabled: bool,
+    /// Replay speed as a multiple of real time (the cap).
+    pub speed: f64,
+    /// Pause while the laptop runs on battery.
+    pub pause_on_battery: bool,
+}
+
+impl Default for TimeTravelSettings {
+    fn default() -> Self {
+        TimeTravelSettings { enabled: true, speed: 60.0, pause_on_battery: true }
+    }
 }
 
 impl Default for Settings {
@@ -74,6 +113,8 @@ impl Default for Settings {
             finnhub_enabled: true,
             news_stream: false,
             twins: true,
+            memory: PatternSettings::default(),
+            time_travel: TimeTravelSettings::default(),
         }
     }
 }

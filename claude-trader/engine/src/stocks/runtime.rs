@@ -70,6 +70,9 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     chk((1..=30).contains(&s.flatten_minutes_before_close), "Flatten between 1 and 30 minutes before the close.")?;
     chk(s.fees.sec_per_million >= 0.0 && s.fees.sec_per_million < 100.0 && s.fees.taf_per_share >= 0.0 && s.fees.taf_per_share < 0.01 && s.fees.taf_cap >= 0.0, "The fee numbers are out of range.")?;
     chk(s.slip.core_etf_bps >= 0.0 && s.slip.other_bps < 200.0 && s.slip.participation > 0.0 && s.slip.participation <= 1.0 && s.slip.stale_secs >= 5, "The fill realism numbers are out of range.")?;
+    chk((1.0..=600.0).contains(&s.time_travel.speed), "Time Travel speed must be between 1 and 600 times real time.")?;
+    chk((1..=15).contains(&s.memory.retention_years), "Pattern memory keeps between 1 and 15 years of history.")?;
+    chk((10..=200).contains(&s.memory.k), "The number of similar days must be between 10 and 200.")?;
     Ok(())
 }
 

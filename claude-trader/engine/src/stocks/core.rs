@@ -8,6 +8,7 @@ use super::lanes::{self, NewsInfo, Signal, Snap, LANES};
 use super::ledger::{self, close_trade, AccountKind, Cash, ClosedTrade, ExitReason, Fill, Position, Quote};
 use super::news::{self, Scored, OUTCOME_MINUTES};
 use super::alpaca::NewsItem;
+use super::matcher::Vote;
 use super::scanner;
 use super::settings::{self, Settings, REVIEW_TARGET};
 use super::view::*;
@@ -101,6 +102,11 @@ pub struct Core {
     next_id: i64,
     cash_saved_ms: i64,
     pub notes: Vec<String>,
+    /// The pattern memory's latest vote per symbol, and whether votes change trades (only after the walk forward check passed).
+    votes: BTreeMap<String, Vote>,
+    vote_active: bool,
+    log_closed: bool,
+    closed_log: Vec<(ClosedTrade, String)>,
 }
 
 fn fnum(x: f64) -> f64 {
@@ -111,7 +117,7 @@ impl Core {
     pub fn new(settings: Settings, db: Option<Arc<Db>>, now: i64) -> Core {
         let day = calendar::to_et(now).date;
         let cash = db.as_ref().and_then(|d| d.kv_get(CASH_KEY)).and_then(|j| serde_json::from_str::<Cash>(&j).ok()).filter(|c| c.kind == settings.account).unwrap_or_else(|| Cash::new(settings.start_cash, settings.account));
-        let mut c = Core { cash, settings, cal: Calendar::default(), db, syms: BTreeMap::new(), positions: vec![], twins: vec![], twin_stats: BTreeMap::new(), acc: BTreeMap::new(), recent: VecDeque::new(), entered: HashSet::new(), swing_checked: HashSet::new(), news: VecDeque::new(), seen_news: VecDeque::new(), pending: vec![], day, day_pnl: 0.0, day_start_equity: 0.0, trades_today: 0, trades_total: 0, killed: false, next_id: 1, cash_saved_ms: 0, notes: vec![] };
+        let mut c = Core { cash, settings, cal: Calendar::default(), db, syms: BTreeMap::new(), positions: vec![], twins: vec![], twin_stats: BTreeMap::new(), acc: BTreeMap::new(), recent: VecDeque::new(), entered: HashSet::new(), swing_checked: HashSet::new(), news: VecDeque::new(), seen_news: VecDeque::new(), pending: vec![], day, day_pnl: 0.0, day_start_equity: 0.0, trades_today: 0, trades_total: 0, killed: false, next_id: 1, cash_saved_ms: 0, notes: vec![], votes: BTreeMap::new(), vote_active: false, log_closed: false, closed_log: vec![] };
         c.load_history(now);
         c.day_start_equity = c.equity();
         c
@@ -507,13 +513,23 @@ impl Core {
         let eq = self.equity();
         let mult = self.settings.focus.size_mult(&sig.symbol);
         let bp = self.cash.buying_power().min(self.symbol_room(&sig.symbol, eq));
-        let want = ledger::size_shares(eq, bp, q.ask, sig.stop, self.settings.size_pct * mult, self.settings.risk_pct * mult);
+        let mut want = ledger::size_shares(eq, bp, q.ask, sig.stop, self.settings.size_pct * mult, self.settings.risk_pct * mult);
+        // the pattern vote: always recorded with the trade, applied only when the walk forward check passed
+        let vote = self.votes.get(&sig.symbol).copied();
+        if self.vote_active {
+            if let Some(v) = vote {
+                want = (want * v.size_mult()).floor();
+                if want < 1.0 {
+                    return false;
+                }
+            }
+        }
         let recent_vol = self.syms.get(&sig.symbol).and_then(|s| s.bars.back().map(|b| b.v)).unwrap_or(0.0);
         let Some(fill) = ledger::buy_fill(&q, want, self.settings.slip.bps_for(&sig.symbol), recent_vol, &self.settings.slip, now) else { return false };
         if !self.cash.debit(fill.price * fill.shares) {
             return false;
         }
-        let features = serde_json::json!({"rvol": snap.rvol.map(fnum), "gapPct": snap.gap_pct.map(fnum), "vwapDistPct": snap.vwap.map(|v| fnum((fill.price / v - 1.0) * 100.0)), "spreadBps": fnum(snap.spread_bps), "minute": snap.minute, "news": snap.news.map(|n| fnum(n.score)), "inPlay": snap.in_play}).to_string();
+        let features = serde_json::json!({"rvol": snap.rvol.map(fnum), "gapPct": snap.gap_pct.map(fnum), "vwapDistPct": snap.vwap.map(|v| fnum((fill.price / v - 1.0) * 100.0)), "spreadBps": fnum(snap.spread_bps), "minute": snap.minute, "news": snap.news.map(|n| fnum(n.score)), "inPlay": snap.in_play, "vote": vote.map(|v| v.text()), "voteApplied": self.vote_active}).to_string();
         let mut p = Position { id: 0, lane: sig.lane.clone(), symbol: sig.symbol.clone(), shares: fill.shares, entry_ms: now, entry_px: fill.price, stop: sig.stop, target: sig.target, trail: sig.trail, high_water: fill.price, time_stop_ms: sig.time_limit_min.map(|m| now + m * 60_000), swing: sig.swing, features, last_px: q.bid };
         p.id = self.db_insert(&p, &sig.why);
         self.entered.insert((sig.lane.clone(), sig.symbol.clone()));
@@ -647,6 +663,10 @@ impl Core {
         self.trades_total += 1;
         self.db_close_row(p.id, ct.exit_px, now, ct.fees, ct.pnl, ct.ret, &ct.reason);
         self.notes.push(format!("{} sold {} {} at {:.2}: {} ({:+.2})", ct.lane, ct.shares, ct.symbol, ct.exit_px, ct.reason, ct.pnl));
+        if self.log_closed {
+            let vote = serde_json::from_str::<serde_json::Value>(&p.features).ok().and_then(|v| v["vote"].as_str().map(|x| x.to_string())).unwrap_or_default();
+            self.closed_log.push((ct.clone(), vote));
+        }
         self.recent.push_front(ct);
         self.recent.truncate(30);
         self.persist_cash(now, true);
@@ -881,6 +901,38 @@ impl Core {
             twins,
             recent: self.recent.iter().take(15).cloned().collect(),
         }
+    }
+
+    // ------------------------------------------------------------------ pattern memory and time travel hooks
+
+    pub fn set_vote(&mut self, sym: &str, v: Vote) {
+        self.votes.insert(sym.to_string(), v);
+    }
+
+    pub fn set_vote_active(&mut self, on: bool) {
+        self.vote_active = on;
+    }
+
+    /// Keep every closed trade (with its recorded vote) until `take_closed` is called. Off by default.
+    pub fn enable_closed_log(&mut self) {
+        self.log_closed = true;
+    }
+
+    pub fn take_closed(&mut self) -> Vec<(ClosedTrade, String)> {
+        std::mem::take(&mut self.closed_log)
+    }
+
+    /// Today's regular session one minute bars of a symbol so far.
+    pub fn day_bars(&self, sym: &str) -> Vec<Bar> {
+        self.syms.get(sym).map(|s| s.bars.iter().copied().collect()).unwrap_or_default()
+    }
+
+    pub fn daily_of(&self, sym: &str) -> Vec<Bar> {
+        self.syms.get(sym).map(|s| s.daily.clone()).unwrap_or_default()
+    }
+
+    pub fn rvol_now(&self, sym: &str, now: i64) -> Option<f64> {
+        self.syms.get(sym).and_then(|s| Self::rvol_of(s, self.minutes_into_session(now)))
     }
 
     pub fn take_notes(&mut self) -> Vec<String> {

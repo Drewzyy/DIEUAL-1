@@ -24,3 +24,6 @@ pub mod features;
 pub mod store;
 pub mod matcher;
 pub mod validate;
+pub mod replay;
+#[cfg(test)]
+pub mod db_free;
