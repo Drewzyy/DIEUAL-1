@@ -241,6 +241,8 @@ export function demoExtension(mode: string | null): EngineEvent {
 export function demoEvents(): EngineEvent[] {
   const ev: EngineEvent[] = [demoExtension(typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("ext") : null)];
   ev.push(demoStocks());
+  // made up SOL balance and price so the top bar can show a combined total
+  ev.push({ type: "stats", ts: NOW, balanceSol: 10, bankrollSol: 10, solUsd: 150, replay: false, lanes: [] } as EngineEvent);
   const coins: [string, string, string, string, string][] = [
     ["MOONCAT", "Moon Cat", "https://example.org/mooncat", "https://x.com/mooncat", "https://t.me/mooncat"],
     ["PEPEX", "Pepe X", "", "https://x.com/pepex", ""],

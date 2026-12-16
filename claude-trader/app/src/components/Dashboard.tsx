@@ -126,7 +126,7 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
   const offeredIds = new Set(offered.map((e) => e.id));
   const hidden = hiddenItems(layout).filter((e) => !offeredIds.has(e.id));
   const isDefault = sameLayout(layout, defaultLayout());
-  const rearranged = !editing && stocksOn && !clock.open && takeOver && shown.some((e, i, a) => marketOf(e.id) !== "stocks" && a.slice(0, i).some((x) => marketOf(x.id) === "stocks"));
+  const rearranged = !editing && stocksOn && !clock.open && takeOver && shown.map((e) => e.id).join() !== layout.items.filter((e) => !e.hidden).map((e) => e.id).join();
 
   const layoutRef = useRef(layout);
   layoutRef.current = layout;

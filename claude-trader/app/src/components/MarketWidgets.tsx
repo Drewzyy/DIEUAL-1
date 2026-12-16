@@ -94,7 +94,7 @@ function Candles({ p, W, H }: { p: StockPosition; W: number; H: number }) {
       {grid.map((v, i) => (
         <g key={i}><line x1={L} x2={W - R} y1={y(v)} y2={y(v)} className="grid" /><text x={W - R + 6} y={y(v) + 3} className="tick">{fmtPrice(v, 4)}</text></g>
       ))}
-      {ticks.map((i, k) => <text key={k} x={Math.min(W - R - 16, Math.max(L + 16, x(i)))} y={H - 6} className="tick" textAnchor="middle">{hm(cs[i].t)} ET</text>)}
+      {ticks.map((i, k) => <text key={k} x={Math.min(W - R - 40, Math.max(L + 40, x(i)))} y={H - 6} className="tick" textAnchor="middle">{hm(cs[i].t)} ET</text>)}
       <g clipPath={`url(#sc-${p.id})`}>
         {cs.map((c, i) => {
           const b = bodyRect(y(c.o), y(c.c));
