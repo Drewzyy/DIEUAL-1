@@ -25,6 +25,25 @@ impl PipeOr for String {
     }
 }
 
+/// A few words for a pause reason, so a graph node never overflows.
+fn short_reason(r: &str) -> &'static str {
+    if r.contains("battery") {
+        "on battery"
+    } else if r.contains("open") {
+        "market open"
+    } else if r.contains("kill") {
+        "kill switch"
+    } else if r.contains("busy") {
+        "app busy"
+    } else if r.contains("Stocks") {
+        "Stocks is off"
+    } else if r.contains("stored") {
+        "no history yet"
+    } else {
+        "market closing"
+    }
+}
+
 const WEEK_MS: i64 = 7 * 86_400_000;
 
 /// What the replay thread needs to know about the app, read fresh every second.
@@ -75,6 +94,12 @@ pub struct Memory {
     live: Mutex<BTreeMap<String, LiveRead>>,
     /// History loading or the weekly check is running: the replay waits.
     heavy: AtomicBool,
+    warming: AtomicBool,
+    /// Today's context bars (sector funds and the fear gauge proxy), read once a day.
+    ctx_cache: Mutex<Option<(calendar::Date, Vec<Vec<super::indicators::Bar>>, Vec<super::indicators::Bar>)>>,
+    /// Days that could not be set up for replay (not enough bars): never picked again this run.
+    bad_days: Mutex<HashSet<i32>>,
+    db: Mutex<Option<Arc<crate::db::Db>>>,
     stop: AtomicBool,
     battery: Mutex<(i64, Option<bool>)>,
     view_cache: Mutex<(i64, String)>,
@@ -93,7 +118,12 @@ impl Memory {
             mean_gain: v["meanGain"].as_f64().unwrap_or(0.0),
             ts: v["ts"].as_i64().unwrap_or(0),
         });
-        Memory { store, indexes: Mutex::new(BTreeMap::new()), dirty: AtomicBool::new(true), progress: Default::default(), verdict: Mutex::new(verdict), tt: Mutex::new(TtState::default()), live: Mutex::new(BTreeMap::new()), heavy: AtomicBool::new(false), stop: AtomicBool::new(false), battery: Mutex::new((0, None)), view_cache: Mutex::new((0, String::new())), want_check: AtomicBool::new(false), want_load: AtomicBool::new(false) }
+        Memory { store, indexes: Mutex::new(BTreeMap::new()), dirty: AtomicBool::new(true), progress: Default::default(), verdict: Mutex::new(verdict), tt: Mutex::new(TtState::default()), live: Mutex::new(BTreeMap::new()), heavy: AtomicBool::new(false), warming: AtomicBool::new(false), ctx_cache: Mutex::new(None), bad_days: Mutex::new(HashSet::new()), db: Mutex::new(None), stop: AtomicBool::new(false), battery: Mutex::new((0, None)), view_cache: Mutex::new((0, String::new())), want_check: AtomicBool::new(false), want_load: AtomicBool::new(false) }
+    }
+
+    /// The main database, used only to write a learning note now and then (never trades).
+    pub fn set_db(&self, db: Arc<crate::db::Db>) {
+        *self.db.lock().unwrap() = Some(db);
     }
 
     pub fn store(&self) -> Option<Arc<MemStore>> {
@@ -102,6 +132,30 @@ impl Memory {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The indexes are missing or stale and could be built now.
+    pub fn needs_warm(&self) -> bool {
+        if self.store.is_none() {
+            return false;
+        }
+        let stale = self.dirty.load(Ordering::SeqCst) || self.indexes.lock().unwrap().is_empty();
+        stale && !self.warming.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn warm(&self, syms: &[String], years: u32) {
+        for s in syms {
+            let _ = self.index(s, years);
+        }
+        self.warming.store(false, Ordering::SeqCst);
+    }
+
+    /// The index if it is already built and current. Never builds (the live loop must not stall).
+    fn index_ready(&self, sym: &str) -> Option<Arc<Index>> {
+        if self.dirty.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.indexes.lock().unwrap().get(sym).cloned()
     }
 
     pub fn is_heavy(&self) -> bool {
@@ -153,12 +207,31 @@ impl Memory {
         if !settings.memory.enabled || !settings.enabled {
             return;
         }
-        let Some(open) = core.lock().unwrap().cal.open_ms(now) else { return };
+        let (open, regular) = {
+            let c = core.lock().unwrap();
+            (c.cal.open_ms(now), c.cal.is_regular(now))
+        };
+        let (Some(open), true) = (open, regular) else { return };
+        // cheap test first: is any symbol at the end of a 5 minute slot with a fresh bar?
+        let fresh: Vec<String> = {
+            let c = core.lock().unwrap();
+            syms.iter().filter(|s| c.day_bars(s).last().map(|b| (b.t - open) / 60_000 % 5 == 4 && now - b.t <= 150_000 && now - b.t >= 0).unwrap_or(false)).cloned().collect()
+        };
+        if fresh.is_empty() {
+            return;
+        }
         let date = calendar::to_et(now).date;
         let day = calendar::days_from_civil(date.0, date.1, date.2) as i32;
-        let sectors: Vec<Vec<super::indicators::Bar>> = SECTORS.iter().map(|x| store.get_daily(x)).collect();
+        let (sectors, vix) = {
+            let mut cache = self.ctx_cache.lock().unwrap();
+            if cache.as_ref().map(|c| c.0) != Some(date) {
+                *cache = Some((date, SECTORS.iter().map(|x| store.get_daily(x)).collect(), store.get_daily(VIX_PROXY)));
+            }
+            let c = cache.as_ref().unwrap();
+            (c.1.clone(), c.2.clone())
+        };
         let sec_refs: Vec<&[super::indicators::Bar]> = sectors.iter().map(|v| v.as_slice()).collect();
-        let vix = store.get_daily(VIX_PROXY);
+        let syms = fresh;
         for sym in syms {
             let (bars, rvol) = {
                 let c = core.lock().unwrap();
@@ -171,7 +244,7 @@ impl Memory {
             let daily = store.get_daily(&sym);
             let ctx: DayContext = features::context_for(date, &daily, &sec_refs, if vix.is_empty() { None } else { Some(&vix) }, vec![]);
             let Some(f) = features::slot_features(&bars, open, &ctx, rvol) else { continue };
-            let Some(idx) = self.index(&sym, settings.memory.retention_years) else { continue };
+            let Some(idx) = self.index_ready(&sym) else { continue };
             let slot = ((last.t - open) / 300_000) as u8;
             if let Some(m) = idx.query(&f, slot, day, matcher::PURGE_DAYS, settings.memory.k) {
                 let v = matcher::vote_of(&m);
@@ -194,9 +267,11 @@ impl Memory {
 
     // ------------------------------------------------------------------ the weekly check
 
+    /// Weekly once a real result exists. While the history is too short to test at all, try again every 6 hours (and after each load).
     pub fn needs_validation(&self, now: i64) -> bool {
         match self.verdict.lock().unwrap().as_ref() {
             None => true,
+            Some(v) if v.test_days < validate::MIN_TEST_DAYS => now - v.ts >= 6 * 3_600_000,
             Some(v) => now - v.ts >= WEEK_MS,
         }
     }
@@ -282,7 +357,14 @@ impl Memory {
         if run.is_none() {
             let syms: Vec<String> = env.settings.focus.symbols.iter().map(|s| s.to_ascii_uppercase()).collect();
             let Some(first) = syms.first() else { return 5000 };
-            let have: HashSet<i32> = store.bar_days(first).into_iter().collect();
+            // only days that every focus symbol has, and not days that already failed to set up
+            let mut have: HashSet<i32> = store.bar_days(first).into_iter().collect();
+            for other in syms.iter().skip(1) {
+                let o: HashSet<i32> = store.bar_days(other).into_iter().collect();
+                have.retain(|d| o.contains(d));
+            }
+            let bad = self.bad_days.lock().unwrap().clone();
+            have.retain(|d| !bad.contains(d));
             let cands = replay::candidates(&store.get_daily(first), &have);
             let rd = store.replay_days();
             let done: HashSet<i32> = rd.iter().map(|d| d.0).collect();
@@ -305,8 +387,8 @@ impl Memory {
                     *run = Some(r);
                 }
                 None => {
-                    // not enough bars that day: remember it as replayed with no trades so it is not picked again at once
-                    store.add_replay_day(day, now, regime, 0, 0, 0.0, tts.speed);
+                    // not enough bars that day: skip it for this run, and write nothing into the replay ledger
+                    self.bad_days.lock().unwrap().insert(day);
                     return 200;
                 }
             }
@@ -328,14 +410,25 @@ impl Memory {
                 t.trades_day = res.trades.len() as u32;
                 t.pct = 100;
             }
-            self.mark_validation_data_changed();
+            let rd = store.replay_days();
+            if rd.len() % 25 == 0 {
+                self.write_replay_note(&store, rd.len());
+            }
             return 500;
         }
         // one replay minute takes 60 / speed real seconds
         (60_000.0 / tts.speed.clamp(1.0, 600.0)) as u64
     }
 
-    fn mark_validation_data_changed(&self) {}
+    /// Every 25 replayed days: one learning note (tagged replay) with the lanes and kinds of day, so the stock learning log shows it.
+    fn write_replay_note(&self, store: &MemStore, days: usize) {
+        let Some(db) = self.db.lock().unwrap().clone() else { return };
+        let lanes: Vec<String> = store.lane_stats("replay").into_iter().take(4).map(|(l, n, w, p)| format!("{l}: {n} trades, {:.0}% won, {p:+.2} replay dollars", if n > 0 { w as f64 * 100.0 / n as f64 } else { 0.0 })).collect();
+        let text = format!("Time Travel (replay, not real paper trades) after {days} replayed days. Best lanes in replay: {}.", lanes.join("; "));
+        db.with_conn(|c| {
+            let _ = c.execute("INSERT INTO learning_notes(ts,kind,text,source_url,mint) VALUES(?,?,?,?,?)", rusqlite::params![crate::rpc::now_ms(), "stocks-replay", text, "", ""]);
+        });
+    }
 
     /// The replay thread: low priority, one minute per call of `tt_step`. Start it once.
     pub fn start_time_travel(self: &Arc<Self>, env: Arc<dyn Fn() -> Env + Send + Sync>) {
@@ -368,21 +461,21 @@ impl Memory {
         let active = self.vote_active(s);
         let ready = !self.indexes.lock().unwrap().is_empty() || self.store.as_ref().map(|st| !st.scen_days(s.focus.symbols.first().map(|x| x.as_str()).unwrap_or("SPY")).is_empty()).unwrap_or(false);
         let pattern_line = if !s.memory.enabled {
-            "Pattern memory is off".to_string()
+            "Memory is off".to_string()
         } else if !ready {
-            self.progress.lock().unwrap().message.clone().chars().take(60).collect::<String>().trim().to_string().pipe_or("History not loaded yet")
+            "History not loaded yet".to_string()
         } else if active {
-            format!("Vote active, {live} live reads")
+            format!("Vote active, {live} reads")
         } else {
-            format!("Vote in shadow, {live} live reads")
+            format!("Vote shadow, {live} reads")
         };
         let t = self.tt_state();
         let tt_line = if !s.time_travel.enabled {
             "Time Travel is off".to_string()
         } else if t.running {
-            format!("Replaying {} at {}", t.date.clone().unwrap_or_default(), t.clock)
+            format!("Replaying {} {}", t.date.clone().unwrap_or_default(), t.clock)
         } else {
-            format!("Waiting: {}", t.paused.clone().unwrap_or_else(|| "for the market to close".into()))
+            format!("Waiting: {}", short_reason(t.paused.as_deref().unwrap_or("")))
         };
         super::view::MemBrief { pattern_line, vote_active: active, memory_ready: ready, tt_line, tt_running: t.running }
     }
@@ -540,6 +633,11 @@ mod tests {
         assert!(m.needs_validation(1_000));
         let v = m.validate_now(&["SPY".into()], 10, 1_000);
         assert!(!v.active() && v.reason.contains("No scenarios"), "{v:?}");
+        // too little history to test at all: look again after 6 hours, not after a week
+        assert!(!m.needs_validation(1_000 + 3_600_000));
+        assert!(m.needs_validation(1_000 + 7 * 3_600_000));
+        // a real result lasts a week
+        *m.verdict.lock().unwrap() = Some(Verdict { status: "shadow".into(), reason: String::new(), test_days: 100, mean_gain: 0.0, ts: 1_000 });
         assert!(!m.needs_validation(1_000 + 6 * 86_400_000));
         assert!(m.needs_validation(1_000 + 8 * 86_400_000));
         *m.verdict.lock().unwrap() = Some(Verdict { status: "active".into(), reason: String::new(), test_days: 100, mean_gain: 0.1, ts: 1_000 });

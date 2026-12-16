@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, isTauri } from "../source";
 import type { EngineState } from "../useEngine";
+import { useVisible } from "../useVisible";
 import type { MemView } from "../memoryTypes";
 import { barWidths, coverageText, liveLine, loaderLine, move, pct, storageNote, ttLine, usd, verdictLine, voteText } from "../memoryText";
 
@@ -10,8 +11,9 @@ const wrap = { overflowWrap: "anywhere" as const, minWidth: 0 };
 /** Poll the engine for the pattern memory view while the widget is on screen. */
 function useMemView(): MemView | null {
   const [v, setV] = useState<MemView | null>(null);
+  const visible = useVisible();
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || !visible) return;
     let dead = false;
     const load = () => {
       api.learning("stocks-memory-view").then((t) => { if (!dead) { try { setV(JSON.parse(t) as MemView); } catch { /* not json: keep the last view */ } } }).catch(() => {});
@@ -19,7 +21,7 @@ function useMemView(): MemView | null {
     load();
     const id = setInterval(load, 4000);
     return () => { dead = true; clearInterval(id); };
-  }, []);
+  }, [visible]);
   return v;
 }
 
@@ -49,7 +51,7 @@ export function TimeTravelCard({ engine }: { engine: EngineState }) {
           <span className="hint">{t.pct}%</span>
         </div>
       )}
-      <div className="s-help" style={wrap}>This replay: {t.tradesDay} trades, {usd(t.pnlDay)}. Nothing here touches your real paper balance, the top bar or the 100 trade review.</div>
+      <div className="s-help" style={wrap}>This replay: {t.tradesDay} trades, {usd(t.pnlDay)}. Nothing here touches your real paper balance, the top bar or the 100 trade review. The multi-day swing lane is not replayed, and the pattern vote is only recorded in replay, never applied.</div>
       {tot && (
         <>
           <div className="s-help" style={wrap}><b>All replays so far:</b> {tot.days} days, {tot.trades} trades, {pct(tot.winRate)} won, <span className={cls(tot.pnl)}>{usd(tot.pnl)}</span> replay dollars.</div>

@@ -91,6 +91,7 @@ impl StocksEngine {
         core.set_killed(db.killed_at().is_some());
         core.enable_closed_log();
         let mem = Arc::new(super::memory::Memory::new(Some(memory_file.unwrap_or(":memory:"))));
+        mem.set_db(db.clone());
         Arc::new(StocksEngine { core: Mutex::new(core), db, hub, secrets, http, reload: Notify::new(), run: Mutex::new(RunState::default()), mem })
     }
 
@@ -366,6 +367,16 @@ impl StocksEngine {
             if !s.enabled || !s.memory.enabled || self.mem.store().is_none() {
                 continue;
             }
+            // build the in memory indexes off the data connection's loop, so the first live question never stalls it
+            if self.mem.needs_warm() {
+                let me = self.clone();
+                let syms = s.focus.symbols.iter().map(|x| x.to_ascii_uppercase()).collect::<Vec<_>>();
+                let years = s.memory.retention_years;
+                let _ = std::thread::Builder::new().name("pattern-index".into()).spawn(move || {
+                    super::replay::lower_priority();
+                    me.mem.warm(&syms, years);
+                });
+            }
             // history loading is light on the processor but follows the same pauses as Time Travel (market, battery, kill switch)
             let gate = super::replay::Gate { enabled: true, stocks_on: true, killed: env.killed, on_battery: super::replay::on_battery(), pause_on_battery: s.time_travel.pause_on_battery, busy: env.busy };
             if super::replay::should_run(&gate, &env.cal, now).is_err() {
@@ -394,11 +405,13 @@ impl StocksEngine {
                 let me = self.clone();
                 let syms = s.focus.symbols.iter().map(|x| x.to_ascii_uppercase()).collect::<Vec<_>>();
                 let years = s.memory.retention_years;
-                let v = tokio::task::spawn_blocking(move || {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                // its own thread, so the lower priority never sticks to a pooled worker
+                let _ = std::thread::Builder::new().name("pattern-check".into()).spawn(move || {
                     super::replay::lower_priority();
-                    me.mem.validate_now(&syms, years, now_ms())
-                })
-                .await;
+                    let _ = tx.send(me.mem.validate_now(&syms, years, now_ms()));
+                });
+                let v = rx.await;
                 if let Ok(v) = v {
                     self.log(format!("pattern vote check: {} ({})", v.status, v.reason));
                     self.db.with_conn(|c| {

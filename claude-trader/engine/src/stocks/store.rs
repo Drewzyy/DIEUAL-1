@@ -139,6 +139,10 @@ impl MemStore {
         self.with(|c| c.query_row("SELECT blob FROM bars WHERE sym=? AND day=? AND kind='m1'", params![sym, day], |r| r.get::<_, Vec<u8>>(0)).ok()).map(|b| decode_bars(&b))
     }
 
+    pub fn bar_feed(&self, sym: &str, day: i32) -> Option<String> {
+        self.with(|c| c.query_row("SELECT feed FROM bars WHERE sym=? AND day=? AND kind='m1'", params![sym, day], |r| r.get::<_, Option<String>>(0)).ok().flatten())
+    }
+
     pub fn bar_days(&self, sym: &str) -> Vec<i32> {
         self.with(|c| {
             let mut st = c.prepare("SELECT day FROM bars WHERE sym=? AND kind='m1' ORDER BY day").unwrap();

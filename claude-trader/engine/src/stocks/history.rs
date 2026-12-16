@@ -93,7 +93,15 @@ async fn fetch(src: &dyn BarSource, store: &MemStore, sym: &str, tf: &str, start
                 store.meta_set("feed", f);
                 return Ok((b, f.to_string()));
             }
-            Err(e) => last = e,
+            // only a refusal of the plan (the answer for a feed the account may not read) moves on to the other feed;
+            // a busy server or a bad connection is returned so it is tried again later, without giving up the better feed
+            Err(e) => {
+                let refused = e.contains("did not accept") || e.contains("refused");
+                last = e;
+                if !refused {
+                    break;
+                }
+            }
         }
     }
     Err(last)
@@ -213,7 +221,7 @@ pub fn build_scenarios(store: &MemStore, plan: &Plan, progress: &SharedProgress,
                 let ctx = features::context_for(date, &daily, &sec_refs, if vix.is_empty() { None } else { Some(&vix) }, features::profile_from_days(&refs));
                 let rows = features::build_day(&bars, &ctx);
                 if !rows.is_empty() {
-                    store.put_scen(sym, *d, &store.meta_get("feed").unwrap_or_default(), &rows);
+                    store.put_scen(sym, *d, &store.bar_feed(sym, *d).unwrap_or_default(), &rows);
                     built += 1;
                 }
             }
@@ -331,6 +339,21 @@ mod tests {
         assert_eq!(store.meta_get("feed").as_deref(), Some("iex"));
         let feeds = src.feeds.lock().unwrap().clone();
         assert_eq!(feeds.iter().filter(|f| *f == "sip").count(), 1, "the refused feed is tried once, not on every request");
+    }
+
+    #[tokio::test]
+    async fn a_busy_server_does_not_switch_the_feed_for_good() {
+        struct Busy;
+        #[async_trait]
+        impl BarSource for Busy {
+            async fn bars(&self, _: &str, _: &str, _: i64, _: i64, _: &str) -> Result<Vec<Bar>, String> {
+                Err("Alpaca says too many requests. The app will slow down.".into())
+            }
+        }
+        let store = MemStore::open(":memory:").unwrap();
+        let r = run_once(&Busy, &store, &plan(), now(), &Default::default(), &|| false).await;
+        assert!(r.is_err());
+        assert_eq!(store.meta_get("feed"), None, "a 429 must not make the one exchange feed permanent");
     }
 
     #[tokio::test]

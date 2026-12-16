@@ -14,7 +14,7 @@
 - The economic event table was written from memory; every row is marked unverified.
 - Whether the vote ever beats no vote is unknown. It is shadow only until the weekly check passes; the likely result on real data is that it stays in shadow.
 - Replay P/L uses synthetic quotes made from one minute bars: good for comparing lanes, not a forecast.
-- The battery probe is untested on Windows and macOS (Linux reads /sys). Low priority applies on Linux and macOS only.
+- The battery probe is untested on Windows and macOS (Linux reads /sys). Low priority is per thread on Linux and macOS and is not applied on Windows.
 
 ### Verification (commands actually run)
 - `cargo test --workspace`, `cd app && npm run build && node --test src/*.test.ts`, `bash scripts/check-live-gate.sh`.

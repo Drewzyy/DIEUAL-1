@@ -108,20 +108,19 @@ pub fn on_battery() -> Option<bool> {
     }
 }
 
-/// Lower the scheduling priority of the calling thread so the replay never competes with the app or a game (Linux and macOS only).
+/// Lower the scheduling priority of the CALLING THREAD only, so the replay never competes with the app or a game.
+/// Linux: nice 15 on this thread. macOS: the background class for this thread. Windows: not done (said so in the docs).
 pub fn lower_priority() {
-    #[cfg(unix)]
-    // SAFETY: setpriority on the calling thread (id 0) with a niceness value; it has no memory effects.
+    #[cfg(target_os = "linux")]
+    // SAFETY: setpriority on the calling thread's own id; no memory effects.
     unsafe {
-        #[cfg(target_os = "linux")]
-        {
-            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-            libc::setpriority(libc::PRIO_PROCESS, tid, 15);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 15);
-        }
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 15);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: PRIO_DARWIN_THREAD with id 0 means the calling thread only; no memory effects.
+    unsafe {
+        libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
     }
 }
 
@@ -252,6 +251,8 @@ impl DayRun {
         let mut s = settings.clone();
         s.enabled = true;
         s.twins = false;
+        // the daily swing lane holds positions for days, which one replayed day cannot show: it is not replayed
+        s.lanes.insert("rsi2-daily".into(), false);
         let syms: Vec<String> = s.focus.symbols.iter().map(|x| x.to_ascii_uppercase()).collect();
         let mut core = Core::new(s.clone(), None, open_ms - 60_000);
         core.enable_closed_log();
@@ -496,6 +497,32 @@ mod tests {
         }
         let early_b = b.core.take_closed().len() + b.trades_so_far();
         assert_eq!(early_a, early_b);
+    }
+
+    #[test]
+    fn the_pattern_index_wiring_cannot_see_the_day_or_the_purge_gap() {
+        use crate::stocks::matcher::tests::fake_rows;
+        use crate::stocks::matcher::{Index, MAX_ROWS, PURGE_DAYS};
+        let st = seeded_store();
+        let clean_rows = fake_rows(400, true, 5);
+        let run_with = |rows: Vec<crate::stocks::features::Row>| {
+            let mut m = BTreeMap::new();
+            m.insert("SPY".to_string(), Arc::new(Index::build(rows, MAX_ROWS)));
+            let mut run = DayRun::new(&st, &settings(), D, "rally", m).unwrap();
+            while run.step() {}
+            let votes = run.votes_seen;
+            (run.result().trades.iter().map(|t| (t.lane.clone(), t.entry_ms, t.exit_ms, t.vote.clone())).collect::<Vec<_>>(), votes)
+        };
+        let (base, votes) = run_with(clean_rows.clone());
+        assert!(votes > 0, "the vote must actually have been asked");
+        // copies of every scenario with extreme outcomes, placed ON the day, inside the purge gap and after it: nothing may change
+        let mut poisoned = clean_rows.clone();
+        for r in clean_rows.iter() {
+            for off in [0, -(PURGE_DAYS - 1), 1, 5] {
+                poisoned.push(crate::stocks::features::Row { day: DAY + off, f: [30_000; 6], ..*r });
+            }
+        }
+        assert_eq!(run_with(poisoned).0, base);
     }
 
     #[test]
