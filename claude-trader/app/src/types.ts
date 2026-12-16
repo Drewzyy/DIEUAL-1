@@ -1224,6 +1224,8 @@ export interface StocksView {
   cash: number; unsettled: number; equity: number; startCash: number; unrealized: number; pnlToday: number; pnlTotal: number;
   tradesToday: number; tradesTotal: number; openCount: number; paperUnlimited: boolean; account: string; halted: boolean; killed: boolean; reviewed: number; reviewTarget: number;
   lanes: StockLane[]; positions: StockPosition[]; watch: StockWatch[]; news: StockNews[]; twins: StockTwin[]; recent: StockClosed[];
+  /** Short summary of the pattern memory and Time Travel for the agent graph. */
+  mem?: { patternLine: string; voteActive: boolean; memoryReady: boolean; ttLine: string; ttRunning: boolean };
 }
 export interface StockKeys { alpacaSaved: boolean; alpacaHint: string; finnhubSaved: boolean; finnhubHint: string; secEmail: string }
 export interface StockConnTest { ok: boolean; message: string; equity: number; buyingPower: number; marketOpen: boolean }

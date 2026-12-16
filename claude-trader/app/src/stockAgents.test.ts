@@ -9,9 +9,9 @@ const v = (o: Partial<StocksView> = {}) => ({
   lanes: [{ enabled: true, trades: 4, open: 1 }, { enabled: false, trades: 0, open: 0 }], ...o,
 }) as unknown as StocksView;
 
-test("nine stock roles, inside the stage, none on top of another", () => {
-  assert.equal(STOCK_NODES.length, 9);
-  assert.equal(new Set(STOCK_NODES.map((n) => n.id)).size, 9);
+test("eleven stock roles, inside the stage, none on top of another", () => {
+  assert.equal(STOCK_NODES.length, 11);
+  assert.equal(new Set(STOCK_NODES.map((n) => n.id)).size, 11);
   for (const a of STOCK_NODES) {
     assert.ok(a.x - 96 >= 0 && a.x + 96 <= 1000, a.id);
     for (const b of STOCK_NODES) if (a !== b && a.y === b.y) assert.ok(Math.abs(a.x - b.x) >= 192, `${a.id} ${b.id}`);

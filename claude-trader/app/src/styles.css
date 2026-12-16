@@ -175,8 +175,8 @@ h1, h2, h3, p { margin: 0; }
 
 /* graph */
 .graph-wrap { position: relative; width: 100%; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow: hidden; }
-.stage { position: absolute; left: 0; top: 0; width: 1000px; height: 880px; transform-origin: 0 0; }
-.stage svg.lines { position: absolute; inset: 0; width: 1000px; height: 880px; overflow: visible; }
+.stage { position: absolute; left: 0; top: 0; width: 1000px; height: 980px; transform-origin: 0 0; }
+.stage svg.lines { position: absolute; inset: 0; width: 1000px; height: 980px; overflow: visible; }
 .spoke { stroke: var(--line-idle); stroke-width: 1; }
 .spoke-pulse { stroke: var(--green); stroke-width: 2.4; opacity: 0; filter: drop-shadow(0 0 4px var(--glow)); animation: spokeglow 0.9s ease-out forwards; }
 @keyframes spokeglow { 0% { opacity: 0; } 15% { opacity: 1; } 100% { opacity: 0; } }

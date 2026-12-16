@@ -2,7 +2,7 @@
 // (no new engine events), and which of them just did something. Pure functions, so they can be tested.
 import type { StocksView } from "./types";
 
-export type StockNodeId = "stock-scanner" | "stock-clock" | "stock-feed" | "stock-news" | "stock-indicators" | "stock-lanes" | "stock-risk" | "stock-executor" | "stock-learning";
+export type StockNodeId = "stock-scanner" | "stock-clock" | "stock-feed" | "stock-news" | "stock-indicators" | "stock-lanes" | "stock-risk" | "stock-executor" | "stock-learning" | "stock-pattern" | "stock-timetravel";
 export type Dot = "green" | "amber" | "grey" | "red";
 
 export interface StockNodeDef { id: StockNodeId; name: string; role: string; x: number; y: number }
@@ -19,9 +19,11 @@ export const STOCK_NODES: StockNodeDef[] = [
   { id: "stock-risk", name: "Stock risk guard", role: "Checks buying power, the daily loss limit, the kill switch and the size of one symbol before any pretend trade is allowed.", x: 500, y: 790 },
   { id: "stock-executor", name: "Stock paper executor", role: "Opens and closes the pretend stock positions with a simulated spread, slippage and the small SEC and FINRA fees. It never sends an order to any broker.", x: 700, y: 790 },
   { id: "stock-learning", name: "Stock learning", role: "Counts closed trades per lane, tests each lane with a hold-out check and tracks the 100 trades you review before real money could ever unlock.", x: 900, y: 790 },
+  { id: "stock-pattern", name: "Pattern memory", role: "Keeps years of SPY and QQQ history as compact scenarios and finds the past days that look most like now. Its vote changes paper trades only after a weekly check on unseen days says it helps; until then it is shadow only.", x: 300, y: 890 },
+  { id: "stock-timetravel", name: "Time Travel", role: "After the market closes it replays past trading days through the same strategies, fees and fill rules in a separate replay ledger, favouring the kinds of day it does worst on. Replay results never count in your paper balance.", x: 700, y: 890 },
 ];
 /** Height of the whole stage with the stock cluster. */
-export const STAGE_H = 880;
+export const STAGE_H = 980;
 
 export interface StockNodeState { dot: Dot; line: string; dim: boolean }
 
@@ -35,6 +37,8 @@ export function stockNodeStates(v: StocksView | null, open: boolean, clockLabel:
     const w = mk("grey", "");
     return Object.fromEntries(STOCK_NODES.map((n) => [n.id, w])) as Record<StockNodeId, StockNodeState>;
   }
+  const m = v.mem;
+  const memNode = (dot: Dot, line: string): StockNodeState => ({ dot: off ? "grey" : dot, line: off ? "Stocks is off" : line, dim: off });
   const gappers = v.watch.filter((w) => w.gapper).length;
   const live = v.watch.filter((w) => !w.stale).length;
   const lanesOn = v.lanes.filter((l) => l.enabled).length;
@@ -48,6 +52,8 @@ export function stockNodeStates(v: StocksView | null, open: boolean, clockLabel:
     "stock-lanes": mk(lanesOn > 0 ? "green" : "grey", `${lanesOn} of ${v.lanes.length} lanes on, ${v.openCount} open`),
     "stock-risk": mk(risk[0], risk[1]),
     "stock-executor": mk(v.openCount > 0 ? "green" : "grey", `${plural(v.openCount, "open position")}, ${plural(v.tradesToday, "trade")} today`),
+    "stock-pattern": memNode(m?.memoryReady ? (m.voteActive ? "green" : "amber") : "grey", m?.patternLine || "Waiting for history"),
+    "stock-timetravel": memNode(m?.ttRunning ? "green" : "grey", m?.ttLine || "Waiting for the market to close"),
     "stock-learning": mk(v.reviewed >= v.reviewTarget ? "green" : "amber", `${Math.min(v.reviewed, v.reviewTarget)} of ${v.reviewTarget} trades reviewed`),
   };
 }
@@ -66,5 +72,7 @@ export function stockGlow(prev: StocksView | null, cur: StocksView | null): Stoc
   if (prev.tradesTotal !== cur.tradesTotal || prev.positions.map((p) => p.id).join() !== cur.positions.map((p) => p.id).join()) out.push("stock-executor");
   if (prev.halted !== cur.halted || prev.killed !== cur.killed) out.push("stock-risk");
   if (prev.reviewed !== cur.reviewed || prev.tradesTotal !== cur.tradesTotal) out.push("stock-learning");
+  if (prev.mem?.ttRunning !== cur.mem?.ttRunning) out.push("stock-timetravel");
+  if (prev.mem?.voteActive !== cur.mem?.voteActive || prev.mem?.memoryReady !== cur.mem?.memoryReady) out.push("stock-pattern");
   return [...new Set(out)];
 }
