@@ -243,6 +243,14 @@ impl MemStore {
         })
     }
 
+    /// (lane, trades, wins, pnl) of one source, best pnl first.
+    pub fn lane_stats(&self, src: &str) -> Vec<(String, u32, u32, f64)> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT lane, COUNT(*), SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END), COALESCE(SUM(pnl),0) FROM trade_log WHERE src=? GROUP BY lane ORDER BY 4 DESC").unwrap();
+            st.query_map(params![src], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|x| x.flatten().collect()).unwrap_or_default()
+        })
+    }
+
     pub fn trade_count(&self, src: &str) -> i64 {
         self.with(|c| c.query_row("SELECT COUNT(*) FROM trade_log WHERE src=?", params![src], |r| r.get(0)).unwrap_or(0))
     }

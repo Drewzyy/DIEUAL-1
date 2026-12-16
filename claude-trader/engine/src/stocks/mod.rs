@@ -28,3 +28,4 @@ pub mod replay;
 #[cfg(test)]
 pub mod db_free;
 pub mod history;
+pub mod memory;
