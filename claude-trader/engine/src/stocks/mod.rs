@@ -23,3 +23,4 @@ pub mod econ;
 pub mod features;
 pub mod store;
 pub mod matcher;
+pub mod validate;
