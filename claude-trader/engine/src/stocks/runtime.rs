@@ -204,6 +204,7 @@ impl StocksEngine {
                 format!("Marked {n} stock paper trades as reviewed.")
             }
             "stocks-reload" => {
+                self.secrets.clear_cache();
                 self.reload.notify_waiters();
                 self.run.lock().unwrap().prepared = None;
                 "reloading".to_string()
@@ -442,7 +443,7 @@ impl StocksEngine {
                     let now = now_ms();
                     if !self.core.lock().unwrap().cal.wants_connection(now) { break "the session is over".to_string(); }
                     self.housekeeping(n % 2 == 0);
-                    self.maybe_rescan(client, now).await;
+                    self.maybe_rescan(client.clone(), now);
                     if authed {
                         let want = self.core.lock().unwrap().symbols();
                         if want != subscribed {
@@ -502,14 +503,15 @@ impl StocksEngine {
         why
     }
 
-    /// At 9:45 look again with real volume: the premarket scan could not know relative volume.
-    async fn maybe_rescan(&self, client: &Client, now: i64) {
+    /// At 9:45 look again with real volume (when the feed allows it). Runs beside the stream so the socket keeps being read.
+    fn maybe_rescan(self: &Arc<Self>, client: Arc<Client>, now: i64) {
         let et = calendar::to_et(now);
         if et.minute < 585 || et.minute > 600 || self.run.lock().unwrap().rescanned == Some(et.date) {
             return;
         }
         self.run.lock().unwrap().rescanned = Some(et.date);
-        self.prepare(client, now).await;
+        let me = self.clone();
+        tokio::spawn(async move { me.prepare(&client, now_ms()).await });
     }
 
     // ------------------------------------------------------------------ news
@@ -587,7 +589,8 @@ impl StocksEngine {
                                 continue;
                             }
                             let (score, flags, label) = edgar::item_score(&fl.items);
-                            let ts = calendar::parse_date(&fl.date).map(|d| calendar::utc_ms_for(d, 12 * 60)).unwrap_or(0);
+                            // a filing has a date, not a time: one first seen today counts as just now, an older one is stamped at noon of its day
+                            let ts = match calendar::parse_date(&fl.date) { Some(d) if d == calendar::to_et(now_ms()).date => now_ms(), Some(d) => calendar::utc_ms_for(d, 12 * 60), None => 0 };
                             let item = NewsItem { id: format!("sec:{}", fl.accession), source: "SEC 8-K".into(), headline: format!("{sym} filed an 8-K{}", if label.is_empty() { String::new() } else { format!(": {label}") }), summary: String::new(), url: fl.url, symbols: vec![sym.clone()], ts };
                             out.push((item, news::Scored { score, class: label, matched: fl.items.clone(), risk_flags: flags }));
                         }

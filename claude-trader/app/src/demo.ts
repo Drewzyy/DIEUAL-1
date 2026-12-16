@@ -422,7 +422,7 @@ function demoStocks(): EngineEvent {
   return {
     type: "stocks", ts: NOW, enabled: true, cryptoEnabled: true, money: "paper", realLocked: "Locked until 100 stock paper trades are reviewed (12 so far).", keysSaved: true, emailSaved: true, finnhubSaved: false,
     connected: true, status: "DEMO: connected to the Alpaca data stream (made up numbers).", session: "regular", minutesToClose: 187, nextOpenMs: null, symbols: 24, cap: 30,
-    cash: 9120, unsettled: 0, equity: 10095.4, startCash: 10000, unrealized: 25.4, pnlToday: 41.5, pnlTotal: 95.4, tradesToday: 7, tradesTotal: 66, openCount: 3, paperUnlimited: true, halted: false, killed: false, reviewed: 12, reviewTarget: 100,
+    cash: 9120, unsettled: 0, equity: 10095.4, startCash: 10000, unrealized: 25.4, pnlToday: 41.5, pnlTotal: 95.4, tradesToday: 7, tradesTotal: 66, openCount: 3, paperUnlimited: true, account: "margin", halted: false, killed: false, reviewed: 12, reviewTarget: 100,
     lanes: lanes.map(([id, name, trades, wins, pnl, avg]) => ({ id, name, evidence: "DEMO evidence text. Evidence: weak.", enabled: true, swing: id === "rsi2-daily", trades, wins, open: id === "orb5" ? 1 : 0, pnl, pnlToday: pnl / 4, avgRet: avg, ciLow: avg - 0.004, ciHigh: avg + 0.004, verdict: "Not enough trades yet to judge (needs 20)." })),
     positions: [
       { id: 1, lane: "orb5", symbol: "NVDA", shares: 8, entryPx: 131.2, lastPx: 132.4, stop: 129.9, target: null, pnl: 9.6, entryMs: NOW - 1_200_000, swing: false },

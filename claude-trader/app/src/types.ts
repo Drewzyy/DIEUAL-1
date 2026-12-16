@@ -1222,7 +1222,7 @@ export interface StocksView {
   ts: number; enabled: boolean; cryptoEnabled: boolean; money: string; realLocked: string; keysSaved: boolean; emailSaved: boolean; finnhubSaved: boolean;
   connected: boolean; status: string; session: string; minutesToClose: number | null; nextOpenMs: number | null; symbols: number; cap: number;
   cash: number; unsettled: number; equity: number; startCash: number; unrealized: number; pnlToday: number; pnlTotal: number;
-  tradesToday: number; tradesTotal: number; openCount: number; paperUnlimited: boolean; halted: boolean; killed: boolean; reviewed: number; reviewTarget: number;
+  tradesToday: number; tradesTotal: number; openCount: number; paperUnlimited: boolean; account: string; halted: boolean; killed: boolean; reviewed: number; reviewTarget: number;
   lanes: StockLane[]; positions: StockPosition[]; watch: StockWatch[]; news: StockNews[]; twins: StockTwin[]; recent: StockClosed[];
 }
 export interface StockKeys { alpacaSaved: boolean; alpacaHint: string; finnhubSaved: boolean; finnhubHint: string; secEmail: string }

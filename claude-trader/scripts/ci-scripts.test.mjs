@@ -142,7 +142,7 @@ function gateOn(line) {
   fs.mkdirSync(path.join(root, "engine/src/stocks"), { recursive: true });
   fs.copyFileSync(new URL("./check-live-gate.sh", import.meta.url), path.join(root, "scripts/check-live-gate.sh"));
   fs.writeFileSync(path.join(root, "engine/src/stocks/x.rs"), line + "\n");
-  const r = spawnSync("bash", [path.join(root, "scripts/check-live-gate.sh")], { encoding: "utf8" });
+  const r = spawnSync("bash", ["scripts/check-live-gate.sh"], { encoding: "utf8", cwd: root });
   fs.rmSync(root, { recursive: true, force: true });
   return r.status;
 }

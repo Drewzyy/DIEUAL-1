@@ -195,14 +195,32 @@ impl Core {
         self.killed
     }
 
-    /// The streamed list. Symbols that leave the list are dropped unless a position is open in them.
+    /// The streamed list. A symbol with an open position (or a running exit comparison) stays so it can be priced and sold, then the
+    /// list fills the rest of the free slots. The result never goes over the stream cap of the free plan.
     pub fn set_universe(&mut self, list: &[String], gappers: &[String]) {
-        let keep: HashSet<&String> = list.iter().collect();
-        let held: HashSet<String> = self.positions.iter().map(|p| p.symbol.clone()).chain(self.twins.iter().map(|t| t.pos.symbol.clone())).collect();
-        self.syms.retain(|k, _| keep.contains(k) || held.contains(k));
+        let held: Vec<String> = {
+            let mut h: Vec<String> = self.positions.iter().map(|p| p.symbol.clone()).collect();
+            h.extend(self.twins.iter().map(|t| t.pos.symbol.clone()));
+            h.sort();
+            h.dedup();
+            h
+        };
+        let mut keep: Vec<String> = held.into_iter().take(scanner::STREAM_CAP).collect();
         for s in list {
-            self.syms.entry(s.clone()).or_default();
+            if keep.len() >= scanner::STREAM_CAP {
+                break;
+            }
+            if !keep.contains(s) {
+                keep.push(s.clone());
+            }
         }
+        self.syms.retain(|k, _| keep.contains(k));
+        for s in keep {
+            self.syms.entry(s).or_default();
+        }
+        // twins of a symbol that no longer fits are dropped (they never held money)
+        let have: HashSet<String> = self.syms.keys().cloned().collect();
+        self.twins.retain(|t| have.contains(&t.pos.symbol));
         for (k, v) in self.syms.iter_mut() {
             v.gapper = gappers.contains(k);
         }
@@ -346,7 +364,10 @@ impl Core {
         let ts = if item.ts > 0 { item.ts } else { now };
         for s in &watched {
             if let Some(sym) = self.syms.get_mut(s) {
-                sym.news = Some((scored.clone(), ts));
+                // a newer headline is never replaced by an older one
+                if sym.news.as_ref().map(|(_, t)| ts >= *t).unwrap_or(true) {
+                    sym.news = Some((scored.clone(), ts));
+                }
                 if let Some(px) = sym.quote.filter(|q| q.ok()).map(|q| q.mid()) {
                     if self.pending.len() < MAX_PENDING {
                         self.pending.push(Pending { id: item.id.clone(), sym: s.clone(), t0: now, px0: px, ret: [None; 3] });
@@ -834,6 +855,7 @@ impl Core {
             lanes: lanes_v,
             positions,
             watch,
+            account: if self.cash.kind == AccountKind::Cash { "cash".into() } else { "margin".into() },
             news: self.news.iter().cloned().collect(),
             twins,
             recent: self.recent.iter().take(15).cloned().collect(),
@@ -1115,6 +1137,39 @@ mod tests {
         assert_eq!(c.equity(), 5000.0);
         assert_eq!(db.scalar("SELECT COUNT(*) FROM stock_trades"), 0);
         assert!(db.kv_get("killed").is_some(), "crypto state is untouched");
+    }
+
+    #[test]
+    fn the_universe_never_goes_over_the_stream_cap_even_with_held_positions() {
+        let mut c = core_with(None);
+        let list: Vec<String> = (0..30).map(|i| format!("S{i:02}")).collect();
+        c.set_universe(&list, &[]);
+        assert_eq!(c.symbols().len(), 30);
+        // a position in a symbol that is about to leave the list
+        let mut p = Position { id: 1, lane: "orb5".into(), symbol: "S29".into(), shares: 1.0, entry_ms: 0, entry_px: 10.0, stop: 9.0, target: None, trail: None, high_water: 10.0, time_stop_ms: None, swing: false, features: String::new(), last_px: 10.0 };
+        c.positions.push(p.clone());
+        p.id = 2;
+        p.symbol = "OLD".into();
+        c.syms.insert("OLD".into(), Sym::default());
+        c.positions.push(p);
+        // the new list is full again with different names
+        let new: Vec<String> = (0..30).map(|i| format!("N{i:02}")).collect();
+        c.set_universe(&new, &["N00".to_string()]);
+        let have = c.symbols();
+        assert!(have.len() <= scanner::STREAM_CAP, "{}", have.len());
+        assert!(have.contains(&"OLD".to_string()) && have.contains(&"S29".to_string()), "held symbols stay");
+        assert!(have.contains(&"N00".to_string()));
+        assert!(c.syms["N00"].gapper);
+    }
+
+    #[test]
+    fn an_older_headline_does_not_replace_a_newer_one() {
+        let mut c = core_with(None);
+        let now = t(10, 0);
+        let mk = |id: &str, ts: i64| NewsItem { id: id.into(), source: "x".into(), headline: "h".into(), summary: "".into(), url: "".into(), symbols: vec!["AAPL".into()], ts };
+        c.on_news(&mk("a", now), news::score_text("Apple beats estimates", ""), now);
+        c.on_news(&mk("b", now - 3_600_000), news::score_text("Apple downgraded", ""), now);
+        assert_eq!(c.syms["AAPL"].news.as_ref().unwrap().0.score, 2.0);
     }
 
     #[test]

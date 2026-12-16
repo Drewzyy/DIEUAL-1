@@ -1601,7 +1601,7 @@ async fn boost_loop(ctx: Arc<Ctx>, lane: Arc<crate::boost_lane::BoostLane>, mut 
             _ = stop.changed() => { if *stop.borrow() { return; } }
             _ = tick.tick() => {}
         }
-        lane.tick(now_ms(), !ctx.trader.is_killed() && !ctx.trader.is_updating()).await;
+        lane.tick(now_ms(), !ctx.trader.is_killed() && !ctx.trader.is_updating() && ctx.trader.crypto_enabled()).await;
     }
 }
 

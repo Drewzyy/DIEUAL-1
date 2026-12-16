@@ -45,6 +45,11 @@ impl StockSecrets {
         }
     }
 
+    /// Forget what was read from secure storage, so the next read sees what another part of the app just saved or removed.
+    pub fn clear_cache(&self) {
+        self.cache.lock().unwrap().clear();
+    }
+
     pub fn get(&self, name: &str) -> Option<String> {
         if let Some((at, v)) = self.cache.lock().unwrap().get(name) {
             if at.elapsed().as_secs() < CACHE_SECS {

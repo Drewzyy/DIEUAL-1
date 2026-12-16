@@ -141,7 +141,7 @@ function StocksOptions({ engine }: { engine: EngineState }) {
         <div className="s-head">
           <span className="s-label">Account type</span>
           <span className="s-ctl">
-            <select aria-label="Stock account type" defaultValue="margin" onChange={(e) => send(`stocks-account:${e.target.value}`)}>
+            <select aria-label="Stock account type" value={v?.account ?? "margin"} onChange={(e) => send(`stocks-account:${e.target.value}`)}>
               <option value="margin">Margin, no leverage</option>
               <option value="cash">Cash, sales settle next day</option>
             </select>

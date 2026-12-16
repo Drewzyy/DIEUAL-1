@@ -117,6 +117,8 @@ pub struct StocksView {
     pub trades_total: u32,
     pub open_count: u32,
     pub paper_unlimited: bool,
+    /// "margin" or "cash".
+    pub account: String,
     pub halted: bool,
     pub killed: bool,
     pub reviewed: u32,
