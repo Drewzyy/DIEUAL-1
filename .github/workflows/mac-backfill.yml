@@ -1,0 +1,244 @@
+name: mac-backfill
+
+# Windows-build's own Mac job is often cancelled because GitHub has no free macOS runner. When that happens the release
+# has the Windows files only and Mac users get no update. This workflow builds the Mac app later, from the exact commit
+# of the newest release, and adds the Mac files and the darwin entries to that same release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to backfill (default: the newest release). If a newer release exists, the newest one is backfilled instead."
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_run:
+    workflows: ["windows-build"]
+    types: [completed]
+  # workflow_dispatch and schedule only work for a workflow on the default branch (main). Until this file is on main,
+  # a push to the release branch that touches this file is what starts it.
+  push:
+    branches: ["claude/trader-build-prompt-v2-9pmbsi"]
+    paths: [".github/workflows/mac-backfill.yml"]
+
+permissions:
+  contents: write
+
+# Only one backfill at a time; a queued one waits instead of cancelling the running build.
+concurrency:
+  group: mac-backfill
+  cancel-in-progress: false
+
+env:
+  RELEASE_BRANCH: claude/trader-build-prompt-v2-9pmbsi
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  plan:
+    # a workflow_run only matters when the Windows build finished (its release is published by then)
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      need: ${{ steps.pick.outputs.need }}
+      tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - name: Find the newest release and check whether it has Mac files
+        id: pick
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          NEWEST=$(gh api "repos/$REPO/releases" --paginate --jq '.[] | select(.draft==false) | .tag_name' | sed -n 's/^v0\.1\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+          if [ -z "$NEWEST" ]; then echo "No release found, nothing to do."; echo "need=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          TAG="v0.1.$NEWEST"
+          WANT="${{ github.event.inputs.tag }}"
+          if [ -n "$WANT" ] && [ "$WANT" != "$TAG" ]; then
+            echo "::notice title=Newest release used::$WANT was asked for, but $TAG is newer, so $TAG is backfilled (the Mac updater needs the newest version)."
+          fi
+          mkdir -p "$RUNNER_TEMP/plan"
+          if ! gh release download "$TAG" -R "$REPO" -p latest.json -D "$RUNNER_TEMP/plan" --clobber; then
+            echo "::warning title=No latest.json::$TAG has no latest.json (no signed release), so nothing is backfilled."
+            echo "need=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          MISSING=$(node -e '
+            const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
+            const want=["darwin-aarch64","darwin-aarch64-app","darwin-x86_64","darwin-x86_64-app","darwin-universal"];
+            console.log(want.filter(k=>!(j.platforms||{})[k]).length);
+          ' "$RUNNER_TEMP/plan/latest.json")
+          if [ "$MISSING" = "0" ]; then echo "$TAG already has the Mac entries, nothing to do."; echo "need=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          SHA=$(gh api "repos/$REPO/commits/$TAG" --jq .sha)
+          echo "Backfilling $TAG ($SHA): $MISSING Mac entries missing"
+          { echo "need=true"; echo "tag=$TAG"; echo "version=0.1.$NEWEST"; echo "sha=$SHA"; } >> "$GITHUB_OUTPUT"
+
+  build-mac:
+    needs: plan
+    if: needs.plan.outputs.need == 'true'
+    # macos-14 first, then macos-13 (Intel). max-parallel 1 makes it a fallback: the second one starts only after the
+    # first ended (done, failed or cancelled for no capacity) and does nothing if the first already finished the job.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [macos-14, macos-13]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - name: Check this release still needs the Mac files (an earlier try may have finished it)
+        id: chk
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          NEWEST=$(gh api "repos/$REPO/releases" --paginate --jq '.[] | select(.draft==false) | .tag_name' | sed -n 's/^v0\.1\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+          if [ "v0.1.$NEWEST" != "$TAG" ]; then
+            echo "::warning title=Newer release exists::v0.1.$NEWEST was published while waiting, so $TAG is not backfilled; the next run takes v0.1.$NEWEST."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/chk"
+          gh release download "$TAG" -R "$REPO" -p latest.json -D "$RUNNER_TEMP/chk" --clobber
+          if node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(j.platforms&&j.platforms["darwin-universal"]?0:1)' "$RUNNER_TEMP/chk/latest.json"; then
+            echo "$TAG already has the Mac files."; echo "go=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check the updater signing key
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: test -n "$TAURI_SIGNING_PRIVATE_KEY" || { echo "::error title=Updater signing key missing::TAURI_SIGNING_PRIVATE_KEY is not set, so the Mac file cannot be signed."; exit 1; }
+      # the code of the release itself (exact commit) goes in src, the current helper scripts in tools
+      - uses: actions/checkout@v4
+        if: steps.chk.outputs.go == 'true'
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: src
+      - uses: actions/checkout@v4
+        if: steps.chk.outputs.go == 'true'
+        with:
+          path: tools
+      - uses: actions/setup-node@v4
+        if: steps.chk.outputs.go == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/claude-trader/app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.chk.outputs.go == 'true'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        if: steps.chk.outputs.go == 'true'
+        with:
+          workspaces: src/claude-trader
+      - name: Check lockfile only uses the npm registry
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader/app
+        run: |
+          if grep -o '"resolved": "[^"]*"' package-lock.json | grep -v 'https://registry.npmjs.org/'; then
+            echo "Lockfile has a non-registry URL"; exit 1
+          fi
+      - name: Install dependencies (no install scripts)
+        if: steps.chk.outputs.go == 'true'
+        working-directory: src/claude-trader/app
+        run: npm ci --ignore-scripts
+      - name: Check live-trade gate
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader
+        run: bash scripts/check-live-gate.sh
+      - name: Test the Chrome extension logic
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader/extension
+        run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js tests/worker-errors.test.js
+      - name: Test the app helper logic
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader/app
+        run: node --test src/*.test.ts
+      - name: Test the CI helper scripts
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader
+        run: node --test scripts/ci-scripts.test.mjs
+      - name: Set the app version to the release version (same step as the main workflow)
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader
+        run: |
+          [ -f scripts/ci-set-version.mjs ] || cp ../../tools/claude-trader/scripts/ci-set-version.mjs scripts/ci-set-version.mjs
+          node scripts/ci-set-version.mjs "$VERSION" --updater
+      - name: Build the web part (the Rust app needs it to compile)
+        if: steps.chk.outputs.go == 'true'
+        working-directory: src/claude-trader/app
+        run: npm run build
+      - name: Test the engine
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader
+        run: cargo test --workspace
+      - name: Build the Mac app (universal, signed for the updater)
+        if: steps.chk.outputs.go == 'true'
+        working-directory: src/claude-trader/app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg
+      - name: Stage and check the Mac files
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        working-directory: src/claude-trader/app
+        run: |
+          set -euo pipefail
+          B=../target/universal-apple-darwin/release/bundle
+          TAR=$(ls $B/macos/*.app.tar.gz | head -n 1)
+          DMG=$(ls $B/dmg/*.dmg | head -n 1)
+          test -f "$TAR.sig" || { echo "::error::missing $TAR.sig (createUpdaterArtifacts did not run)"; exit 1; }
+          # the .sig must be made by the private half of the public key in tauri.conf.json, for exactly this file
+          node "$GITHUB_WORKSPACE/tools/claude-trader/scripts/updater-verify.mjs" local --file "$TAR" --sig "$TAR.sig" --version "$VERSION"
+          OUT="$RUNNER_TEMP/stage-mac" && rm -rf "$OUT" && mkdir -p "$OUT"
+          cp "$DMG" "$OUT/Claude-Trader_${VERSION}_universal.dmg"
+          cp "$TAR" "$OUT/Claude-Trader_${VERSION}_universal.app.tar.gz"
+          cp "$TAR.sig" "$OUT/Claude-Trader_${VERSION}_universal.app.tar.gz.sig"
+          ls -l "$OUT"
+      - name: Upload the Mac files and add the darwin entries to latest.json
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          OUT="$RUNNER_TEMP/stage-mac"
+          MAC="Claude-Trader_${VERSION}_universal.app.tar.gz"
+          DMG="Claude-Trader_${VERSION}_universal.dmg"
+          # last look: still the newest release? (a newer one would make these files useless to the updater)
+          NEWEST=$(gh api "repos/$REPO/releases" --paginate --jq '.[] | select(.draft==false) | .tag_name' | sed -n 's/^v0\.1\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+          [ "v0.1.$NEWEST" = "$TAG" ] || { echo "::warning title=Newer release exists::v0.1.$NEWEST appeared during the build, so nothing is uploaded to $TAG."; exit 0; }
+          gh release download "$TAG" -R "$REPO" -p latest.json -D "$OUT/old" --clobber
+          node tools/claude-trader/scripts/make-latest-json.mjs --merge "$OUT/old/latest.json" --version "$VERSION" --repo "$REPO" --tag "$TAG" \
+            --entry mac "$OUT/$MAC.sig" "$MAC" > "$OUT/latest.json"
+          cat "$OUT/latest.json"
+          # files first, latest.json last: the updater never sees an entry whose file is not there yet
+          gh release upload "$TAG" -R "$REPO" "$OUT/$MAC" "$OUT/$MAC.sig" "$OUT/$DMG" --clobber
+          gh release upload "$TAG" -R "$REPO" "$OUT/latest.json" --clobber
+          gh release edit "$TAG" -R "$REPO" --latest
+      - name: Check what the app will download (latest.json, signatures, urls)
+        if: steps.chk.outputs.go == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' | grep -qx "Claude-Trader_${VERSION}_universal.app.tar.gz"; then
+            node tools/claude-trader/scripts/updater-verify.mjs remote --repo "$REPO" --tag "$TAG" --version "$VERSION" \
+              --asset "Claude-Trader_${VERSION}_x64-setup.exe" --mac-asset "Claude-Trader_${VERSION}_universal.app.tar.gz"
+          else
+            echo "Nothing was uploaded in this run, so there is nothing to verify."
+          fi

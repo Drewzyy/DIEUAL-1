@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeLatestJson, makeLatestJsonMulti, assetUrl, PLATFORMS, MAC_PLATFORMS, ALL_PLATFORMS } from "./make-latest-json.mjs";
+import { makeLatestJson, makeLatestJsonMulti, mergeLatestJson, assetUrl, PLATFORMS, MAC_PLATFORMS, ALL_PLATFORMS } from "./make-latest-json.mjs";
 import { setCargoVersion, setConfVersion, setManifestVersion } from "./ci-set-version.mjs";
 import crypto from "node:crypto";
 import { verifyMinisign, parsePubkey, parseSignature, checkLatestShape } from "./updater-verify.mjs";
@@ -154,4 +154,18 @@ test("live gate refuses stock order submit and the live Alpaca host, allows pape
   assert.equal(gateOn('let u = "https://paper-api.alpaca.markets/v2/account";'), 0);
   assert.equal(gateOn('let u = "https://data.alpaca.markets/v2/stocks/bars";'), 0);
   assert.equal(gateOn('let u = "wss://stream.data.alpaca.markets/v2/iex";'), 0);
+});
+
+test("merge adds the Mac keys to a Windows-only latest.json and keeps everything else", () => {
+  const win = makeLatestJson({ ...base, notes: "keep me" });
+  const mac = "https://github.com/Drewzyy/Ps5Bot/releases/download/v0.1.42/Claude-Trader_0.1.42_universal.app.tar.gz";
+  const m = mergeLatestJson(win, { version: "0.1.42", entries: [{ platforms: MAC_PLATFORMS, signature: "MACSIG\n", url: mac }] });
+  assert.deepEqual(Object.keys(m.platforms), ALL_PLATFORMS);
+  assert.equal(m.notes, "keep me");
+  assert.equal(m.pub_date, win.pub_date);
+  assert.deepEqual(m.platforms["windows-x86_64"], win.platforms["windows-x86_64"]);
+  for (const k of MAC_PLATFORMS) assert.deepEqual(m.platforms[k], { signature: "MACSIG", url: mac });
+  assert.equal(Object.keys(win.platforms).length, 2, "input is not changed");
+  assert.throws(() => mergeLatestJson(win, { version: "0.1.43", entries: [] }), /not 0.1.43/);
+  assert.throws(() => mergeLatestJson(win, { version: "0.1.42", entries: [{ platforms: MAC_PLATFORMS, signature: "", url: mac }] }), /signature is empty/);
 });

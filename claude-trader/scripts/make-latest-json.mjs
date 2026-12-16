@@ -3,6 +3,7 @@
 // The updater looks for "<os>-<arch>-<installer>" first and then "<os>-<arch>", so both keys are written (same as tauri-action).
 // `signature` is the CONTENT of the .sig file (not a path), `version` must equal the version the installer was signed for.
 // With two or more installers: --entry windows SIG ASSET --entry mac SIG ASSET --repo o/r --tag v0.1.42 (every Windows and Mac platform key is written).
+// --merge existing-latest.json --version V --entry mac SIG ASSET --repo o/r --tag vV: adds the entries to an existing latest.json (everything else is kept).
 // Usage: node scripts/make-latest-json.mjs --version 0.1.42 --sig-file setup.exe.sig (--url https://... | --repo o/r --tag v0.1.42 --asset name.exe) --notes-file notes.txt > latest.json
 import fs from "node:fs";
 import path from "node:path";
@@ -31,6 +32,19 @@ export function makeLatestJsonMulti({ version, notes, pubDate, entries }) {
     }
   }
   return out;
+}
+
+/** Adds platform entries to an existing latest.json (the backfill of Mac files onto a Windows-only release).
+ *  version, notes and pub_date stay as they are, existing platforms are kept, and the version must match. */
+export function mergeLatestJson(existing, { version, entries }) {
+  if (!existing || typeof existing !== "object" || !existing.platforms) throw new Error("existing latest.json has no platforms");
+  if (existing.version !== version) throw new Error(`existing latest.json is version ${existing.version}, not ${version}`);
+  const merged = { ...existing, platforms: { ...existing.platforms } };
+  for (const e of entries) {
+    const one = makeLatestJson({ version, notes: "", pubDate: existing.pub_date ?? new Date(), ...e, platforms: e.platforms });
+    for (const [k, v] of Object.entries(one.platforms)) merged.platforms[k] = v;
+  }
+  return merged;
 }
 
 export function makeLatestJson({ version, notes, pubDate, signature, url, platforms = PLATFORMS }) {
@@ -66,7 +80,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (!platforms) throw new Error(`--entry kind must be windows or mac, got ${kind}`);
     entries.push({ platforms, signature: read(sigFile), url: assetUrl(arg("repo"), arg("tag"), asset) });
   });
-  const json = entries.length
+  const mergeFile = arg("merge");
+  const json = mergeFile
+    ? mergeLatestJson(JSON.parse(read(mergeFile)), { version: common.version, entries })
+    : entries.length
     ? makeLatestJsonMulti({ ...common, entries })
     : makeLatestJson({ ...common, signature: read(arg("sig-file")), url: arg("url") ?? assetUrl(arg("repo"), arg("tag"), arg("asset")) });
   process.stdout.write(JSON.stringify(json, null, 2) + "\n");
