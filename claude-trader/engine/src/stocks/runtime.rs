@@ -41,7 +41,6 @@ struct RunState {
     status: String,
     prepared: Option<Date>,
     rescanned: Option<Date>,
-    last_note: usize,
     cik: BTreeMap<String, String>,
     seen_filings: HashSet<String>,
 }
@@ -180,6 +179,17 @@ impl StocksEngine {
                 }
                 Err(_) => "Those settings could not be read.".into(),
             },
+            "stocks-account" => match arg {
+                "cash" | "margin" => {
+                    let mut c = self.core.lock().unwrap();
+                    let mut s = c.settings.clone();
+                    s.account = if arg == "cash" { super::ledger::AccountKind::Cash } else { super::ledger::AccountKind::Margin };
+                    s.save(&self.db);
+                    c.set_settings(s);
+                    format!("The stock paper account now behaves like a {arg} account.")
+                }
+                _ => "use cash or margin".into(),
+            },
             "stocks-reset" => match arg.trim().parse::<f64>() {
                 Ok(cash) if (100.0..=10_000_000.0).contains(&cash) => {
                     self.core.lock().unwrap().reset(cash, now_ms());
@@ -314,13 +324,25 @@ impl StocksEngine {
         cand.retain(|s| seen.insert(s.clone()));
         cand.truncate(120);
         let start = iso_days_ago(now, 400);
-        let (daily, volume_note) = match client.bars(&cand, "1Day", &start, None, 6).await {
-            Ok(d) => (d, ""),
-            Err(e) => {
-                self.log(format!("daily history not read ({e})"));
-                (BTreeMap::new(), " Daily history was not available, so the gappers list is empty.")
-            }
+        // All exchange volume (sip, 15 minutes late) is the fair measure of how liquid a stock is. If the plan refuses it, the one
+        // exchange feed is used and the dollar volume rule is divided by 30, because that feed shows only a few percent of the volume.
+        let mut rules = rules;
+        let mut iex_daily = false;
+        let daily = match client.bars_feed(&cand, "1Day", &start, Some(&iso_ms(now - 20 * 60_000)), 6, "sip").await {
+            Ok(d) if !d.is_empty() => d,
+            _ => match client.bars(&cand, "1Day", &start, None, 6).await {
+                Ok(d) => {
+                    iex_daily = true;
+                    rules.min_dollar_volume /= 30.0;
+                    d
+                }
+                Err(e) => {
+                    self.log(format!("daily history not read ({e})"));
+                    BTreeMap::new()
+                }
+            },
         };
+        let volume_note = if iex_daily { " Daily volume came from the one exchange feed, so the dollar volume rule was loosened 30 times." } else { "" };
         let snaps = client.snapshots(&cand).await.unwrap_or_default();
         let mut cs = vec![];
         for s in &cand {
@@ -332,6 +354,8 @@ impl StocksEngine {
             let last20 = &bars[bars.len() - 15..];
             let prev_close = bars.last().map(|b| b.c).unwrap_or(0.0);
             let sn = snaps.get(s);
+            let avg_vol = last20.iter().map(|b| b.v).sum::<f64>() / last20.len() as f64;
+            let frac = (calendar::to_et(now).minute.saturating_sub(570) as f64 / 390.0).clamp(0.0, 1.0);
             let price = sn.map(|x| x.last).filter(|p| *p > 0.0).unwrap_or(prev_close);
             let owned: Vec<Bar> = bars.iter().map(|b| **b).collect();
             cs.push(Candidate {
@@ -340,7 +364,7 @@ impl StocksEngine {
                 // the free feed counts one exchange only, so a dollar volume made from it is too small: the filter is applied to the broker's own figure
                 avg_dollar_volume: last20.iter().map(|b| b.v * b.c).sum::<f64>() / last20.len() as f64,
                 spread_pct: sn.and_then(|x| x.quote).filter(|q| q.ok()).map(|q| q.spread_bps() / 100.0).unwrap_or(f64::NAN),
-                rvol: f64::NAN, // not known before the open
+                rvol: sn.and_then(|x| x.daily).map(|d| d.v / (avg_vol * frac)).filter(|r| iex_daily && frac >= 0.05 && r.is_finite()).unwrap_or(f64::NAN), // not known before the open
                 atr_pct: ind::atr(&owned, 14).map(|a| a / price * 100.0).unwrap_or(0.0),
                 gap_pct: ind::gap_pct(prev_close, price).unwrap_or(0.0),
             });
@@ -662,6 +686,9 @@ mod tests {
         assert!(e.command("stocks-money:paper").contains("paper"));
         assert_eq!(e.command("stocks-market:maybe"), "use on or off");
         assert!(e.command("stocks-bogus").contains("unknown"));
+        assert!(e.command("stocks-account:cash").contains("cash account"));
+        assert_eq!(e.core.lock().unwrap().account_kind(), super::super::ledger::AccountKind::Cash);
+        assert_eq!(e.command("stocks-account:wild"), "use cash or margin");
     }
 
     #[test]

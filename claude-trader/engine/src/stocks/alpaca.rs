@@ -3,7 +3,7 @@
 //! the documentation hosts were unreachable, so they are unverified until the first real run (the parsers ignore unknown fields
 //! and every one is tested from inline samples).
 
-use super::calendar::{parse_date, Calendar, Date};
+use super::calendar::{Calendar, Date};
 use super::http::{scrub, Http, Pacer};
 use super::indicators::Bar;
 use super::ledger::Quote;
@@ -338,10 +338,15 @@ impl Client {
 
     /// Bars for several symbols. `timeframe` like "1Min", "5Min", "1Day". Follows the page token up to `max_pages`.
     pub async fn bars(&self, symbols: &[String], timeframe: &str, start: &str, end: Option<&str>, max_pages: usize) -> Result<BTreeMap<String, Vec<Bar>>, String> {
+        self.bars_feed(symbols, timeframe, start, end, max_pages, "iex").await
+    }
+
+    /// Same, with the feed named: "iex" (free, one exchange) or "sip" (all exchanges, 15 minutes late on the free plan, may be refused).
+    pub async fn bars_feed(&self, symbols: &[String], timeframe: &str, start: &str, end: Option<&str>, max_pages: usize, feed: &str) -> Result<BTreeMap<String, Vec<Bar>>, String> {
         let mut all: BTreeMap<String, Vec<Bar>> = BTreeMap::new();
         let mut token: Option<String> = None;
         for _ in 0..max_pages.max(1) {
-            let mut url = format!("{}/v2/stocks/bars?symbols={}&timeframe={}&start={}&limit=10000&adjustment=split&feed=iex&sort=asc", self.data, symbols.join(","), timeframe, start);
+            let mut url = format!("{}/v2/stocks/bars?symbols={}&timeframe={}&start={}&limit=10000&adjustment=split&feed={}&sort=asc", self.data, symbols.join(","), timeframe, start, feed);
             if let Some(e) = end {
                 url.push_str(&format!("&end={e}"));
             }
@@ -538,6 +543,5 @@ mod tests {
         let cal = c.calendar((2026, 12, 24), (2026, 12, 24)).await.unwrap();
         assert_eq!(cal.hours((2026, 12, 24)), Some((570, 780)));
         assert_eq!(fake.urls.lock().unwrap()[0], "https://t.test/v2/calendar?start=2026-12-24&end=2026-12-24");
-        let _ = parse_date("2026-12-24");
     }
 }

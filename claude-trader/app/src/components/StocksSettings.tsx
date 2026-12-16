@@ -137,6 +137,18 @@ function StocksOptions({ engine }: { engine: EngineState }) {
         </div>
         <div className="s-help">On: no daily loss stop for the pretend stock account, so it collects as many trades as it can to learn from. Off: new trades stop for the day after a loss of 3 percent of the account.</div>
       </div>
+      <div className="s-item">
+        <div className="s-head">
+          <span className="s-label">Account type</span>
+          <span className="s-ctl">
+            <select aria-label="Stock account type" defaultValue="margin" onChange={(e) => send(`stocks-account:${e.target.value}`)}>
+              <option value="margin">Margin, no leverage</option>
+              <option value="cash">Cash, sales settle next day</option>
+            </select>
+          </span>
+        </div>
+        <div className="s-help">Cash makes the pretend account wait one trading day before it can spend the money from a sale, as a real cash account must.</div>
+      </div>
       <div className="btns">
         {!ask ? (
           <button className="btn ghost" onClick={() => setAsk(true)}>Reset the stock paper account</button>
