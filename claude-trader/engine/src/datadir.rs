@@ -39,6 +39,10 @@ impl DataLayout {
     pub fn paper_logs(&self) -> PathBuf {
         self.root.join("paper-logs")
     }
+    /// The pattern memory file (stored stock history, scenarios and the Time Travel ledger).
+    pub fn pattern_memory(&self) -> PathBuf {
+        self.root.join(crate::stocks::store::FILE)
+    }
     pub fn recordings(&self) -> PathBuf {
         self.root.join("recordings")
     }
@@ -64,6 +68,7 @@ impl DataLayout {
     pub fn all(&self) -> Vec<(&'static str, PathBuf)> {
         vec![
             ("Database", self.db()),
+            ("Pattern memory", self.pattern_memory()),
             ("Paper trade logs", self.paper_logs()),
             ("Raw feed recordings", self.recordings()),
             ("Encrypted key file", self.secrets().join("helius.key.enc")),
@@ -75,7 +80,7 @@ impl DataLayout {
     }
     /// Names directly under the root that [`delete_old`] may remove (never anything else).
     fn known_items() -> &'static [&'static str] {
-        &["claude-trader.db", "claude-trader.db-wal", "claude-trader.db-shm", "paper-logs", "recordings", "chrome-extension", "logs", "cache", "webview", "webview-boot"]
+        &["claude-trader.db", "pattern-memory.sqlite", "claude-trader.db-wal", "claude-trader.db-shm", "paper-logs", "recordings", "chrome-extension", "logs", "cache", "webview", "webview-boot"]
     }
 }
 

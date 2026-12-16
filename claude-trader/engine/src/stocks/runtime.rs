@@ -33,6 +33,8 @@ pub struct StocksEngine {
     http: Arc<dyn Http>,
     reload: Notify,
     run: Mutex<RunState>,
+    /// Pattern memory and Time Travel.
+    pub mem: Arc<super::memory::Memory>,
 }
 
 #[derive(Default)]
@@ -78,11 +80,18 @@ pub fn validate(s: &Settings) -> Result<(), String> {
 
 impl StocksEngine {
     pub fn new(db: Arc<Db>, hub: Arc<Hub>, secrets: Arc<StockSecrets>, http: Arc<dyn Http>) -> Arc<StocksEngine> {
+        Self::with_memory(db, hub, secrets, http, None)
+    }
+
+    /// `memory_file` is the pattern memory file (in the data folder); None keeps it in memory (tests).
+    pub fn with_memory(db: Arc<Db>, hub: Arc<Hub>, secrets: Arc<StockSecrets>, http: Arc<dyn Http>, memory_file: Option<&str>) -> Arc<StocksEngine> {
         let now = now_ms();
         let core = Core::new(Settings::load(&db), Some(db.clone()), now);
         let mut core = core;
         core.set_killed(db.killed_at().is_some());
-        Arc::new(StocksEngine { core: Mutex::new(core), db, hub, secrets, http, reload: Notify::new(), run: Mutex::new(RunState::default()) })
+        core.enable_closed_log();
+        let mem = Arc::new(super::memory::Memory::new(Some(memory_file.unwrap_or(":memory:"))));
+        Arc::new(StocksEngine { core: Mutex::new(core), db, hub, secrets, http, reload: Notify::new(), run: Mutex::new(RunState::default()), mem })
     }
 
     fn ctx(&self) -> ViewCtx {
@@ -219,6 +228,18 @@ impl StocksEngine {
                 let ctx = self.ctx();
                 serde_json::to_string(&self.core.lock().unwrap().view(now_ms(), &ctx)).unwrap_or_default()
             }
+            "stocks-memory-view" => {
+                let st = self.core.lock().unwrap().settings.clone();
+                return self.mem.view_json(&st, now_ms());
+            }
+            "stocks-memory-check" => {
+                self.mem.want_check.store(true, std::sync::atomic::Ordering::SeqCst);
+                "The check will run in the background when the market is closed.".to_string()
+            }
+            "stocks-memory-load" => {
+                self.mem.want_load.store(true, std::sync::atomic::Ordering::SeqCst);
+                "History loading will start in the background when the market is closed.".to_string()
+            }
             "stocks-review-text" => self.core.lock().unwrap().review_text(),
             _ => format!("unknown stocks command {name}"),
         };
@@ -249,6 +270,12 @@ impl StocksEngine {
                 c.set_killed(killed);
             }
             c.tick(now);
+        }
+        // pattern memory: the live vote at the end of each 5 minute slot, and a copy of every closed paper trade for learning
+        self.mem.live_tick(&self.core, now);
+        let closed = self.core.lock().unwrap().take_closed();
+        if !closed.is_empty() {
+            self.mem.log_live_trades(closed);
         }
         self.flush_notes();
         if publish {
@@ -305,6 +332,79 @@ impl StocksEngine {
             self.log(format!("data connection ended: {why}"));
             self.say(format!("Data connection ended ({why}). Trying again shortly."));
             self.pause(5, &mut stop).await;
+        }
+    }
+
+    // ------------------------------------------------------------------ pattern memory and Time Travel (background)
+
+    fn tt_env(&self) -> super::memory::Env {
+        let c = self.core.lock().unwrap();
+        super::memory::Env { settings: c.settings.clone(), killed: self.db.killed_at().is_some(), cal: c.cal.clone(), busy: c.open_intraday() > 0 }
+    }
+
+    /// Start the replay thread and the history job. Call once, only for a live run (not a recorded replay of the crypto engine).
+    pub fn start_background(self: &Arc<Self>, stop: watch::Receiver<bool>) {
+        let me = self.clone();
+        self.mem.start_time_travel(Arc::new(move || me.tt_env()));
+        let me = self.clone();
+        tokio::spawn(async move { me.memory_loop(stop).await });
+    }
+
+    /// Every minute: if the market is closed, the app is idle and Alpaca keys are saved, bring the history up to date (once a day or
+    /// when asked), and re run the walk forward check when it is a week old.
+    async fn memory_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut last_load_day: Option<calendar::Date> = None;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                _ = stop.changed() => { self.mem.stop(); return; }
+            }
+            let env = self.tt_env();
+            let now = now_ms();
+            let s = &env.settings;
+            if !s.enabled || !s.memory.enabled || self.mem.store().is_none() {
+                continue;
+            }
+            // history loading is light on the processor but follows the same pauses as Time Travel (market, battery, kill switch)
+            let gate = super::replay::Gate { enabled: true, stocks_on: true, killed: env.killed, on_battery: super::replay::on_battery(), pause_on_battery: s.time_travel.pause_on_battery, busy: env.busy };
+            if super::replay::should_run(&gate, &env.cal, now).is_err() {
+                continue;
+            }
+            let today = calendar::to_et(now).date;
+            let want = self.mem.want_load.swap(false, std::sync::atomic::Ordering::SeqCst);
+            if want || last_load_day != Some(today) {
+                if let Some((key, secret)) = self.secrets.alpaca() {
+                    let client = Client::new(self.http.clone(), &key, &secret);
+                    let env2 = self.clone();
+                    let stop2 = stop.clone();
+                    let stopper = move || *stop2.borrow() || env2.db.killed_at().is_some();
+                    let r = self.mem.load_history(&client, s, now, &stopper).await;
+                    match r {
+                        Ok(m) => {
+                            last_load_day = Some(today);
+                            self.log(format!("pattern memory history: {m}"));
+                        }
+                        Err(e) => self.log(format!("pattern memory history stopped: {}", mask(&e))),
+                    }
+                }
+            }
+            let force = self.mem.want_check.swap(false, std::sync::atomic::Ordering::SeqCst);
+            if force || self.mem.needs_validation(now_ms()) {
+                let me = self.clone();
+                let syms = s.focus.symbols.iter().map(|x| x.to_ascii_uppercase()).collect::<Vec<_>>();
+                let years = s.memory.retention_years;
+                let v = tokio::task::spawn_blocking(move || {
+                    super::replay::lower_priority();
+                    me.mem.validate_now(&syms, years, now_ms())
+                })
+                .await;
+                if let Ok(v) = v {
+                    self.log(format!("pattern vote check: {} ({})", v.status, v.reason));
+                    self.db.with_conn(|c| {
+                        let _ = c.execute("INSERT INTO learning_notes(ts,kind,text,source_url,mint) VALUES(?,?,?,?,?)", rusqlite::params![now_ms(), "stocks-pattern", format!("Pattern vote check: {}. {}", v.status, v.reason), "", ""]);
+                    });
+                }
+            }
         }
     }
 

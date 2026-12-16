@@ -107,7 +107,7 @@ impl MemStore {
     pub fn open(path: &str) -> Result<MemStore, String> {
         let conn = if path == ":memory:" { Connection::open_in_memory() } else { Connection::open(path) }.map_err(|e| format!("pattern memory file: {e}"))?;
         if path != ":memory:" {
-            let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+            let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
         }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS bars(sym TEXT NOT NULL, day INTEGER NOT NULL, kind TEXT NOT NULL, feed TEXT, blob BLOB NOT NULL, PRIMARY KEY(sym, day, kind)) WITHOUT ROWID;

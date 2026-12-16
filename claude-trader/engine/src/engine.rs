@@ -376,9 +376,11 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     apply_user_overrides(&mut opts.config, &db);
     // the stock venue (paper only): it sleeps unless Stocks is switched on and Alpaca keys are saved
     crate::stocks::settings::Settings::seed_focus(&db, &opts.config.stocks.focus);
-    let stocks = crate::stocks::runtime::StocksEngine::new(db.clone(), hub.clone(), Arc::new(crate::stocks::secrets::StockSecrets::system(opts.secrets_path())), Arc::new(crate::stocks::http::Real));
+    let memory_file = (opts.db_path != ":memory:").then(|| opts.layout().pattern_memory().to_string_lossy().to_string());
+    let stocks = crate::stocks::runtime::StocksEngine::with_memory(db.clone(), hub.clone(), Arc::new(crate::stocks::secrets::StockSecrets::system(opts.secrets_path())), Arc::new(crate::stocks::http::Real), memory_file.as_deref());
     if opts.replay.is_none() {
         tokio::spawn(stocks.clone().run(stop.clone()));
+        stocks.start_background(stop.clone());
     }
     let rpc = Arc::new(Rpc::new(&opts.rpc_url, 6.0));
     hub.log(format!("engine: rpc endpoint {}", rpc.masked_url()));

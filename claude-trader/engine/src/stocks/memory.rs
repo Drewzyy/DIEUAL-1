@@ -69,6 +69,9 @@ pub struct Memory {
     stop: AtomicBool,
     battery: Mutex<(i64, Option<bool>)>,
     view_cache: Mutex<(i64, String)>,
+    /// Set by the dashboard commands; the background loop picks them up.
+    pub want_check: AtomicBool,
+    pub want_load: AtomicBool,
 }
 
 impl Memory {
@@ -81,7 +84,7 @@ impl Memory {
             mean_gain: v["meanGain"].as_f64().unwrap_or(0.0),
             ts: v["ts"].as_i64().unwrap_or(0),
         });
-        Memory { store, indexes: Mutex::new(BTreeMap::new()), dirty: AtomicBool::new(true), progress: Default::default(), verdict: Mutex::new(verdict), tt: Mutex::new(TtState::default()), live: Mutex::new(BTreeMap::new()), heavy: AtomicBool::new(false), stop: AtomicBool::new(false), battery: Mutex::new((0, None)), view_cache: Mutex::new((0, String::new())) }
+        Memory { store, indexes: Mutex::new(BTreeMap::new()), dirty: AtomicBool::new(true), progress: Default::default(), verdict: Mutex::new(verdict), tt: Mutex::new(TtState::default()), live: Mutex::new(BTreeMap::new()), heavy: AtomicBool::new(false), stop: AtomicBool::new(false), battery: Mutex::new((0, None)), view_cache: Mutex::new((0, String::new())), want_check: AtomicBool::new(false), want_load: AtomicBool::new(false) }
     }
 
     pub fn store(&self) -> Option<Arc<MemStore>> {
