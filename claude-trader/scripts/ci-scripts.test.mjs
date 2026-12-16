@@ -130,3 +130,28 @@ test("the live gate script still passes (the daily loss switch added no live sig
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /live-gate ok/);
 });
+
+// ---- live gate for stocks: planted lines must fail, paper and data hosts must pass
+import { spawnSync } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+
+function gateOn(line) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "gate-"));
+  fs.mkdirSync(path.join(root, "scripts"));
+  fs.mkdirSync(path.join(root, "engine/src/stocks"), { recursive: true });
+  fs.copyFileSync(new URL("./check-live-gate.sh", import.meta.url), path.join(root, "scripts/check-live-gate.sh"));
+  fs.writeFileSync(path.join(root, "engine/src/stocks/x.rs"), line + "\n");
+  const r = spawnSync("bash", [path.join(root, "scripts/check-live-gate.sh")], { encoding: "utf8" });
+  fs.rmSync(root, { recursive: true, force: true });
+  return r.status;
+}
+
+test("live gate refuses stock order submit and the live Alpaca host, allows paper and data hosts", () => {
+  assert.equal(gateOn('let u = "https://api.' + 'alpaca.markets/v2/account";'), 1);
+  assert.equal(gateOn('let u = format!("{base}/v2/' + 'orders");'), 1);
+  assert.equal(gateOn("fn submit" + "_order() {}"), 1);
+  assert.equal(gateOn('let u = "https://paper-api.alpaca.markets/v2/account";'), 0);
+  assert.equal(gateOn('let u = "https://data.alpaca.markets/v2/stocks/bars";'), 0);
+  assert.equal(gateOn('let u = "wss://stream.data.alpaca.markets/v2/iex";'), 0);
+});

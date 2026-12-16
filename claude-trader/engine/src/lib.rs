@@ -57,6 +57,7 @@ pub mod allocator;
 pub mod twins;
 pub mod curriculum;
 pub mod resource;
+pub mod stocks;
 
 pub use config::Config;
 pub use events::{AgentId, AgentStatus, EngineEvent, StatusColor};

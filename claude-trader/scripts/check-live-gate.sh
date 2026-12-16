@@ -21,5 +21,17 @@ if [ -n "$HITS" ]; then
   echo "$HITS" >&2
   exit 1
 fi
+
+# Stocks (added later, only ever more strict): no stock order submit path at all outside engine/src/live/, and no reference to the
+# live (non paper) Alpaca trading host. The paper host and the data hosts do not match the second pattern.
+STOCK_PATTERNS='/v2/orders|(^|[^a-zA-Z.-])api\.alpaca\.markets|alpaca[_-]?live|submit_order|place_order'
+SHITS="$(grep -rnE --include='*.rs' --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' \
+  --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist \
+  "$STOCK_PATTERNS" "${DIRS[@]}" 2>/dev/null | grep -v '^engine/src/live/')"
+if [ -n "$SHITS" ]; then
+  echo "live-gate FAILED: stock order or live Alpaca host pattern found outside engine/src/live/:" >&2
+  echo "$SHITS" >&2
+  exit 1
+fi
 echo "live-gate ok: no live signing/sending code outside engine/src/live/"
 exit 0
