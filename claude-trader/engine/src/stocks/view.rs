@@ -90,6 +90,17 @@ pub struct TwinView {
     pub avg_ret: f64,
 }
 
+/// A short summary of the pattern memory and Time Travel for the agent graph.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemBrief {
+    pub pattern_line: String,
+    pub vote_active: bool,
+    pub memory_ready: bool,
+    pub tt_line: String,
+    pub tt_running: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StocksView {
@@ -132,4 +143,5 @@ pub struct StocksView {
     pub news: Vec<NewsView>,
     pub twins: Vec<TwinView>,
     pub recent: Vec<ClosedTrade>,
+    pub mem: MemBrief,
 }

@@ -16,6 +16,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+trait PipeOr {
+    fn pipe_or(self, d: &str) -> String;
+}
+impl PipeOr for String {
+    fn pipe_or(self, d: &str) -> String {
+        if self.is_empty() { d.to_string() } else { self }
+    }
+}
+
 const WEEK_MS: i64 = 7 * 86_400_000;
 
 /// What the replay thread needs to know about the app, read fresh every second.
@@ -218,6 +227,10 @@ impl Memory {
 
     // ------------------------------------------------------------------ the history job
 
+    pub fn reset_cache(&self) {
+        self.view_cache.lock().unwrap().0 = 0;
+    }
+
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -348,6 +361,32 @@ impl Memory {
 
     // ------------------------------------------------------------------ the view
 
+    /// Two short lines for the agent graph.
+    pub fn brief(&self, s: &Settings, now: i64) -> super::view::MemBrief {
+        let _ = now;
+        let live = self.live.lock().unwrap().len();
+        let active = self.vote_active(s);
+        let ready = !self.indexes.lock().unwrap().is_empty() || self.store.as_ref().map(|st| !st.scen_days(s.focus.symbols.first().map(|x| x.as_str()).unwrap_or("SPY")).is_empty()).unwrap_or(false);
+        let pattern_line = if !s.memory.enabled {
+            "Pattern memory is off".to_string()
+        } else if !ready {
+            self.progress.lock().unwrap().message.clone().chars().take(60).collect::<String>().trim().to_string().pipe_or("History not loaded yet")
+        } else if active {
+            format!("Vote active, {live} live reads")
+        } else {
+            format!("Vote in shadow, {live} live reads")
+        };
+        let t = self.tt_state();
+        let tt_line = if !s.time_travel.enabled {
+            "Time Travel is off".to_string()
+        } else if t.running {
+            format!("Replaying {} at {}", t.date.clone().unwrap_or_default(), t.clock)
+        } else {
+            format!("Waiting: {}", t.paused.clone().unwrap_or_else(|| "for the market to close".into()))
+        };
+        super::view::MemBrief { pattern_line, vote_active: active, memory_ready: ready, tt_line, tt_running: t.running }
+    }
+
     /// JSON for the two dashboard widgets. Cached for 3 seconds.
     pub fn view_json(&self, s: &Settings, now: i64) -> String {
         {
@@ -374,6 +413,7 @@ impl Memory {
             "verdict": verdict,
             "loader": self.progress.lock().unwrap().clone(),
             "eventNote": super::econ::caveat(),
+            "settings": {"memory": s.memory, "timeTravel": s.time_travel},
             "tt": self.tt_state(),
             "live": self.live.lock().unwrap().values().cloned().collect::<Vec<_>>(),
         });

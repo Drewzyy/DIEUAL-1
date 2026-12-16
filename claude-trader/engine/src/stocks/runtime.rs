@@ -97,7 +97,7 @@ impl StocksEngine {
     fn ctx(&self) -> ViewCtx {
         let r = self.run.lock().unwrap();
         let st = self.secrets.status();
-        ViewCtx { connected: r.connected, status: r.status.clone(), keys_saved: st.alpaca_saved, email_saved: self.db.kv_get(super::EMAIL_KEY).is_some(), finnhub_saved: st.finnhub_saved, crypto_enabled: settings::crypto_enabled(&self.db), reviewed: settings::reviewed(&self.db) }
+        ViewCtx { connected: r.connected, status: r.status.clone(), keys_saved: st.alpaca_saved, email_saved: self.db.kv_get(super::EMAIL_KEY).is_some(), finnhub_saved: st.finnhub_saved, crypto_enabled: settings::crypto_enabled(&self.db), reviewed: settings::reviewed(&self.db), mem: self.mem.brief(&self.core.lock().unwrap().settings, now_ms()) }
     }
 
     pub fn emit_view(&self) {
@@ -185,6 +185,7 @@ impl StocksEngine {
                                 s.account = c.settings.account;
                                 s.save(&self.db);
                                 c.set_settings(s);
+                                self.mem.reset_cache();
                                 "saved".to_string()
                             }
                             Err(e) => e,

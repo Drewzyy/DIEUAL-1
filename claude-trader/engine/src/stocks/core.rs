@@ -75,6 +75,7 @@ pub struct ViewCtx {
     pub finnhub_saved: bool,
     pub crypto_enabled: bool,
     pub reviewed: u32,
+    pub mem: MemBrief,
 }
 
 pub struct Core {
@@ -901,6 +902,7 @@ impl Core {
             news: self.news.iter().cloned().collect(),
             twins,
             recent: self.recent.iter().take(15).cloned().collect(),
+            mem: ctx.mem.clone(),
         }
     }
 
