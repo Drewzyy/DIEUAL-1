@@ -47,7 +47,10 @@ pub enum Relation {
     Same,
     /// The extension is older: ask it to reload (it then reads the new files from the stable folder).
     Older,
-    /// The extension is NEWER than the files, or its version is unreadable: it is loaded from somewhere else. The person must load it from the stable folder once.
+    /// The extension is NEWER than the files (for example the app was reinstalled at an older version after a newer one had
+    /// written the stable folder). Not a wrong folder: nothing to do, and a reload would not help.
+    Newer,
+    /// Its version is unreadable: it is loaded from somewhere else. The person must load it from the stable folder once.
     OtherFolder,
 }
 
@@ -55,7 +58,8 @@ pub fn relation(ext: &str, disk: &str) -> Relation {
     match cmp_versions(ext, disk) {
         Some(Ordering::Equal) => Relation::Same,
         Some(Ordering::Less) => Relation::Older,
-        _ => Relation::OtherFolder,
+        Some(Ordering::Greater) => Relation::Newer,
+        None => Relation::OtherFolder,
     }
 }
 
@@ -216,7 +220,8 @@ mod tests {
         assert!(parse_version("-1.2").is_none());
         assert_eq!(relation("0.1.4", "0.1.5"), Relation::Older);
         assert_eq!(relation("0.1.5", "0.1.5"), Relation::Same);
-        assert_eq!(relation("0.2.0", "0.1.5"), Relation::OtherFolder);
+        assert_eq!(relation("0.2.0", "0.1.5"), Relation::Newer);
+        assert_eq!(relation("0.1.87", "0.1.85"), Relation::Newer, "a newer extension is not a wrong folder");
         assert_eq!(relation("weird", "0.1.5"), Relation::OtherFolder);
     }
 

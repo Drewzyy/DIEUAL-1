@@ -91,8 +91,12 @@ export function UpdaterProvider({ openPositions, children }: { openPositions: nu
         else setState((s) => (s.phase === "ready" ? { ...s, phase: "idle" } : s));
         return false;
       } catch (e) {
-        if (!quiet) {
-          const m = updateErrorMessage(clean(e));
+        const m = updateErrorMessage(clean(e));
+        if (m.kind === "no-platform") {
+          // not an error: keep the normal schedule and show a calm note only when the person pressed Check
+          if (!quiet) set({ phase: "uptodate", current: await currentVersion(), version: "", message: m.message, kind: "", fallback: false });
+          else setState((s) => (s.phase === "ready" ? { ...s, phase: "idle" } : s));
+        } else if (!quiet) {
           set({ phase: "error", current: await currentVersion(), message: m.message, kind: m.kind, fallback: true });
         }
         return false;
@@ -201,7 +205,7 @@ export function UpdaterProvider({ openPositions, children }: { openPositions: nu
   // "Up to date" is a brief toast
   useEffect(() => {
     if (state.phase !== "uptodate") return;
-    const t = setTimeout(() => setState((s) => (s.phase === "uptodate" ? { ...s, phase: "idle" } : s)), 4000);
+    const t = setTimeout(() => setState((s) => (s.phase === "uptodate" ? { ...s, phase: "idle" } : s)), state.message.startsWith("Your Mac") ? 12000 : 4000);
     return () => clearTimeout(t);
   }, [state.phase]);
 

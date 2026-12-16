@@ -4,6 +4,9 @@
 
 export const NOT_SET_UP = "Auto-update isn't set up yet. Add the signing key on GitHub (see Settings > About)";
 
+/** Shown (as a normal note, not an error) when the newest release has no build for this computer yet. */
+export const NO_PLATFORM = "Your Mac is on the newest Mac build. A newer Mac build is still waiting on GitHub; it will update automatically when it's ready.";
+
 /** The steps shown under that message and in Settings > About. */
 export const NOT_SET_UP_STEPS = [
   "Open your repository on GitHub, then Settings, Secrets and variables, Actions.",
@@ -13,10 +16,12 @@ export const NOT_SET_UP_STEPS = [
   "No key yet? Run npx tauri signer generate -w claude-trader.key, add its private text as the secret, and ask Claude to put the new public key in the app.",
 ];
 
-export type UpdateErrorKind = "not-set-up" | "offline" | "signature" | "bad-release" | "other";
+export type UpdateErrorKind = "no-platform" | "not-set-up" | "offline" | "signature" | "bad-release" | "other";
 
 export function classifyUpdateError(raw: string): UpdateErrorKind {
   const r = String(raw ?? "");
+  // the newest release has no file for this computer (for example the Mac build did not run on GitHub): not an error
+  if (/fallback platforms|None of the fallback|were found in the response|platform.{0,40}(not found|missing)/i.test(r)) return "no-platform";
   if (/error sending request|dns error|failed to lookup|connection (refused|reset|closed)|timed out|timeout|network|offline|unreachable|os error/i.test(r)) return "offline";
   if (/valid release json|release.?not.?found|\b404\b|\b403\b|not found|no release/i.test(r)) return "not-set-up";
   if (/signature|minisign|pubkey|public key/i.test(r)) return "signature";
@@ -27,6 +32,8 @@ export function classifyUpdateError(raw: string): UpdateErrorKind {
 export function updateErrorMessage(raw: string): { kind: UpdateErrorKind; message: string } {
   const kind = classifyUpdateError(raw);
   switch (kind) {
+    case "no-platform":
+      return { kind, message: NO_PLATFORM };
     case "not-set-up":
       return { kind, message: NOT_SET_UP };
     case "offline":

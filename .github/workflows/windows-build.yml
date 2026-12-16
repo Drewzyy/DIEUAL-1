@@ -141,9 +141,9 @@ jobs:
           if-no-files-found: error
 
   build-mac:
-    # macOS, one universal app (Apple chip and Intel). Not signed with an Apple developer ID and not notarized:
+    # macos-14 (Apple silicon) is used instead of macos-latest: it is the pool GitHub usually has free. One universal app (Apple chip and Intel). Not signed with an Apple developer ID and not notarized:
     # the first open needs right-click > Open. The in-app updater still works, it uses Tauri's own signature.
-    runs-on: macos-latest
+    runs-on: macos-14
     defaults:
       run:
         working-directory: claude-trader/app

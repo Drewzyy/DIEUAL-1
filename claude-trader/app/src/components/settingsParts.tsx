@@ -514,7 +514,7 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
       {ext?.paired && ext.link === "reloading" && <div className="result" role="status" data-testid="ext-reloading">The extension is older than the files on disk (v{ext.version} and v{ext.diskVersion}). The app asked it to reload.</div>}
       {ext?.paired && ext.connected && ext.link === "manual" && st && (
         <div className="result bad" role="alert" data-testid="ext-manual">
-          <b>Please reload the extension from the new folder once.</b> It runs files from another folder, so it cannot update itself.
+          <b>Please reload the extension from the new folder once.</b> It runs files from another folder, so it cannot update itself (Chrome has v{ext.version}, the app's folder has v{ext.diskVersion}).
           <ol className="steps">
             <li>In Chrome open <b>chrome://extensions</b>.</li>
             <li>Remove the old Claude Trader extension (press Remove on its card).</li>
@@ -690,7 +690,7 @@ export function About() {
         </div>
         <p className="note">{MAC_INSTALL_NOTE}</p>
       </details>
-      {phase === "uptodate" && <div className="result ok" role="status">You're up to date (version {shown}).</div>}
+      {phase === "uptodate" && <div className="result ok" role="status">{u.state.message.startsWith("Your Mac") ? u.state.message : `You're up to date (version ${shown}).`}</div>}
       {(phase === "ready" || phase === "confirm") && <div className="result" role="status"><b>Version {version} is ready.</b> Press Update and restart. Open paper positions are closed the normal way first.{u.openPositions > 0 && ` ${u.openPositions} position${u.openPositions === 1 ? " is" : "s are"} open now.`}</div>}
       {active && (
         <div className="result" role="status">

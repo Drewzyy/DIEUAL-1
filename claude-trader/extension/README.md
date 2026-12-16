@@ -27,7 +27,7 @@ After that it connects by itself whenever the app is open. If the app is closed 
 
 - At every start the app copies its bundled extension files into the stable folder, only when the bundled version differs. Files are written to a temp name and renamed, `manifest.json` last, the folder is never deleted and the manifest `key` (the pinned ID) is checked after the copy.
 - When a connected extension is older than the files on disk, the app sends `reload`, the extension calls `chrome.runtime.reload()` (at most once per 2 minutes) and reconnects with the new version. The app shows "Extension updated to vX".
-- If it comes back with the same old version, or is newer than the files, it is loaded from another folder. The app says "Please reload the extension from the new folder once": remove it in `chrome://extensions`, Load unpacked from the stable folder, pair again.
+- If it comes back with the same old version, or reports a version that is not a version number, it is loaded from another folder. An extension that is NEWER than the files (the app is older than the extension) is not a wrong folder: nothing is shown and nothing is reloaded. The app says "Please reload the extension from the new folder once": remove it in `chrome://extensions`, Load unpacked from the stable folder, pair again.
 - CI sets the manifest version to the app version (`0.1.<run>`).
 
 ## Status and pages

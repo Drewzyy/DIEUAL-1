@@ -79,7 +79,7 @@ pub fn version_step(ext: &str, disk: &str, reload_sent_for: Option<&str>) -> Ver
         return VersionStep::Fine; // the app has not put files on disk (a test run): never ask for a reload
     }
     match relation(ext, disk) {
-        Relation::Same => VersionStep::Fine,
+        Relation::Same | Relation::Newer => VersionStep::Fine, // newer than the files: the app is the older one, nothing to reload
         Relation::Older if reload_sent_for != Some(ext) => VersionStep::Reload,
         Relation::Older | Relation::OtherFolder => VersionStep::Manual,
     }
@@ -1212,8 +1212,10 @@ mod tests {
         assert_eq!(version_step("0.1.5", "0.1.5", Some("0.1.4")), VersionStep::Fine);
         // asked once and it came back as the same old version: it loads from another folder
         assert_eq!(version_step("0.1.4", "0.1.5", Some("0.1.4")), VersionStep::Manual);
-        // newer than the files, or not a version: never a reload, the person loads the stable folder once
-        assert_eq!(version_step("0.2.0", "0.1.5", None), VersionStep::Manual);
+        // newer than the files: not a wrong folder (the app is older than the extension), nothing to do
+        assert_eq!(version_step("0.1.87", "0.1.85", None), VersionStep::Fine);
+        assert_eq!(version_step("0.2.0", "0.1.5", None), VersionStep::Fine);
+        // not a version: never a reload, the person loads the stable folder once
         assert_eq!(version_step("", "0.1.5", None), VersionStep::Manual);
         // the app has put nothing on disk (tests, engine-cli): never ask
         assert_eq!(version_step("0.0.1", "", None), VersionStep::Fine);
@@ -1269,7 +1271,7 @@ mod tests {
     async fn newer_equal_and_unknown_versions_never_get_a_reload() {
         let (b, _h, db, _f, addr, _) = start().await;
         set_disk(&db, "0.1.50");
-        for (ver, link) in [("0.1.50", "ok"), ("0.2.0", "manual"), ("0.1.51", "manual")] {
+        for (ver, link) in [("0.1.50", "ok"), ("0.2.0", "ok"), ("0.1.51", "ok")] {
             let (mut ws, _t) = paired_client(addr, &db).await;
             say(&mut ws, json!({"t": "info", "version": ver, "id": 1})).await;
             assert_eq!(next_t(&mut ws, "info").await["reload"], false, "{ver}");
