@@ -110,6 +110,7 @@ export function routeFor(id: string): Target {
     case "startup": return { view: "simple", anchor: "extension" };
     case "storage": return { view: "simple", anchor: "datafolder" };
     case "about": return { view: "simple", anchor: "updates" };
+    case "stocks": return { view: "simple", anchor: "stocks" };
     case "connections": return { view: "simple", anchor: "connections" };
     case "connectors": return { view: "simple", anchor: "connectors" };
     case "tips": return { view: "simple", anchor: "tips" };
@@ -181,6 +182,7 @@ export function manualEntries(): SearchEntry[] {
     simple("autoupdate", "Install updates by themselves", "Installs a signed update when no position is open.", "auto update upgrade install restart"),
     simple("updates", "Updates and version", "The app version and the Check for updates button.", "version build check update"),
     simple("helius", "Helius key", "A free key that gives the app a faster, steadier line to Solana.", "key api rpc connection secret test save remove"),
+    simple("stocks", "Stocks: Alpaca keys, Finnhub and SEC email", "Paste your Alpaca paper keys, test the connection, add the optional news key and the SEC contact email.", "stocks stock market alpaca finnhub sec edgar email key secret paper keys test shares etf"),
     simple("extension", "Chrome extension", "Status and pairing of the Chrome extension.", "chrome browser pair pairing code unpair side panel install extension"),
     simple("followed", "Followed X accounts", "Accounts you trust to name coins early. Only a thesis signal, never a buy by itself.", "x twitter follow kol handle account thesis"),
     simple("connectors", "Obsidian, Discord and webhook", "Optional links that copy recorded facts to other apps. They cannot place a trade.", "obsidian vault notes discord webhook notify alert connector markdown"),

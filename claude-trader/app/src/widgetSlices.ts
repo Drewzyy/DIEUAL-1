@@ -3,6 +3,11 @@
 import type { EngineState } from "./useEngine.ts";
 
 export const SLICES: Record<string, (keyof EngineState)[]> = {
+  stocksbar: ["stocks"],
+  stockspos: ["stocks"],
+  stockslanes: ["stocks"],
+  stockswatch: ["stocks"],
+  stocksnews: ["stocks"],
   graph: ["agents", "decisions", "pulses", "xmon", "feed"],
   feed: ["activity"],
   funnel: ["funnel", "flow"],

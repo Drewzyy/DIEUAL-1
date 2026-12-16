@@ -232,6 +232,18 @@ export function buildTopics(c: Config): Topic[] {
       ],
     },
     {
+      id: "stocks", title: "Stocks (paper)", intro: "US stocks and ETFs alongside crypto. Pretend money only in this version.",
+      entries: [
+        { q: "What does Stocks do?", a: ["It watches about 20 large, busy stocks and ETFs plus up to 10 that gapped up in the morning, using Alpaca's free price feed. Nine strategies look at the same symbols and each takes its own pretend trades, so you can see which idea pays after costs.", "It never sends an order to any broker. Fills are simulated with the spread, a little slippage and the small stock fees (SEC and FINRA) on sells."] },
+        { q: "How do I set it up?", a: ["1. Make a free Alpaca account at alpaca.markets. 2. Switch to the Paper account and generate API keys. 3. Paste the Key ID and Secret in Settings, Connections, Stocks, and press Save, then Test connection. 4. Turn Stocks on in the Markets box on the Dashboard."] },
+        { q: "Crypto mode and Stocks mode", a: ["Both can run at once. Each has its own pretend balance, trades and loss tracking. The Crypto switch stops new crypto trades when off (open ones are still managed). The Stocks switch stops the stock engine, and it disconnects when the market is closed.", "Money is Paper for both. Real money for stocks is locked until 100 stock paper trades have been reviewed, and it is not built yet."] },
+        { q: "Why are there few trades some days?", a: ["The market is open 6.5 hours, and each strategy enters a symbol at most once a day. Expect far fewer trades than crypto. Paper mode takes every trade it can, with no daily loss stop (you can change this in Settings, Stocks)."] },
+        { q: "What is T+1 and the day trading rule?", a: ["Stock sales settle the next trading day. In a cash account you cannot spend unsettled money, and the app respects that when the account type is Cash. The old pattern day trader rule and its 25,000 dollar minimum were replaced in 2026 by margin checks at the broker, so the app reads buying power instead of counting day trades."] },
+        { q: "Is the free price feed good enough?", a: ["It covers one exchange (IEX), so volume, VWAP and relative volume are rougher than the paid feed, and some small stocks go quiet. The app treats a quote that stops updating as a possible halt and waits instead of selling at a made up price."] },
+        { q: "Does news make it trade?", a: ["No. A headline gets a score from a fixed keyword list, fades over 30 minutes, and only counts if price and volume confirm. The app also records what the price did 5, 15 and 60 minutes later so you can see if the keywords predict anything. Most of the move usually happens in seconds, before a free feed arrives."] },
+      ],
+    },
+    {
       id: "scams", title: "Scams and traps", intro: "What Scam Shield looks for.",
       entries: [
         { q: "Rug pull", a: ["The creator or insiders sell everything and the price collapses. Buyers are left holding coins nobody wants."] },
@@ -308,6 +320,11 @@ export function buildTopics(c: Config): Topic[] {
 }
 
 export const GLOSSARY: Term[] = [
+  { term: "VWAP", def: "The average price of the day weighted by volume. Many traders treat price above it as strength and below it as weakness." },
+  { term: "Relative volume", def: "Volume so far today divided by the usual volume by the same time of day. Above 1.5 means unusually busy." },
+  { term: "Opening range", def: "The high and low of the first 5 or 15 minutes after the market opens. A close above the high is a breakout." },
+  { term: "Gap", def: "How far a stock opens above or below yesterday's close, in percent." },
+  { term: "T+1", def: "Stock sales settle one trading day later, so the money is spendable the next day in a cash account." },
   { term: "RugCheck", def: "A free website that rates new coins. When it is busy or has no report yet, the app checks the coin on the blockchain itself and buys at half size." },
   { term: "X post / X profile", def: "A link to one post on X (Twitter) or to a coin's X account page. The app labels each link so you know which." },
   { term: "X Monitor", def: "Reads a coin's X page through the Chrome extension and scores its community from 0 to 100. It adds at most 15 points and can block copies, reused accounts and bot crowds." },

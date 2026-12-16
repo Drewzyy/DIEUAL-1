@@ -240,6 +240,7 @@ export function demoExtension(mode: string | null): EngineEvent {
 
 export function demoEvents(): EngineEvent[] {
   const ev: EngineEvent[] = [demoExtension(typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("ext") : null)];
+  ev.push(demoStocks());
   const coins: [string, string, string, string, string][] = [
     ["MOONCAT", "Moon Cat", "https://example.org/mooncat", "https://x.com/mooncat", "https://t.me/mooncat"],
     ["PEPEX", "Pepe X", "", "https://x.com/pepex", ""],
@@ -407,4 +408,37 @@ export function demoEvents(): EngineEvent[] {
     ],
   });
   return ev;
+}
+
+
+/** DEMO stock venue: made up numbers, clearly labelled in the status line. */
+function demoStocks(): EngineEvent {
+  const lanes = [
+    ["orb5", "Opening range breakout, 5 minutes", 14, 6, 41.2, 0.0021], ["orb15", "Opening range breakout, 15 minutes", 9, 3, -12.4, -0.0008],
+    ["vwap-pullback", "VWAP trend pullback", 11, 6, 22.9, 0.0012], ["vwap-reversion", "VWAP mean reversion", 8, 3, -5.1, -0.0004],
+    ["gap-and-go", "Gap and go", 4, 1, -9.7, -0.0031], ["rvol-momentum", "Relative volume momentum", 12, 6, 18.3, 0.0011],
+    ["spy-last-half", "SPY last half hour", 5, 3, 6.0, 0.0006], ["news-momentum", "News momentum", 2, 1, 1.2, 0.0004], ["rsi2-daily", "Daily RSI(2) reversion (swing)", 1, 1, 12.5, 0.011],
+  ] as const;
+  return {
+    type: "stocks", ts: NOW, enabled: true, cryptoEnabled: true, money: "paper", realLocked: "Locked until 100 stock paper trades are reviewed (12 so far).", keysSaved: true, emailSaved: true, finnhubSaved: false,
+    connected: true, status: "DEMO: connected to the Alpaca data stream (made up numbers).", session: "regular", minutesToClose: 187, nextOpenMs: null, symbols: 24, cap: 30,
+    cash: 9120, unsettled: 0, equity: 10095.4, startCash: 10000, unrealized: 25.4, pnlToday: 41.5, pnlTotal: 95.4, tradesToday: 7, tradesTotal: 66, openCount: 3, paperUnlimited: true, halted: false, killed: false, reviewed: 12, reviewTarget: 100,
+    lanes: lanes.map(([id, name, trades, wins, pnl, avg]) => ({ id, name, evidence: "DEMO evidence text. Evidence: weak.", enabled: true, swing: id === "rsi2-daily", trades, wins, open: id === "orb5" ? 1 : 0, pnl, pnlToday: pnl / 4, avgRet: avg, ciLow: avg - 0.004, ciHigh: avg + 0.004, verdict: "Not enough trades yet to judge (needs 20)." })),
+    positions: [
+      { id: 1, lane: "orb5", symbol: "NVDA", shares: 8, entryPx: 131.2, lastPx: 132.4, stop: 129.9, target: null, pnl: 9.6, entryMs: NOW - 1_200_000, swing: false },
+      { id: 2, lane: "rvol-momentum", symbol: "AMD", shares: 12, entryPx: 164.1, lastPx: 164.9, stop: 162.2, target: null, pnl: 9.6, entryMs: NOW - 800_000, swing: false },
+      { id: 3, lane: "vwap-pullback", symbol: "SPY", shares: 3, entryPx: 602.3, lastPx: 602.9, stop: 600.1, target: 606.7, pnl: 1.8, entryMs: NOW - 400_000, swing: false },
+    ],
+    watch: [
+      { symbol: "SPY", price: 602.9, spreadBps: 0.3, rvol: 1.3, gapPct: 0.2, vwap: 602.1, vwapDistPct: 0.13, rsi2: 71, ema9: 602.4, ema20: 601.8, atrPct: 0.9, or5High: 601.9, or5Low: 600.7, dayHigh: 603.1, inPlay: false, stale: false, gapper: false },
+      { symbol: "NVDA", price: 132.4, spreadBps: 0.8, rvol: 2.1, gapPct: 1.4, vwap: 131.0, vwapDistPct: 1.07, rsi2: 88, ema9: 131.8, ema20: 131.0, atrPct: 2.4, or5High: 131.1, or5Low: 129.9, dayHigh: 132.6, inPlay: true, stale: false, gapper: false },
+      { symbol: "ABCD", price: 12.4, spreadBps: 6.1, rvol: 3.4, gapPct: 7.9, vwap: 12.1, vwapDistPct: 2.5, rsi2: 94, ema9: 12.3, ema20: 12.0, atrPct: 5.1, or5High: 12.2, or5Low: 11.7, dayHigh: 12.6, inPlay: true, stale: false, gapper: true },
+    ],
+    news: [
+      { id: "demo:1", ts: NOW - 240_000, source: "Benzinga via Alpaca", headline: "DEMO: Acme beats estimates and raises guidance", url: "", symbols: ["ABCD"], score: 4.5, class: "guidance raise", flags: [], ret5: null, ret15: null, ret60: null },
+      { id: "demo:2", ts: NOW - 3_000_000, source: "SEC 8-K", headline: "DEMO: XYZ filed an 8-K: unregistered sale of shares", url: "", symbols: ["XYZ"], score: -2, class: "unregistered sale of shares", flags: ["offering or dilution"], ret5: -0.4, ret15: -0.9, ret60: -1.6 },
+    ],
+    twins: [{ lane: "orb5", exit: "stop and 2R target", trades: 14, avgRet: 0.0031 }, { lane: "orb5", exit: "hold to the close", trades: 14, avgRet: 0.0009 }],
+    recent: [{ lane: "orb5", symbol: "TSLA", shares: 4, entryMs: NOW - 5_000_000, exitMs: NOW - 3_800_000, entryPx: 240.1, exitPx: 242.0, fees: 0.03, pnl: 7.57, ret: 0.0079, reason: "target" }],
+  };
 }

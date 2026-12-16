@@ -16,6 +16,7 @@ import { ChampionCard } from "./Allocator";
 import { openSection } from "../nav";
 import { XCommunityCard, ThesisCard, FollowedCard } from "./XMonitor";
 import { MarketChip } from "./Market";
+import { StocksBar, StocksLanes, StocksNews, StocksPositions, StocksWatch } from "./Stocks";
 
 const label = (id: string) => WIDGETS.find((w) => w.id === id)?.label ?? id;
 
@@ -40,6 +41,11 @@ const WidgetView = memo(
       case "lab": return <LabCard engine={engine} openSettings={() => openSection("lab")} />;
       case "fees": return <FeesCard lane={engine.stats?.lanes[0]} />;
       case "performance": return <PerformanceCard engine={engine} />;
+      case "stocksbar": return <StocksBar engine={engine} config={config} />;
+      case "stockspos": return <StocksPositions engine={engine} />;
+      case "stockslanes": return <StocksLanes engine={engine} />;
+      case "stockswatch": return <StocksWatch engine={engine} />;
+      case "stocksnews": return <StocksNews engine={engine} />;
       case "settings": return <SettingsSummary config={config} openSettings={openSettings} />;
       default: return null;
     }

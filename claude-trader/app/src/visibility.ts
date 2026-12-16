@@ -7,7 +7,7 @@ export const HIDDEN_CAP = 500;
 /** Event kinds where only the newest copy matters. Status is one per agent, handled below. */
 const LATEST_ONLY = new Set([
   "positions", "stats", "kill", "learning", "curriculum", "skipped", "extension", "feed-health", "funnel", "lab", "lanes",
-  "x-monitor", "flow", "insights", "market", "shield-summary",
+  "x-monitor", "flow", "insights", "market", "shield-summary", "stocks",
 ]);
 
 /**

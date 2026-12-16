@@ -1,4 +1,4 @@
-import type { TwinTable, ConnName, ConnStatus, NotifyEvents, BackfillResult, BuildInfo, Config, ConnTest, EngineEvent, KeyStatus, StartupView, ExtTest, FeedMode, XSettings, UpdateCheck, UpdaterInfo, VaultSettings, VaultStatus, VaultTest } from "./types";
+import type { StockKeys, StockConnTest, TwinTable, ConnName, ConnStatus, NotifyEvents, BackfillResult, BuildInfo, Config, ConnTest, EngineEvent, KeyStatus, StartupView, ExtTest, FeedMode, XSettings, UpdateCheck, UpdaterInfo, VaultSettings, VaultStatus, VaultTest } from "./types";
 import { demoEvents, demoUpdate } from "./demo";
 import defaultConfig from "../../config.json";
 
@@ -145,6 +145,15 @@ export interface Api {
   heliusSave(key: string): Promise<KeyStatus>;
   heliusTest(key: string): Promise<ConnTest>;
   heliusRemove(): Promise<KeyStatus>;
+  /** Stocks (paper only): keys live in the computer's secure storage and never come back to the page. */
+  stocksKeys(): Promise<StockKeys>;
+  stocksSaveAlpaca(keyId: string, secret: string): Promise<StockKeys>;
+  stocksRemoveAlpaca(): Promise<StockKeys>;
+  stocksSaveFinnhub(key: string): Promise<StockKeys>;
+  stocksRemoveFinnhub(): Promise<StockKeys>;
+  stocksSaveEmail(email: string): Promise<StockKeys>;
+  stocksTestAlpaca(): Promise<StockConnTest>;
+  stocksTestFinnhub(): Promise<string>;
   buildInfo(): Promise<BuildInfo>;
   checkUpdates(): Promise<UpdateCheck>;
   openLink(url: string): void;
@@ -282,6 +291,14 @@ function tauriApi(): Api {
     heliusSave: (key) => call("save_helius_key", { key }),
     heliusTest: (key) => call("test_helius_key", { key: key || null }),
     heliusRemove: () => call("remove_helius_key"),
+    stocksKeys: () => call("stocks_key_status"),
+    stocksSaveAlpaca: (keyId, secret) => call("stocks_save_alpaca_keys", { keyId, secret }),
+    stocksRemoveAlpaca: () => call("stocks_remove_alpaca_keys"),
+    stocksSaveFinnhub: (key) => call("stocks_save_finnhub_key", { key }),
+    stocksRemoveFinnhub: () => call("stocks_remove_finnhub_key"),
+    stocksSaveEmail: (email) => call("stocks_save_sec_email", { email }),
+    stocksTestAlpaca: () => call("stocks_test_alpaca"),
+    stocksTestFinnhub: () => call("stocks_test_finnhub"),
     buildInfo: () => call("build_info"),
     checkUpdates: () => call("check_for_updates"),
     openLink: (url) => {
@@ -391,6 +408,14 @@ function localApi(demo: boolean): Api {
   const needApp = () => {
     if (!demo) throw new Error("This only works in the desktop app.");
   };
+  const stockSaved = { alpaca: "", finnhub: "", email: "" };
+  const stockKeys = (): StockKeys => ({
+    alpacaSaved: !!stockSaved.alpaca,
+    alpacaHint: stockSaved.alpaca ? `saved, ends in ...${stockSaved.alpaca.slice(-4)}` : "No keys saved",
+    finnhubSaved: !!stockSaved.finnhub,
+    finnhubHint: stockSaved.finnhub ? `saved, ends in ...${stockSaved.finnhub.slice(-4)}` : "No key saved",
+    secEmail: stockSaved.email,
+  });
   const status = (): KeyStatus =>
     saved
       ? { saved: true, hint: `saved, ends in ...${saved.slice(-4)}`, storage: "Windows Credential Manager (demo)", envOverride: false }
@@ -411,6 +436,38 @@ function localApi(demo: boolean): Api {
     heliusRemove: async () => {
       saved = "";
       return status();
+    },
+    stocksKeys: async () => stockKeys(),
+    stocksSaveAlpaca: async (keyId, secret) => {
+      if (!demo) throw new Error(BROWSER_MSG);
+      if (keyId.trim().length < 12 || secret.trim().length < 20) throw new Error("That does not look like an Alpaca Key ID and Secret.");
+      if (keyId.trim().toUpperCase().startsWith("AK")) throw new Error("That looks like a key for a real money account. This version of the app is paper only. Use the keys from the Paper Trading side of your Alpaca account (they start with PK).");
+      stockSaved.alpaca = keyId.trim();
+      return stockKeys();
+    },
+    stocksRemoveAlpaca: async () => {
+      stockSaved.alpaca = "";
+      return stockKeys();
+    },
+    stocksSaveFinnhub: async (key) => {
+      if (!demo) throw new Error(BROWSER_MSG);
+      stockSaved.finnhub = key.trim();
+      return stockKeys();
+    },
+    stocksRemoveFinnhub: async () => {
+      stockSaved.finnhub = "";
+      return stockKeys();
+    },
+    stocksSaveEmail: async (email) => {
+      if (!demo) throw new Error(BROWSER_MSG);
+      if (!/^[^@\s]+@[^@\s.]+\.[^@\s]+$/.test(email.trim())) throw new Error("Type your email address, like name@example.com.");
+      stockSaved.email = email.trim();
+      return stockKeys();
+    },
+    stocksTestAlpaca: async () => (demo && stockSaved.alpaca ? { ok: true, message: "Connected to the Paper account. Pretend balance $100000.00. The market is open right now. (DEMO)", equity: 100000, buyingPower: 200000, marketOpen: true } : { ok: false, message: demo ? "Save the Key ID and the Secret first." : BROWSER_MSG, equity: 0, buyingPower: 0, marketOpen: false }),
+    stocksTestFinnhub: async () => {
+      if (demo && stockSaved.finnhub) return "OK. Finnhub accepted the key. (DEMO)";
+      throw new Error(demo ? "Save the Finnhub key first." : BROWSER_MSG);
     },
     buildInfo: async () => ({ version: demo ? "0.1.42" : "0.1.0", sha: "unknown", shortSha: demo ? "a1b2c3d" : "unknown", branch: "", builtAt: 0, builtAtText: demo ? "2026-11-27 (DEMO)" : "unknown" }),
     checkUpdates: async () => {

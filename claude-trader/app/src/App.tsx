@@ -64,7 +64,7 @@ export default function App() {
 
   return (
     <UpdaterProvider openPositions={openPositions}>
-      <TopBarM page={page} go={go} mode={config.mode} bankroll={config.paper.bankrollSol} stats={engine.stats} kill={engine.kill} extension={engine.extension} askKill={askKill} askResume={askResume} />
+      <TopBarM page={page} go={go} mode={config.mode} bankroll={config.paper.bankrollSol} stats={engine.stats} stocks={engine.stocks} kill={engine.kill} extension={engine.extension} askKill={askKill} askResume={askResume} />
       <KillBannerM kill={engine.kill} />
       <FeedWarningBarM feed={engine.feed} />
       <ExtensionMovedBar />

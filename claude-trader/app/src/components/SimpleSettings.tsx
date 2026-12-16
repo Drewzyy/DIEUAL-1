@@ -11,6 +11,7 @@ import { About, Appearance, Connections, Info, StartupBrowser } from "./settings
 import Connectors from "./Connectors";
 import { FollowedSettings } from "./XMonitor";
 import { StorageSection } from "./Storage";
+import { StocksConnections } from "./StocksSettings";
 import { LEARNING_MODE_HELP, LearningModeInfo, LearningModeSwitch } from "./LearningStage";
 
 export interface Jump {
@@ -282,6 +283,9 @@ export default function SimpleSettings({ config, engine, onConfig, replay, jump 
           <div className="s-help">Adds a side panel and a coin check to the pages you browse. Pair it once with a code.</div>
           <StartupBrowser engine={engine} part="simple" />
         </div>
+        <Disclosure anchor="stocks" title="Stocks (Alpaca, Finnhub, SEC email)" summary="Paper trading US stocks and ETFs" jump={jump}>
+          <StocksConnections engine={engine} />
+        </Disclosure>
         <Disclosure anchor="connectors" title="Obsidian, Discord and webhook" summary="Optional links to other apps" jump={jump}>
           <p className="acc-blurb">Optional links to other apps. They only copy facts the app has really recorded. Nothing here can place a trade.</p>
           <Connectors />

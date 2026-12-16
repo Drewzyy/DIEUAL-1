@@ -2,7 +2,8 @@ import { memo, useEffect, useState } from "react";
 import { useVisible } from "../useVisible";
 import Logo from "../Logo";
 import type { Page } from "../App";
-import type { ExtensionStatus, KillState, StatsState } from "../types";
+import type { ExtensionStatus, KillState, StatsState, StocksView } from "../types";
+import { usd as usdS } from "../stocksText";
 import { extChip } from "../extStatus";
 import { openSection } from "../nav";
 import { UpdateButton } from "./UpdateUi";
@@ -27,7 +28,7 @@ const Clock = memo(function Clock() {
   return <span className="v">{now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>;
 });
 
-export default function TopBar({ page, go, mode, bankroll, stats, kill, extension, askKill, askResume }: { page: Page; go: (p: Page) => void; mode: string; bankroll: number; stats: StatsState | null; kill: KillState | null; extension: ExtensionStatus | null; askKill: () => void; askResume: () => void }) {
+export default function TopBar({ page, go, mode, bankroll, stats, stocks, kill, extension, askKill, askResume }: { page: Page; go: (p: Page) => void; mode: string; bankroll: number; stats: StatsState | null; stocks: StocksView | null; kill: KillState | null; extension: ExtensionStatus | null; askKill: () => void; askResume: () => void }) {
   const upd = useUpdater();
   const chip = extChip(extension);
   const main = stats?.lanes[0];
@@ -81,6 +82,17 @@ export default function TopBar({ page, go, mode, bankroll, stats, kill, extensio
         <span className="k">P/L total</span>
         <span className={`v ${cls(pnlTotal)}`}>{sol(pnlTotal, true)}<small>{usd(pnlTotal * solUsd)}</small></span>
       </div>
+      {stocks?.enabled && (
+        <div className="stat hover" tabIndex={0} data-testid="stocks-topbar">
+          <span className="k">Stocks (paper)</span>
+          <span className="v">{usdS(stocks.equity)}<small className={stocks.pnlToday < 0 ? "neg" : "pos"}>{usdS(stocks.pnlToday, true)} today</small></span>
+          <span className="tip" role="tooltip">
+            <span className="b">Pretend money. Separate from crypto.</span>
+            <span className="s">{stocks.tradesToday} trades today, {stocks.openCount} open</span>
+            <span className="s">Total {usdS(stocks.pnlTotal, true)} since the start</span>
+          </span>
+        </div>
+      )}
       <div className="spacer" />
       {chip && (
         <button className={`ext-chip ${chip.tone}`} onClick={() => openSection("startup")} title={chip.hint} aria-label={`${chip.text}. ${chip.hint}`} data-testid="ext-chip">

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, isTauri, source } from "./source";
 import { collapseBuffer, HIDDEN_CAP } from "./visibility";
 import { isVisible, onVisibleChange } from "./useVisible";
-import type { CurriculumView, FlowView, LabView, LanesView, InsightsView, MarketView, ExtensionStatus, XMonitorView, FeedHealth, Funnel, LearningSnapshot, SourceLinks, KillState, ActivityItem, AgentId, AgentState, EngineEvent, LatestVerdict, PositionView, Pulse, ShieldSummary, StatsState, WatchRow } from "./types";
+import type { StocksView, CurriculumView, FlowView, LabView, LanesView, InsightsView, MarketView, ExtensionStatus, XMonitorView, FeedHealth, Funnel, LearningSnapshot, SourceLinks, KillState, ActivityItem, AgentId, AgentState, EngineEvent, LatestVerdict, PositionView, Pulse, ShieldSummary, StatsState, WatchRow } from "./types";
 
 export interface EngineState {
   agents: Record<string, AgentState>;
@@ -43,11 +43,13 @@ export interface EngineState {
   flow: FlowView | null;
   /** Learning mode: the "Learning stage" card. */
   curriculum: CurriculumView | null;
+  /** The stock venue (paper only), or null while it has said nothing. */
+  stocks: StocksView | null;
   /** True once real engine events (not the browser mock) have arrived. */
   live: boolean;
 }
 
-const initial: EngineState = { agents: {}, activity: [], decisions: {}, pulses: [], watchlist: [], shield: null, verdicts: [], positions: [], stats: null, kill: null, learning: null, links: {}, skipped: null, extension: null, feed: null, funnel: null, lab: null, lanes: null, xmon: null, market: null, insights: null, flow: null, curriculum: null, live: false };
+const initial: EngineState = { agents: {}, activity: [], decisions: {}, pulses: [], watchlist: [], shield: null, verdicts: [], positions: [], stats: null, kill: null, learning: null, links: {}, skipped: null, extension: null, feed: null, funnel: null, lab: null, lanes: null, xmon: null, market: null, insights: null, flow: null, curriculum: null, stocks: null, live: false };
 const WATCH_MAX = 300;
 const FLUSH_MS = 300; // UI updates throttled to about 3 per second
 
@@ -91,6 +93,7 @@ export function useEngine(): EngineState {
           insights: prev.insights,
           flow: prev.flow,
           curriculum: prev.curriculum,
+          stocks: prev.stocks,
           live: prev.live,
         };
         let watch: Map<string, WatchRow> | null = null;
@@ -179,6 +182,9 @@ export function useEngine(): EngineState {
           } else if (e.type === "insights") {
             const { type: _t, ...i } = e;
             next.insights = i as InsightsView;
+          } else if (e.type === "stocks") {
+            const { type: _t, ...sv } = e;
+            next.stocks = sv as StocksView;
           } else if (e.type === "market") {
             const { type: _t, ...m } = e;
             next.market = m as MarketView;

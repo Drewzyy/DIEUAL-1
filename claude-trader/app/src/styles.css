@@ -777,3 +777,25 @@ svg.chart .xhair text.up { fill: var(--green); } svg.chart .xhair text.dn { fill
 
 /* Low power: while the window is hidden nothing animates (the engine keeps running) */
 :root[data-ui-hidden] *, :root[data-ui-hidden] *::before, :root[data-ui-hidden] *::after { animation-play-state: paused !important; }
+
+/* ---- Stocks (paper) ---- */
+.mkt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 10px; }
+.mkt { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--surface); }
+.mkt-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; color: var(--heading); }
+.mkt-money { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.seg { display: inline-flex; gap: 4px; }
+.seg .btn { padding: 3px 10px; font-size: 12px; }
+.seg .btn[disabled] { opacity: .55; cursor: not-allowed; }
+.setup { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.setup h4 { font-size: 14px; color: var(--heading); margin-bottom: 6px; }
+.setup ol { margin: 0 0 8px 18px; padding: 0; }
+.setup li { margin-bottom: 6px; color: var(--muted); }
+.setup li.now b { color: var(--brand); }
+.setup li.done { opacity: .6; }
+.tscroll { overflow-x: auto; }
+table.plain tr.stale td { opacity: .55; }
+.linklike { background: none; border: 0; padding: 0; color: var(--heading); font: inherit; font-weight: 600; cursor: pointer; text-align: left; }
+.linklike:hover { text-decoration: underline; }
+.newslist { display: flex; flex-direction: column; gap: 8px; }
+.nrow { display: grid; grid-template-columns: 44px 1fr; gap: 8px; align-items: start; font-size: 13px; }
+.nscore { font-variant-numeric: tabular-nums; font-weight: 700; text-align: right; }

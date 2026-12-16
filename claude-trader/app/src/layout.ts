@@ -11,6 +11,7 @@ export const WIDGETS: WidgetDef[] = [
   { id: "graph", label: "Agent graph", span: "full" },
   { id: "feed", label: "Activity feed", span: "full" },
   { id: "funnel", label: "Why no trades?", span: "full" },
+  { id: "stocksbar", label: "Markets and Stocks", span: "full" },
   { id: "xcommunity", label: "X community", span: "half" },
   { id: "thesis", label: "Thesis Finder", span: "half" },
   { id: "followed", label: "From accounts you follow", span: "full" },
@@ -24,6 +25,10 @@ export const WIDGETS: WidgetDef[] = [
   { id: "lab", label: "Strategy Lab", span: "full" },
   { id: "fees", label: "Fees paid", span: "half" },
   { id: "performance", label: "Performance", span: "half" },
+  { id: "stockspos", label: "Stocks: positions", span: "half" },
+  { id: "stockslanes", label: "Stocks: strategies", span: "half" },
+  { id: "stockswatch", label: "Stocks: watchlist", span: "full" },
+  { id: "stocksnews", label: "Stocks: news", span: "full" },
   { id: "settings", label: "Settings summary", span: "full" },
 ];
 
