@@ -190,6 +190,8 @@ pub enum EngineEvent {
     XMonitor(Box<crate::xmon::XMonitorView>),
     /// The market conditions risk dial and the active metas (SPEC 6e). Sent about every 10 s and when the mode changes.
     Market(Box<crate::market_mode::MarketView>),
+    /// The stock venue (paper only): balances, lanes, positions, watchlist and news. Sent about every 2 s while Stocks is on.
+    Stocks(Box<crate::stocks::view::StocksView>),
 }
 
 /// One line of the "pages the bot needs" checklist, reported by the extension. Display data only.

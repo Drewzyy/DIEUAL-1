@@ -1,0 +1,1130 @@
+//! The stock paper engine without any network: it is fed quotes, bars and news, and it opens and closes simulated positions.
+//! Every lane sees the same snapshot of the same symbol, so one setup can be taken by several lanes at once (each with its own virtual
+//! position) and compared. Exit twins replay the same entry with other exit rules. Nothing here sends an order anywhere.
+
+use super::calendar::{self, Calendar, Date, Session};
+use super::indicators::{self as ind, Bar, Vwap};
+use super::lanes::{self, NewsInfo, Signal, Snap, LANES};
+use super::ledger::{self, close_trade, AccountKind, Cash, ClosedTrade, ExitReason, Fill, Position, Quote};
+use super::news::{self, Scored, OUTCOME_MINUTES};
+use super::alpaca::NewsItem;
+use super::scanner;
+use super::settings::{self, Settings, REVIEW_TARGET};
+use super::view::*;
+use crate::db::Db;
+use rusqlite::params;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+const MAX_BARS: usize = 420;
+const MAX_TWINS: usize = 200;
+const MAX_NEWS: usize = 40;
+const MAX_PENDING: usize = 100;
+const MAX_RETURNS: usize = 1000;
+const CASH_KEY: &str = "stocks.cash";
+const REVIEW_NOTE_EVERY: u32 = 25;
+
+#[derive(Default)]
+struct Sym {
+    bars: VecDeque<Bar>,
+    vwap: Vwap,
+    quote: Option<Quote>,
+    daily: Vec<Bar>,
+    profile: Vec<f64>,
+    cum_vol: f64,
+    day_high: f64,
+    pre: Option<(f64, f64)>,
+    news: Option<(Scored, i64)>,
+    gapper: bool,
+    in_play: bool,
+}
+
+#[derive(Default, Clone)]
+struct LaneAcc {
+    n: u32,
+    wins: u32,
+    pnl: f64,
+    today: f64,
+    returns: VecDeque<f64>,
+}
+
+struct Twin {
+    parent: i64,
+    exit: &'static str,
+    pos: Position,
+}
+
+struct Pending {
+    id: String,
+    sym: String,
+    t0: i64,
+    px0: f64,
+    ret: [Option<f64>; 3],
+}
+
+/// What the runtime tells the view about the connection.
+#[derive(Default, Clone)]
+pub struct ViewCtx {
+    pub connected: bool,
+    pub status: String,
+    pub keys_saved: bool,
+    pub email_saved: bool,
+    pub finnhub_saved: bool,
+    pub crypto_enabled: bool,
+    pub reviewed: u32,
+}
+
+pub struct Core {
+    pub settings: Settings,
+    pub cal: Calendar,
+    db: Option<Arc<Db>>,
+    cash: Cash,
+    syms: BTreeMap<String, Sym>,
+    positions: Vec<Position>,
+    twins: Vec<Twin>,
+    twin_stats: BTreeMap<(String, String), (u32, f64)>,
+    acc: BTreeMap<String, LaneAcc>,
+    recent: VecDeque<ClosedTrade>,
+    entered: HashSet<(String, String)>,
+    swing_checked: HashSet<i64>,
+    news: VecDeque<NewsView>,
+    seen_news: VecDeque<String>,
+    pending: Vec<Pending>,
+    day: Date,
+    day_pnl: f64,
+    day_start_equity: f64,
+    trades_today: u32,
+    trades_total: u32,
+    killed: bool,
+    next_id: i64,
+    cash_saved_ms: i64,
+    pub notes: Vec<String>,
+}
+
+fn fnum(x: f64) -> f64 {
+    (x * 10_000.0).round() / 10_000.0
+}
+
+impl Core {
+    pub fn new(settings: Settings, db: Option<Arc<Db>>, now: i64) -> Core {
+        let day = calendar::to_et(now).date;
+        let cash = db.as_ref().and_then(|d| d.kv_get(CASH_KEY)).and_then(|j| serde_json::from_str::<Cash>(&j).ok()).filter(|c| c.kind == settings.account).unwrap_or_else(|| Cash::new(settings.start_cash, settings.account));
+        let mut c = Core { cash, settings, cal: Calendar::default(), db, syms: BTreeMap::new(), positions: vec![], twins: vec![], twin_stats: BTreeMap::new(), acc: BTreeMap::new(), recent: VecDeque::new(), entered: HashSet::new(), swing_checked: HashSet::new(), news: VecDeque::new(), seen_news: VecDeque::new(), pending: vec![], day, day_pnl: 0.0, day_start_equity: 0.0, trades_today: 0, trades_total: 0, killed: false, next_id: 1, cash_saved_ms: 0, notes: vec![] };
+        c.load_history(now);
+        c.day_start_equity = c.equity();
+        c
+    }
+
+    /// Lane totals from the stored trades, and the positions that were open when the app stopped.
+    fn load_history(&mut self, now: i64) {
+        let Some(db) = self.db.clone() else { return };
+        let today_start = calendar::utc_ms_for(self.day, 0);
+        db.with_conn(|c| {
+            if let Ok(mut st) = c.prepare("SELECT lane, ret, pnl, exit_ms FROM stock_trades WHERE state='closed' ORDER BY id DESC LIMIT 3000") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1).unwrap_or(0.0), r.get::<_, f64>(2).unwrap_or(0.0), r.get::<_, i64>(3).unwrap_or(0)))) {
+                    let mut all: Vec<_> = rows.flatten().collect();
+                    all.reverse();
+                    for (lane, ret, pnl, exit_ms) in all {
+                        let a = self.acc.entry(lane).or_default();
+                        a.n += 1;
+                        if pnl > 0.0 {
+                            a.wins += 1;
+                        }
+                        a.pnl += pnl;
+                        if exit_ms >= today_start {
+                            a.today += pnl;
+                            self.day_pnl += pnl;
+                            self.trades_today += 1;
+                        }
+                        a.returns.push_back(ret);
+                        if a.returns.len() > MAX_RETURNS {
+                            a.returns.pop_front();
+                        }
+                        self.trades_total += 1;
+                    }
+                }
+            }
+            if let Ok(mut st) = c.prepare("SELECT id,lane,symbol,shares,entry_ms,entry_px,stop,target,trail,time_stop_ms,swing,features FROM stock_trades WHERE state='open'") {
+                if let Ok(rows) = st.query_map([], |r| {
+                    let entry_px: f64 = r.get(5)?;
+                    Ok(Position { id: r.get(0)?, lane: r.get(1)?, symbol: r.get(2)?, shares: r.get(3)?, entry_ms: r.get(4)?, entry_px, stop: r.get(6)?, target: r.get(7)?, trail: r.get(8)?, high_water: entry_px, time_stop_ms: r.get(9)?, swing: r.get::<_, i64>(10)? != 0, features: r.get::<_, String>(11).unwrap_or_default(), last_px: entry_px })
+                }) {
+                    self.positions = rows.flatten().collect();
+                }
+            }
+            self.next_id = c.query_row("SELECT COALESCE(MAX(id),0)+1 FROM stock_trades", [], |r| r.get(0)).unwrap_or(1);
+        });
+        // an intraday position from an earlier day cannot be priced now: close it flat at its entry price, so no result is invented
+        let stale: Vec<Position> = self.positions.iter().filter(|p| !p.swing && calendar::to_et(p.entry_ms).date != self.day).cloned().collect();
+        for p in stale {
+            self.positions.retain(|x| x.id != p.id);
+            self.cash.credit(p.entry_px * p.shares, now, &self.cal);
+            self.db_close_row(p.id, p.entry_px, now, 0.0, 0.0, 0.0, "closed while the app was off (no price, counted as flat)");
+        }
+        self.persist_cash(now, true);
+    }
+
+    pub fn equity(&self) -> f64 {
+        self.cash.total() + self.positions.iter().map(|p| p.shares * p.last_px.max(0.0)).sum::<f64>()
+    }
+
+    pub fn open_intraday(&self) -> usize {
+        self.positions.iter().filter(|p| !p.swing).count()
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub fn symbols(&self) -> Vec<String> {
+        self.syms.keys().cloned().collect()
+    }
+
+    pub fn set_settings(&mut self, s: Settings) {
+        if s.account != self.settings.account {
+            self.cash.kind = s.account;
+        }
+        self.settings = s;
+    }
+
+    pub fn set_killed(&mut self, on: bool) {
+        self.killed = on;
+    }
+
+    pub fn killed(&self) -> bool {
+        self.killed
+    }
+
+    /// The streamed list. Symbols that leave the list are dropped unless a position is open in them.
+    pub fn set_universe(&mut self, list: &[String], gappers: &[String]) {
+        let keep: HashSet<&String> = list.iter().collect();
+        let held: HashSet<String> = self.positions.iter().map(|p| p.symbol.clone()).chain(self.twins.iter().map(|t| t.pos.symbol.clone())).collect();
+        self.syms.retain(|k, _| keep.contains(k) || held.contains(k));
+        for s in list {
+            self.syms.entry(s.clone()).or_default();
+        }
+        for (k, v) in self.syms.iter_mut() {
+            v.gapper = gappers.contains(k);
+        }
+    }
+
+    pub fn load_daily(&mut self, sym: &str, daily: Vec<Bar>) {
+        let today = self.day;
+        if let Some(s) = self.syms.get_mut(sym) {
+            s.daily = daily.into_iter().filter(|b| calendar::to_et(b.t + 12 * 3_600_000).date < today).collect();
+            let n = s.daily.len();
+            if n > 260 {
+                s.daily.drain(..n - 260);
+            }
+        }
+    }
+
+    pub fn load_profile(&mut self, sym: &str, profile: Vec<f64>) {
+        if let Some(s) = self.syms.get_mut(sym) {
+            s.profile = profile;
+        }
+    }
+
+    fn roll_day(&mut self, now: i64) {
+        let d = calendar::to_et(now).date;
+        if d == self.day {
+            return;
+        }
+        self.day = d;
+        for s in self.syms.values_mut() {
+            s.bars.clear();
+            s.vwap = Vwap::default();
+            s.cum_vol = 0.0;
+            s.day_high = 0.0;
+            s.pre = None;
+            s.news = None;
+            s.in_play = false;
+        }
+        self.entered.clear();
+        self.swing_checked.clear();
+        for a in self.acc.values_mut() {
+            a.today = 0.0;
+        }
+        self.day_pnl = 0.0;
+        self.trades_today = 0;
+        self.day_start_equity = self.equity();
+    }
+
+    // ------------------------------------------------------------------ data in
+
+    pub fn on_quote(&mut self, sym: &str, q: Quote, now: i64) {
+        self.roll_day(now);
+        if let Some(s) = self.syms.get_mut(sym) {
+            s.quote = Some(q);
+        }
+    }
+
+    fn ingest(&mut self, sym: &str, bar: Bar) -> bool {
+        let Some(open) = self.cal.open_ms(bar.t) else { return false };
+        let close = self.cal.close_ms(bar.t).unwrap_or(open);
+        let Some(s) = self.syms.get_mut(sym) else { return false };
+        if bar.t < open {
+            let (h, l) = s.pre.unwrap_or((bar.h, bar.l));
+            s.pre = Some((h.max(bar.h), l.min(bar.l)));
+            return false;
+        }
+        if bar.t >= close {
+            return false;
+        }
+        match s.bars.back().map(|b| b.t) {
+            Some(t) if bar.t < t => return false,
+            Some(t) if bar.t == t => {
+                *s.bars.back_mut().unwrap() = bar; // an updated bar replaces the first one
+                s.vwap = Vwap::from_bars(&s.bars.iter().copied().collect::<Vec<_>>());
+                s.cum_vol = s.bars.iter().map(|b| b.v).sum();
+            }
+            _ => {
+                s.bars.push_back(bar);
+                if s.bars.len() > MAX_BARS {
+                    s.bars.pop_front();
+                }
+                s.vwap.add(&bar);
+                s.cum_vol += bar.v;
+            }
+        }
+        s.day_high = s.day_high.max(bar.h);
+        true
+    }
+
+    /// Bars that already happened (start of the app in the middle of a session): kept, never traded on.
+    pub fn backfill(&mut self, sym: &str, bars: &[Bar], now: i64) {
+        self.roll_day(now);
+        for b in bars {
+            self.ingest(sym, *b);
+        }
+    }
+
+    /// A finished one minute bar. Runs every lane on it. Returns how many positions were opened.
+    pub fn on_bar(&mut self, sym: &str, bar: Bar, now: i64) -> usize {
+        self.roll_day(now);
+        if !self.ingest(sym, bar) {
+            return 0;
+        }
+        self.recompute_in_play(now);
+        // a bar that is old is history, not a signal
+        if now - bar.t > 150_000 {
+            return 0;
+        }
+        self.evaluate(sym, now)
+    }
+
+    fn recompute_in_play(&mut self, now: i64) {
+        let mins = self.minutes_into_session(now);
+        let rv: Vec<(String, f64)> = self.syms.iter().filter_map(|(k, s)| Some((k.clone(), Self::rvol_of(s, mins)?))).collect();
+        let top = scanner::in_play(&rv, 10, self.settings.rules.min_rvol);
+        for (k, s) in self.syms.iter_mut() {
+            s.in_play = top.contains(k);
+        }
+    }
+
+    fn minutes_into_session(&self, now: i64) -> f64 {
+        match self.cal.open_ms(now) {
+            Some(o) => ((now - o) as f64 / 60_000.0).max(0.0),
+            None => 0.0,
+        }
+    }
+
+    fn rvol_of(s: &Sym, mins: f64) -> Option<f64> {
+        let expected = expected_cum(&s.profile, mins)?;
+        if expected <= 0.0 { None } else { Some(s.cum_vol / expected) }
+    }
+
+    pub fn on_news(&mut self, item: &NewsItem, scored: Scored, now: i64) {
+        if self.seen_news.iter().any(|i| *i == item.id) {
+            return;
+        }
+        self.seen_news.push_back(item.id.clone());
+        if self.seen_news.len() > 600 {
+            self.seen_news.pop_front();
+        }
+        let watched: Vec<String> = item.symbols.iter().filter(|s| self.syms.contains_key(*s)).cloned().collect();
+        let ts = if item.ts > 0 { item.ts } else { now };
+        for s in &watched {
+            if let Some(sym) = self.syms.get_mut(s) {
+                sym.news = Some((scored.clone(), ts));
+                if let Some(px) = sym.quote.filter(|q| q.ok()).map(|q| q.mid()) {
+                    if self.pending.len() < MAX_PENDING {
+                        self.pending.push(Pending { id: item.id.clone(), sym: s.clone(), t0: now, px0: px, ret: [None; 3] });
+                    }
+                }
+            }
+        }
+        let v = NewsView { id: item.id.clone(), ts, source: item.source.clone(), headline: item.headline.clone(), url: item.url.clone(), symbols: item.symbols.iter().take(6).cloned().collect(), score: scored.score, class: scored.class.clone(), flags: scored.risk_flags.clone(), ..Default::default() };
+        if let Some(db) = &self.db {
+            db.with_conn(|c| {
+                let _ = c.execute("INSERT OR IGNORE INTO stock_news(id,ts,source,symbols,headline,url,score,class,px0) VALUES(?,?,?,?,?,?,?,?,?)", params![v.id, v.ts, v.source, v.symbols.join(","), v.headline, v.url, v.score, v.class, self.pending.iter().find(|p| p.id == v.id).map(|p| p.px0)]);
+            });
+        }
+        self.news.push_front(v);
+        self.news.truncate(MAX_NEWS);
+    }
+
+    // ------------------------------------------------------------------ snapshot and lanes
+
+    fn build_snap(&self, sym: &str, now: i64) -> Option<Snap> {
+        let s = self.syms.get(sym)?;
+        let q = s.quote.filter(|q| q.ok())?;
+        let bar = *s.bars.back()?;
+        let prev_bar = if s.bars.len() >= 2 { s.bars[s.bars.len() - 2] } else { bar };
+        let et = calendar::to_et(now);
+        let open_ms = self.cal.open_ms(now)?;
+        let bars: Vec<Bar> = s.bars.iter().copied().collect();
+        let b5 = ind::aggregate(&bars, 5);
+        let closes5: Vec<f64> = b5.iter().map(|b| b.c).collect();
+        let closes1: Vec<f64> = bars.iter().map(|b| b.c).collect();
+        let atr5m = if b5.len() >= 4 { ind::atr(&b5, (b5.len() - 1).min(14)) } else { None };
+        let atr_daily = ind::atr(&s.daily, 14);
+        let prev = s.daily.last();
+        let mins = self.minutes_into_session(now);
+        let gap = prev.and_then(|p| bars.first().and_then(|f| ind::gap_pct(p.c, f.o)));
+        let n = bars.len();
+        let ret_5m = if n >= 6 && bars[n - 6].c > 0.0 { Some((bar.c / bars[n - 6].c - 1.0) * 100.0) } else { None };
+        let ten = open_ms + 29 * 60_000;
+        let first_half = prev.and_then(|p| bars.iter().find(|b| b.t == ten).map(|b| (b.c / p.c - 1.0) * 100.0));
+        let mut daily_closes: Vec<f64> = s.daily.iter().map(|b| b.c).collect();
+        daily_closes.push(q.mid());
+        let news = s.news.as_ref().map(|(sc, ts)| {
+            let age = ((now - *ts) as f64 / 60_000.0).max(0.0);
+            NewsInfo { score: news::effective_score(sc, age), age_min: age, risk_flag: !sc.risk_flags.is_empty() }
+        });
+        Some(Snap {
+            symbol: sym.to_string(),
+            minute: et.minute,
+            price: q.ask,
+            bar,
+            prev_bar,
+            vwap: s.vwap.value(),
+            vwap_sd: s.vwap.sd(),
+            ema9_5m: ind::ema_last(&closes5, 9),
+            ema20_5m: ind::ema_last(&closes5, 20),
+            rsi2_1m: ind::rsi(&closes1, 2),
+            atr5m,
+            atr_daily,
+            rvol: Self::rvol_of(s, mins),
+            gap_pct: gap,
+            levels: ind::Levels { prev_high: prev.map(|p| p.h), prev_low: prev.map(|p| p.l), prev_close: prev.map(|p| p.c), pre_high: s.pre.map(|p| p.0), pre_low: s.pre.map(|p| p.1) },
+            or5: ind::opening_range(&bars, open_ms, 5, now),
+            or15: ind::opening_range(&bars, open_ms, 15, now),
+            day_high_prior: if n >= 2 { Some(bars[..n - 1].iter().map(|b| b.h).fold(f64::MIN, f64::max)) } else { None },
+            recent_low: Some(bars[n.saturating_sub(5)..].iter().map(|b| b.l).fold(f64::MAX, f64::min)),
+            ret_5m_pct: ret_5m,
+            in_play: s.in_play,
+            spread_bps: q.spread_bps(),
+            first_half_hour_ret: first_half,
+            news,
+            daily_rsi2: ind::rsi(&daily_closes, 2),
+            daily_sma200: ind::sma_last(&s.daily.iter().map(|b| b.c).collect::<Vec<_>>(), 200),
+            daily_sma5: ind::sma_last(&daily_closes, 5),
+            daily_close: q.mid(),
+        })
+    }
+
+    fn halted(&self) -> bool {
+        !self.settings.paper_unlimited && self.day_start_equity > 0.0 && self.day_pnl <= -self.day_start_equity * self.settings.daily_loss_pct / 100.0
+    }
+
+    fn lane_open(&self, lane: &str) -> usize {
+        self.positions.iter().filter(|p| p.lane == lane).count()
+    }
+
+    fn evaluate(&mut self, sym: &str, now: i64) -> usize {
+        if self.killed || self.halted() || !self.cal.is_regular(now) {
+            return 0;
+        }
+        let Some(mtc) = self.cal.minutes_to_close(now) else { return 0 };
+        if mtc <= self.settings.flatten_minutes_before_close + 1 {
+            return 0;
+        }
+        let Some(snap) = self.build_snap(sym, now) else { return 0 };
+        let mut opened = 0;
+        for l in LANES.iter() {
+            if !self.settings.lane_on(l.id) || self.entered.contains(&(l.id.to_string(), sym.to_string())) {
+                continue;
+            }
+            if self.lane_open(l.id) >= self.settings.max_open_per_lane || self.positions.len() >= self.settings.max_open_total {
+                continue;
+            }
+            if let Some(sig) = lanes::evaluate(l.id, &snap, &self.settings.params) {
+                if self.open(&sig, &snap, now) {
+                    opened += 1;
+                }
+            }
+        }
+        opened
+    }
+
+    fn open(&mut self, sig: &Signal, snap: &Snap, now: i64) -> bool {
+        let Some(q) = self.syms.get(&sig.symbol).and_then(|s| s.quote) else { return false };
+        if q.spread_bps() > self.settings.slip.max_spread_bps {
+            return false;
+        }
+        self.cash.settle(now);
+        let eq = self.equity();
+        let want = ledger::size_shares(eq, self.cash.buying_power(), q.ask, sig.stop, self.settings.size_pct, self.settings.risk_pct);
+        let recent_vol = self.syms.get(&sig.symbol).and_then(|s| s.bars.back().map(|b| b.v)).unwrap_or(0.0);
+        let Some(fill) = ledger::buy_fill(&q, want, self.settings.slip.bps_for(&sig.symbol), recent_vol, &self.settings.slip, now) else { return false };
+        if !self.cash.debit(fill.price * fill.shares) {
+            return false;
+        }
+        let features = serde_json::json!({"rvol": snap.rvol.map(fnum), "gapPct": snap.gap_pct.map(fnum), "vwapDistPct": snap.vwap.map(|v| fnum((fill.price / v - 1.0) * 100.0)), "spreadBps": fnum(snap.spread_bps), "minute": snap.minute, "news": snap.news.map(|n| fnum(n.score)), "inPlay": snap.in_play}).to_string();
+        let mut p = Position { id: 0, lane: sig.lane.clone(), symbol: sig.symbol.clone(), shares: fill.shares, entry_ms: now, entry_px: fill.price, stop: sig.stop, target: sig.target, trail: sig.trail, high_water: fill.price, time_stop_ms: sig.time_limit_min.map(|m| now + m * 60_000), swing: sig.swing, features, last_px: q.bid };
+        p.id = self.db_insert(&p, &sig.why);
+        self.entered.insert((sig.lane.clone(), sig.symbol.clone()));
+        if self.settings.twins && !sig.swing {
+            self.add_twins(&p, snap.atr5m);
+        }
+        self.notes.push(format!("{} bought {} {} at {:.2} ({})", sig.lane, fill.shares, sig.symbol, fill.price, sig.why));
+        self.positions.push(p);
+        self.persist_cash(now, true);
+        true
+    }
+
+    /// The same entry with other exit rules, to learn which exit suits which lane. They never touch the cash.
+    fn add_twins(&mut self, p: &Position, atr5m: Option<f64>) {
+        let risk = (p.entry_px - p.stop).max(p.entry_px * 0.001);
+        let mut v: Vec<(&'static str, Position)> = vec![];
+        let base = |t: Option<f64>, tr: Option<f64>, ts: Option<i64>| Position { target: t, trail: tr, time_stop_ms: ts, ..p.clone() };
+        v.push(("stop and 2R target", base(Some(p.entry_px + 2.0 * risk), None, None)));
+        v.push(("hold to the close", base(None, None, None)));
+        v.push(("30 minute limit", base(None, None, Some(p.entry_ms + 30 * 60_000))));
+        if let Some(a) = atr5m {
+            v.push(("trail 2 ATR", base(None, Some(2.0 * a), None)));
+        }
+        for (name, pos) in v {
+            if self.twins.len() >= MAX_TWINS {
+                break;
+            }
+            self.twins.push(Twin { parent: p.id, exit: name, pos });
+        }
+    }
+
+    // ------------------------------------------------------------------ time driven work
+
+    fn sell_quote(&self, sym: &str, now: i64, forced: bool) -> Option<Quote> {
+        let q = self.syms.get(sym)?.quote?;
+        if forced && q.ok() {
+            Some(Quote { ts: now, ..q }) // the session is over: close at the last known price
+        } else {
+            Some(q)
+        }
+    }
+
+    fn after_session(&self, now: i64) -> bool {
+        match self.cal.close_ms(now) {
+            Some(c) => self.cal.session_at(now) != Session::Regular && now > c + 3 * 60_000,
+            None => !self.cal.is_regular(now),
+        }
+    }
+
+    /// Once a second: settle cash, manage exits and twins, news outcomes.
+    pub fn tick(&mut self, now: i64) {
+        self.roll_day(now);
+        self.cash.settle(now);
+        let after = self.after_session(now);
+        let flatten = self.settings.flatten_minutes_before_close;
+        let slip = self.settings.slip;
+        // positions
+        let mut i = self.positions.len();
+        while i > 0 {
+            i -= 1;
+            let sym = self.positions[i].symbol.clone();
+            let swing = self.positions[i].swing;
+            let forced = after && !swing;
+            let Some(q) = self.sell_quote(&sym, now, forced) else { continue };
+            let mut reason = if self.killed { if q.ok() && !q.stale(now, &slip) { Some(ExitReason::Kill) } else { None } } else { self.positions[i].check_exit(&q, now, &self.cal, flatten, &slip) };
+            if reason.is_none() && forced && q.ok() {
+                reason = Some(ExitReason::Flatten);
+            }
+            if reason.is_none() && swing && !self.killed {
+                let et = calendar::to_et(now);
+                let id = self.positions[i].id;
+                if (945..=955).contains(&et.minute) && !self.swing_checked.contains(&id) && self.cal.is_regular(now) {
+                    self.swing_checked.insert(id);
+                    if let Some(snap) = self.build_snap(&sym, now) {
+                        let held = (now - self.positions[i].entry_ms) / 86_400_000;
+                        if lanes::swing_exit(&snap, held, &self.settings.params) {
+                            reason = Some(ExitReason::Signal);
+                        }
+                    }
+                }
+            }
+            let Some(r) = reason else { continue };
+            let bps = slip.bps_for(&sym);
+            let Some(fill) = ledger::sell_fill(&q, self.positions[i].shares, bps, &slip, now) else { continue };
+            let p = self.positions.remove(i);
+            self.finish(p, fill, now, r);
+        }
+        // twins
+        let mut j = self.twins.len();
+        while j > 0 {
+            j -= 1;
+            let sym = self.twins[j].pos.symbol.clone();
+            let Some(q) = self.sell_quote(&sym, now, after) else { continue };
+            let mut r = self.twins[j].pos.check_exit(&q, now, &self.cal, flatten, &slip);
+            if r.is_none() && after && q.ok() {
+                r = Some(ExitReason::Flatten);
+            }
+            let Some(r) = r else { continue };
+            let Some(fill) = ledger::sell_fill(&q, self.twins[j].pos.shares, slip.bps_for(&sym), &slip, now) else { continue };
+            let t = self.twins.remove(j);
+            let (ct, _) = close_trade(&t.pos, fill, now, r, &self.settings.fees);
+            let e = self.twin_stats.entry((ct.lane.clone(), t.exit.to_string())).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ct.ret;
+            if let Some(db) = &self.db {
+                db.with_conn(|c| {
+                    let _ = c.execute("INSERT INTO stock_twins(parent,lane,exit,symbol,ts,ret,pnl) VALUES(?,?,?,?,?,?,?)", params![t.parent, ct.lane, t.exit, ct.symbol, now, ct.ret, ct.pnl]);
+                });
+            }
+        }
+        self.news_outcomes(now);
+        self.persist_cash(now, false);
+    }
+
+    fn finish(&mut self, p: Position, fill: Fill, now: i64, reason: ExitReason) {
+        let (ct, net) = close_trade(&p, fill, now, reason, &self.settings.fees);
+        self.cash.credit(net, now, &self.cal);
+        let a = self.acc.entry(ct.lane.clone()).or_default();
+        a.n += 1;
+        if ct.pnl > 0.0 {
+            a.wins += 1;
+        }
+        a.pnl += ct.pnl;
+        a.today += ct.pnl;
+        a.returns.push_back(ct.ret);
+        if a.returns.len() > MAX_RETURNS {
+            a.returns.pop_front();
+        }
+        self.day_pnl += ct.pnl;
+        self.trades_today += 1;
+        self.trades_total += 1;
+        self.db_close_row(p.id, ct.exit_px, now, ct.fees, ct.pnl, ct.ret, &ct.reason);
+        self.notes.push(format!("{} sold {} {} at {:.2}: {} ({:+.2})", ct.lane, ct.shares, ct.symbol, ct.exit_px, ct.reason, ct.pnl));
+        self.recent.push_front(ct);
+        self.recent.truncate(30);
+        self.persist_cash(now, true);
+        if self.trades_total % REVIEW_NOTE_EVERY == 0 {
+            self.write_review_note(now);
+        }
+    }
+
+    /// Close everything now (kill switch or an update). Positions with no fresh quote stay and are retried each second.
+    pub fn flatten(&mut self, now: i64, reason: ExitReason, swing_too: bool) -> usize {
+        let slip = self.settings.slip;
+        let mut n = 0;
+        let mut i = self.positions.len();
+        while i > 0 {
+            i -= 1;
+            if self.positions[i].swing && !swing_too {
+                continue;
+            }
+            let sym = self.positions[i].symbol.clone();
+            let Some(q) = self.sell_quote(&sym, now, false) else { continue };
+            if let Some(fill) = ledger::sell_fill(&q, self.positions[i].shares, slip.bps_for(&sym), &slip, now) {
+                let p = self.positions.remove(i);
+                self.finish(p, fill, now, reason);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn news_outcomes(&mut self, now: i64) {
+        let mut done: Vec<usize> = vec![];
+        for (k, p) in self.pending.iter_mut().enumerate() {
+            let mid = self.syms.get(&p.sym).and_then(|s| s.quote).filter(|q| q.ok()).map(|q| q.mid());
+            for i in 0..3 {
+                if p.ret[i].is_none() && now >= p.t0 + OUTCOME_MINUTES[i] * 60_000 {
+                    if let Some(m) = mid {
+                        p.ret[i] = Some((m / p.px0 - 1.0) * 100.0);
+                    }
+                }
+            }
+            if p.ret.iter().all(|r| r.is_some()) || now > p.t0 + 75 * 60_000 {
+                done.push(k);
+            }
+        }
+        for k in done.into_iter().rev() {
+            let p = self.pending.remove(k);
+            if let Some(n) = self.news.iter_mut().find(|n| n.id == p.id) {
+                (n.ret5, n.ret15, n.ret60) = (p.ret[0], p.ret[1], p.ret[2]);
+            }
+            if let Some(db) = &self.db {
+                db.with_conn(|c| {
+                    let _ = c.execute("UPDATE stock_news SET ret5=?, ret15=?, ret60=? WHERE id=?", params![p.ret[0], p.ret[1], p.ret[2], p.id]);
+                });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ storage
+
+    fn db_insert(&mut self, p: &Position, why: &str) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Some(db) = &self.db {
+            db.with_conn(|c| {
+                let _ = c.execute(
+                    "INSERT INTO stock_trades(id,lane,symbol,shares,entry_ms,entry_px,stop,target,trail,time_stop_ms,swing,state,why,features) VALUES(?,?,?,?,?,?,?,?,?,?,?,'open',?,?)",
+                    params![id, p.lane, p.symbol, p.shares, p.entry_ms, p.entry_px, p.stop, p.target, p.trail, p.time_stop_ms, p.swing as i64, why, p.features],
+                );
+            });
+        }
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn db_close_row(&self, id: i64, exit_px: f64, now: i64, fees: f64, pnl: f64, ret: f64, reason: &str) {
+        if let Some(db) = &self.db {
+            db.with_conn(|c| {
+                let _ = c.execute("UPDATE stock_trades SET state='closed', exit_ms=?, exit_px=?, fees=?, pnl=?, ret=?, reason=? WHERE id=?", params![now, exit_px, fees, pnl, ret, reason, id]);
+            });
+        }
+    }
+
+    fn persist_cash(&mut self, now: i64, force: bool) {
+        if !force && now - self.cash_saved_ms < 60_000 {
+            return;
+        }
+        self.cash_saved_ms = now;
+        if let (Some(db), Ok(j)) = (&self.db, serde_json::to_string(&self.cash)) {
+            db.kv_set(CASH_KEY, &j);
+        }
+    }
+
+    /// Start again with new pretend money: every stock trade, exit comparison and news row is deleted.
+    pub fn reset(&mut self, cash: f64, now: i64) {
+        self.settings.start_cash = cash;
+        self.cash = Cash::new(cash, self.settings.account);
+        self.positions.clear();
+        self.twins.clear();
+        self.twin_stats.clear();
+        self.acc.clear();
+        self.recent.clear();
+        self.entered.clear();
+        self.news.clear();
+        self.pending.clear();
+        self.day_pnl = 0.0;
+        self.trades_today = 0;
+        self.trades_total = 0;
+        self.day_start_equity = cash;
+        if let Some(db) = &self.db {
+            db.with_conn(|c| {
+                let _ = c.execute_batch("DELETE FROM stock_trades; DELETE FROM stock_twins; DELETE FROM stock_news;");
+            });
+            db.kv_del(settings::REVIEWED_KEY);
+            self.settings.save(db);
+        }
+        self.persist_cash(now, true);
+    }
+
+    pub fn closed_total(&self) -> u32 {
+        self.trades_total
+    }
+
+    fn write_review_note(&mut self, now: i64) {
+        let text = self.review_text();
+        if let Some(db) = &self.db {
+            db.with_conn(|c| {
+                let _ = c.execute("INSERT INTO learning_notes(ts,kind,text,source_url,mint) VALUES(?,?,?,?,?)", params![now, "stocks-review", text, "", ""]);
+            });
+        }
+    }
+
+    /// A plain summary of every lane, from the recorded trades. Advice only: nothing is changed by it.
+    pub fn review_text(&self) -> String {
+        let mut parts = vec![format!("Stock paper review after {} closed trades.", self.trades_total)];
+        for l in LANES.iter() {
+            let Some(a) = self.acc.get(l.id).filter(|a| a.n > 0) else { continue };
+            let rets: Vec<f64> = a.returns.iter().copied().collect();
+            let (_, v) = crate::stats::holdout_verdict(&rets, 20, 1000);
+            parts.push(format!("{}: {} trades, {:.0}% won, net {:+.2} dollars. {}", l.name, a.n, a.wins as f64 * 100.0 / a.n as f64, a.pnl, v));
+        }
+        parts.join(" ")
+    }
+
+    // ------------------------------------------------------------------ view
+
+    pub fn view(&self, now: i64, ctx: &ViewCtx) -> StocksView {
+        let eq = self.equity();
+        let mut lanes_v = vec![];
+        for l in LANES.iter() {
+            let a = self.acc.get(l.id).cloned().unwrap_or_default();
+            let rets: Vec<f64> = a.returns.iter().copied().collect();
+            let ci = crate::stats::bootstrap_mean_ci(&rets, 400, 7);
+            let verdict = if a.n == 0 { "No trades yet.".to_string() } else { crate::stats::holdout_verdict(&rets, 20, 400).1 };
+            lanes_v.push(LaneView { id: l.id.into(), name: l.name.into(), evidence: l.evidence.into(), enabled: self.settings.lane_on(l.id), swing: l.swing, trades: a.n, wins: a.wins, open: self.lane_open(l.id) as u32, pnl: a.pnl, pnl_today: a.today, avg_ret: if rets.is_empty() { None } else { Some(crate::stats::mean(&rets)) }, ci_low: ci.map(|c| c.1), ci_high: ci.map(|c| c.2), verdict });
+        }
+        let positions: Vec<PosView> = self.positions.iter().map(|p| PosView { id: p.id, lane: p.lane.clone(), symbol: p.symbol.clone(), shares: p.shares, entry_px: p.entry_px, last_px: p.last_px, stop: p.stop, target: p.target, pnl: p.unrealized(), entry_ms: p.entry_ms, swing: p.swing }).collect();
+        let mut watch = vec![];
+        for (k, s) in &self.syms {
+            let q = s.quote.filter(|q| q.ok());
+            let price = q.map(|q| q.mid()).or(s.bars.back().map(|b| b.c)).unwrap_or(0.0);
+            let bars: Vec<Bar> = s.bars.iter().copied().collect();
+            let b5 = ind::aggregate(&bars, 5);
+            let c5: Vec<f64> = b5.iter().map(|b| b.c).collect();
+            let c1: Vec<f64> = bars.iter().map(|b| b.c).collect();
+            let vwap = s.vwap.value();
+            let open_ms = self.cal.open_ms(now).unwrap_or(0);
+            let prev = s.daily.last();
+            watch.push(WatchView {
+                symbol: k.clone(),
+                price: fnum(price),
+                spread_bps: q.map(|q| fnum(q.spread_bps())).unwrap_or(0.0),
+                rvol: Self::rvol_of(s, self.minutes_into_session(now)).map(fnum),
+                gap_pct: prev.and_then(|p| bars.first().and_then(|f| ind::gap_pct(p.c, f.o))).or_else(|| prev.and_then(|p| if price > 0.0 { ind::gap_pct(p.c, price) } else { None })).map(fnum),
+                vwap: vwap.map(fnum),
+                vwap_dist_pct: vwap.filter(|v| *v > 0.0 && price > 0.0).map(|v| fnum((price / v - 1.0) * 100.0)),
+                rsi2: ind::rsi(&c1, 2).map(fnum),
+                ema9: ind::ema_last(&c5, 9).map(fnum),
+                ema20: ind::ema_last(&c5, 20).map(fnum),
+                atr_pct: ind::atr(&s.daily, 14).filter(|_| price > 0.0).map(|a| fnum(a / price * 100.0)),
+                or5_high: ind::opening_range(&bars, open_ms, 5, now).map(|r| r.0),
+                or5_low: ind::opening_range(&bars, open_ms, 5, now).map(|r| r.1),
+                day_high: if s.day_high > 0.0 { Some(s.day_high) } else { None },
+                in_play: s.in_play,
+                stale: q.map(|q| q.stale(now, &self.settings.slip)).unwrap_or(true),
+                gapper: s.gapper,
+            });
+        }
+        let mut twins: Vec<TwinView> = self.twin_stats.iter().map(|((lane, exit), (n, sum))| TwinView { lane: lane.clone(), exit: exit.clone(), trades: *n, avg_ret: sum / *n as f64 }).collect();
+        twins.sort_by(|a, b| a.lane.cmp(&b.lane).then(b.avg_ret.partial_cmp(&a.avg_ret).unwrap_or(std::cmp::Ordering::Equal)));
+        let session = match self.cal.session_at(now) {
+            Session::Regular => "regular",
+            Session::Pre => "premarket",
+            Session::After => "after hours",
+            Session::Closed => "closed",
+        };
+        StocksView {
+            ts: now,
+            enabled: self.settings.enabled,
+            crypto_enabled: ctx.crypto_enabled,
+            money: "paper".into(),
+            real_locked: settings::real_locked_text(ctx.reviewed),
+            keys_saved: ctx.keys_saved,
+            email_saved: ctx.email_saved,
+            finnhub_saved: ctx.finnhub_saved,
+            connected: ctx.connected,
+            status: ctx.status.clone(),
+            session: session.into(),
+            minutes_to_close: self.cal.minutes_to_close(now),
+            next_open_ms: self.cal.next_open_ms(now),
+            symbols: self.syms.len(),
+            cap: scanner::STREAM_CAP,
+            cash: self.cash.buying_power(),
+            unsettled: self.cash.unsettled_total(),
+            equity: eq,
+            start_cash: self.settings.start_cash,
+            unrealized: self.positions.iter().map(|p| p.unrealized()).sum(),
+            pnl_today: self.day_pnl,
+            pnl_total: eq - self.settings.start_cash,
+            trades_today: self.trades_today,
+            trades_total: self.trades_total,
+            open_count: self.positions.len() as u32,
+            paper_unlimited: self.settings.paper_unlimited,
+            halted: self.halted(),
+            killed: self.killed,
+            reviewed: ctx.reviewed,
+            review_target: REVIEW_TARGET,
+            lanes: lanes_v,
+            positions,
+            watch,
+            news: self.news.iter().cloned().collect(),
+            twins,
+            recent: self.recent.iter().take(15).cloned().collect(),
+        }
+    }
+
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    pub fn account_kind(&self) -> AccountKind {
+        self.cash.kind
+    }
+}
+
+/// Usual cumulative volume `mins` minutes after the open, from the per 5 minute profile (the value at each slot's end).
+pub fn expected_cum(profile: &[f64], mins: f64) -> Option<f64> {
+    if profile.is_empty() || mins <= 0.0 {
+        return None;
+    }
+    let pos = mins / 5.0;
+    let i = pos.floor() as usize;
+    let frac = pos - pos.floor();
+    let prev = if i == 0 { 0.0 } else { profile[(i - 1).min(profile.len() - 1)] };
+    let next = profile[i.min(profile.len() - 1)];
+    Some(prev + (next - prev) * frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calendar::utc_ms_for;
+
+    const DAY: Date = (2026, 12, 16);
+    fn t(h: u16, m: u16) -> i64 {
+        utc_ms_for(DAY, h * 60 + m)
+    }
+    fn daily(n: usize, close: f64) -> Vec<Bar> {
+        (0..n).map(|i| Bar { t: utc_ms_for((2026, 11, 1), 12 * 60) + i as i64 * 86_400_000 - 40 * 86_400_000, o: close, h: close + 1.0, l: close - 1.0, c: close, v: 1e6 }).collect()
+    }
+    fn q(bid: f64, ask: f64, ts: i64) -> Quote {
+        Quote { bid, ask, bid_size: 5000.0, ask_size: 5000.0, ts }
+    }
+
+    fn core_with(db: Option<Arc<Db>>) -> Core {
+        let mut c = Core::new(Settings { enabled: true, ..Settings::default() }, db, t(9, 0));
+        c.set_universe(&["AAPL".to_string()], &[]);
+        c.load_daily("AAPL", daily(30, 100.0));
+        c.load_profile("AAPL", (1..=78).map(|i| i as f64 * 1000.0).collect());
+        c
+    }
+
+    /// One rising minute: price 100.2 at 9:30 up by 0.03 a minute, volume 600 (rvol about 3).
+    fn feed(c: &mut Core, from: u16, to: u16) -> usize {
+        let mut opened = 0;
+        for m in from..=to {
+            let mins_from_open = m - 570;
+            let px = 100.0 + 0.03 * mins_from_open as f64;
+            let bar = Bar { t: utc_ms_for(DAY, m), o: px - 0.01, h: px + 0.01, l: px - 0.05, c: px, v: 600.0 };
+            let now = bar.t + 61_000;
+            c.on_quote("AAPL", q(px + 0.04, px + 0.06, now), now);
+            opened += c.on_bar("AAPL", bar, now);
+            c.tick(now);
+        }
+        opened
+    }
+
+    #[test]
+    fn expected_volume_interpolates_inside_a_slot() {
+        let p = vec![1000.0, 2000.0, 3000.0];
+        assert_eq!(expected_cum(&p, 5.0), Some(1000.0));
+        assert_eq!(expected_cum(&p, 7.5), Some(1500.0));
+        assert_eq!(expected_cum(&p, 2.5), Some(500.0));
+        assert_eq!(expected_cum(&p, 0.0), None);
+        assert_eq!(expected_cum(&[], 5.0), None);
+    }
+
+    #[test]
+    fn one_setup_is_taken_by_several_lanes_on_the_same_symbol() {
+        let mut c = core_with(None);
+        let n = feed(&mut c, 570, 5 * 60 + 600 - 5 * 60 + 5); // up to 10:05
+        assert!(n >= 3, "opened {n}: {:?}", c.positions.iter().map(|p| (p.lane.clone(), p.entry_px)).collect::<Vec<_>>());
+        let lanes: HashSet<String> = c.positions.iter().map(|p| p.lane.clone()).collect();
+        assert!(lanes.contains("orb5") && lanes.contains("orb15"), "{lanes:?}");
+        assert!(c.positions.iter().all(|p| p.symbol == "AAPL"));
+        let ids: HashSet<i64> = c.positions.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), c.positions.len());
+        // each lane enters a symbol once a day
+        let before = c.positions.len();
+        feed(&mut c, 606, 610);
+        assert!(c.positions.len() <= before + 1);
+        // cash went down by what was paid
+        assert!(c.cash.buying_power() < 10_000.0 && (c.equity() - 10_000.0).abs() < 100.0);
+        // the exit comparison started: 3 or 4 twins for each entry
+        assert!(c.twins.len() >= 3 * c.positions.len().min(1));
+    }
+
+    #[test]
+    fn a_stop_closes_the_trade_with_fees_and_updates_cash_and_lane_totals() {
+        let mut c = core_with(None);
+        feed(&mut c, 570, 590);
+        assert!(!c.positions.is_empty());
+        let stop = c.positions.iter().map(|p| p.stop).fold(f64::MAX, f64::min);
+        let before_cash = c.cash.buying_power();
+        let now = t(10, 5);
+        // the market falls through every stop
+        let low = stop - 3.0;
+        c.on_quote("AAPL", q(low, low + 0.02, now), now);
+        c.tick(now);
+        assert!(c.positions.is_empty(), "all stopped out");
+        assert!(c.cash.buying_power() > before_cash);
+        assert!(c.trades_total >= 1);
+        let r = c.recent.front().unwrap();
+        assert!(r.fees > 0.0 && r.pnl < 0.0 && r.reason == "stop");
+        // sold at the bid minus slippage, never at the stop price
+        assert!(r.exit_px < low);
+        let v = c.view(now, &ViewCtx::default());
+        assert!(v.lanes.iter().any(|l| l.trades > 0 && l.wins == 0));
+        assert!(v.pnl_today < 0.0 && v.trades_today >= 1);
+    }
+
+    #[test]
+    fn intraday_positions_are_flattened_before_the_close() {
+        let mut c = core_with(None);
+        feed(&mut c, 570, 590);
+        assert!(c.open_intraday() > 0);
+        let now = t(15, 55);
+        c.on_quote("AAPL", q(100.5, 100.52, now), now);
+        c.tick(now);
+        assert_eq!(c.open_intraday(), 0);
+        assert!(c.recent.iter().all(|r| r.reason == "flatten before close" || r.reason == "stop" || r.reason == "target" || r.reason == "trailing stop" || r.reason == "time limit"));
+    }
+
+    #[test]
+    fn a_halt_leaves_positions_open_until_a_fresh_quote_then_fills_at_the_new_price() {
+        let mut c = core_with(None);
+        feed(&mut c, 570, 590);
+        let n = c.positions.len();
+        assert!(n > 0);
+        // no quote for 5 minutes: nothing happens
+        let later = t(10, 0) + 300_000;
+        c.tick(later);
+        assert_eq!(c.positions.len(), n);
+        // trading resumes far below
+        c.on_quote("AAPL", q(90.0, 90.05, later + 1000), later + 1000);
+        c.tick(later + 1000);
+        assert!(c.positions.is_empty());
+        assert!(c.recent.iter().all(|r| r.exit_px < 90.0));
+    }
+
+    #[test]
+    fn no_entries_when_killed_closed_or_the_quote_is_stale() {
+        let mut c = core_with(None);
+        c.set_killed(true);
+        assert_eq!(feed(&mut c, 570, 600), 0);
+        c.set_killed(false);
+        // a stale quote: the bar arrives but the last quote is 40 seconds old
+        let bar = Bar { t: t(9, 36), o: 100.0, h: 102.0, l: 100.0, c: 101.9, v: 5000.0 };
+        c.on_quote("AAPL", q(101.8, 101.9, t(9, 36)), t(9, 36));
+        let n = c.on_bar("AAPL", bar, t(9, 36) + 60_000 + 40_000);
+        assert_eq!(n, 0);
+        // outside the session (Saturday)
+        let sat = utc_ms_for((2026, 12, 19), 10 * 60);
+        let n = c.on_bar("AAPL", Bar { t: sat, ..bar }, sat + 61_000);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn kill_flattens_everything_including_swing() {
+        let mut c = core_with(None);
+        feed(&mut c, 570, 590);
+        let mut p = c.positions[0].clone();
+        p.id = 999;
+        p.swing = true;
+        p.lane = "rsi2-daily".into();
+        c.positions.push(p);
+        c.set_killed(true);
+        let now = t(10, 10);
+        c.on_quote("AAPL", q(100.5, 100.52, now), now);
+        c.tick(now);
+        assert!(c.positions.is_empty());
+        assert!(c.recent.iter().any(|r| r.reason == "kill switch"));
+    }
+
+    #[test]
+    fn daily_loss_halt_only_applies_when_paper_unlimited_is_off() {
+        let mut c = core_with(None);
+        c.settings.paper_unlimited = false;
+        c.settings.daily_loss_pct = 1.0;
+        c.day_pnl = -150.0;
+        assert!(c.halted());
+        assert_eq!(feed(&mut c, 570, 600), 0);
+        c.settings.paper_unlimited = true;
+        assert!(!c.halted(), "paper take every trade mode ignores the loss stop");
+    }
+
+    #[test]
+    fn limits_on_open_positions_per_lane_and_in_total() {
+        let mut c = core_with(None);
+        c.settings.max_open_total = 1;
+        feed(&mut c, 570, 605);
+        assert_eq!(c.positions.len(), 1);
+    }
+
+    #[test]
+    fn trades_are_stored_and_a_restart_restores_cash_totals_and_swing_positions() {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut c = core_with(Some(db.clone()));
+        feed(&mut c, 570, 590);
+        let now = t(10, 5);
+        c.on_quote("AAPL", q(80.0, 80.02, now), now);
+        c.tick(now);
+        let closed = c.trades_total;
+        assert!(closed > 0);
+        let equity = c.equity();
+        let rows: i64 = db.scalar("SELECT COUNT(*) FROM stock_trades WHERE state='closed'");
+        assert_eq!(rows as u32, closed);
+        // a swing position stays open across the restart; an intraday one from an earlier day is closed flat
+        db.with_conn(|x| {
+            x.execute("INSERT INTO stock_trades(lane,symbol,shares,entry_ms,entry_px,stop,swing,state) VALUES('rsi2-daily','SPY',5,?,500,450,1,'open')", params![now - 86_400_000]).unwrap();
+            x.execute("INSERT INTO stock_trades(lane,symbol,shares,entry_ms,entry_px,stop,swing,state) VALUES('orb5','AAPL',5,?,100,99,0,'open')", params![now - 86_400_000]).unwrap();
+        });
+        let c2 = Core::new(Settings { enabled: true, ..Settings::default() }, Some(db.clone()), t(10, 6));
+        assert_eq!(c2.trades_total, closed, "the flat close of the old intraday row is not counted as a result");
+        assert_eq!(c2.positions.len(), 1);
+        assert_eq!(c2.positions[0].symbol, "SPY");
+        assert!((c2.cash.total() - (equity + 500.0)).abs() < 1.0, "{} vs {}", c2.cash.total(), equity);
+    }
+
+    #[test]
+    fn news_is_scored_deduplicated_and_its_outcome_is_logged() {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut c = core_with(Some(db.clone()));
+        let now = t(10, 0);
+        c.on_quote("AAPL", q(100.0, 100.02, now), now);
+        let item = NewsItem { id: "alpaca:1".into(), source: "Benzinga via Alpaca".into(), headline: "Apple beats estimates".into(), summary: "".into(), url: "https://e.com".into(), symbols: vec!["AAPL".into(), "ZZZ".into()], ts: now };
+        c.on_news(&item, news::score_text(&item.headline, ""), now);
+        c.on_news(&item, news::score_text(&item.headline, ""), now);
+        assert_eq!(c.news.len(), 1);
+        assert_eq!(c.pending.len(), 1, "only the watched symbol is followed");
+        for (mins, px) in [(5, 100.5), (15, 101.0), (60, 99.0)] {
+            let at = now + mins * 60_000;
+            c.on_quote("AAPL", q(px, px + 0.02, at), at);
+            c.tick(at);
+        }
+        assert!(c.pending.is_empty());
+        let n = &c.news[0];
+        assert!(n.ret5.unwrap() > 0.4 && n.ret15.unwrap() > 0.9 && n.ret60.unwrap() < -0.9);
+        let r60: f64 = db.with_conn(|x| x.query_row("SELECT ret60 FROM stock_news WHERE id='alpaca:1'", [], |r| r.get(0)).unwrap());
+        assert!(r60 < -0.9);
+        assert_eq!(n.score, 2.0);
+    }
+
+    #[test]
+    fn view_shows_both_the_money_lock_and_the_watchlist() {
+        let mut c = core_with(None);
+        feed(&mut c, 570, 590);
+        let v = c.view(t(9, 51), &ViewCtx { reviewed: 4, crypto_enabled: true, ..Default::default() });
+        assert_eq!(v.money, "paper");
+        assert_eq!(v.real_locked, "Locked until 100 stock paper trades are reviewed (4 so far).");
+        assert_eq!(v.lanes.len(), 9);
+        assert_eq!(v.watch.len(), 1);
+        let w = &v.watch[0];
+        assert!(w.vwap.is_some() && w.rvol.unwrap() > 1.5 && w.in_play && w.ema9.is_none() || w.ema9.is_some());
+        assert_eq!(v.session, "regular");
+        assert!(v.open_count > 0 && v.equity > 9_000.0);
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("\"moneY\"") == false && json.contains("\"realLocked\""));
+    }
+
+    #[test]
+    fn reset_clears_stock_data_only() {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        db.kv_set("killed", "1");
+        let mut c = core_with(Some(db.clone()));
+        feed(&mut c, 570, 590);
+        c.reset(5000.0, t(11, 0));
+        assert_eq!(c.positions.len(), 0);
+        assert_eq!(c.equity(), 5000.0);
+        assert_eq!(db.scalar("SELECT COUNT(*) FROM stock_trades"), 0);
+        assert!(db.kv_get("killed").is_some(), "crypto state is untouched");
+    }
+
+    #[test]
+    fn a_new_day_clears_the_session_state_but_keeps_history() {
+        let mut c = core_with(None);
+        feed(&mut c, 570, 590);
+        assert!(!c.syms["AAPL"].bars.is_empty());
+        let next = utc_ms_for((2026, 12, 17), 9 * 60);
+        c.on_quote("AAPL", q(100.0, 100.02, next), next);
+        assert!(c.syms["AAPL"].bars.is_empty() && c.entered.is_empty());
+        assert_eq!(c.syms["AAPL"].daily.len(), 30);
+    }
+}

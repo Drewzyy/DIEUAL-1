@@ -56,6 +56,24 @@ const MIGRATIONS: &[Migration] = &[
         add_column_if_missing(c, "positions", "fee_creator", "REAL")?;
         add_column_if_missing(c, "positions", "plan", "TEXT")
     },
+    // 2: the stock venue (paper only): its own trades, exit comparison rows and news with what the price did after
+    |c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS stock_trades(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, lane TEXT NOT NULL, symbol TEXT NOT NULL, shares REAL NOT NULL,
+                entry_ms INTEGER NOT NULL, entry_px REAL NOT NULL, stop REAL, target REAL, trail REAL, time_stop_ms INTEGER,
+                swing INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, exit_ms INTEGER, exit_px REAL, fees REAL, pnl REAL, ret REAL,
+                reason TEXT, why TEXT, features TEXT);
+             CREATE INDEX IF NOT EXISTS stock_trades_state ON stock_trades(state, lane);
+             CREATE TABLE IF NOT EXISTS stock_twins(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, lane TEXT NOT NULL, exit TEXT NOT NULL, symbol TEXT, ts INTEGER NOT NULL, ret REAL, pnl REAL);
+             CREATE TABLE IF NOT EXISTS stock_news(
+                id TEXT PRIMARY KEY, ts INTEGER NOT NULL, source TEXT, symbols TEXT, headline TEXT, url TEXT, score REAL, class TEXT,
+                px0 REAL, ret5 REAL, ret15 REAL, ret60 REAL);
+             CREATE INDEX IF NOT EXISTS stock_news_ts ON stock_news(ts);
+             CREATE TABLE IF NOT EXISTS learning_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, text TEXT, source_url TEXT, mint TEXT);",
+        )
+    },
 ];
 
 /// Latest schema version this build knows.

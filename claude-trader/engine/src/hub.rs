@@ -29,6 +29,7 @@ struct History {
     xmon: Option<EngineEvent>,
     market: Option<EngineEvent>,
     flow: Option<EngineEvent>,
+    stocks: Option<EngineEvent>,
     links: HashMap<String, EngineEvent>,
     events: VecDeque<EngineEvent>,
 }
@@ -156,6 +157,7 @@ impl Hub {
                 EngineEvent::XMonitor(_) => h.xmon = Some(e.clone()),
                 EngineEvent::Market(_) => h.market = Some(e.clone()),
                 EngineEvent::Flow(_) => h.flow = Some(e.clone()),
+                EngineEvent::Stocks(_) => h.stocks = Some(e.clone()),
                 EngineEvent::Links { mint, .. } => {
                     if h.links.len() > 600 {
                         h.links.clear();
@@ -186,6 +188,7 @@ impl Hub {
             EngineEvent::XMonitor(_) => "xmon",
             EngineEvent::Market(_) => "market",
             EngineEvent::Flow(_) => "flow",
+            EngineEvent::Stocks(_) => "stocks",
             _ => return None,
         })
     }
@@ -296,6 +299,7 @@ impl Hub {
         out.extend(h.xmon.iter().cloned());
         out.extend(h.market.iter().cloned());
         out.extend(h.flow.iter().cloned());
+        out.extend(h.stocks.iter().cloned());
         out.extend(h.links.values().cloned());
         out
     }

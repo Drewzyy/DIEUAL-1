@@ -1,0 +1,130 @@
+//! What the page sees of the stock venue. Display data only, sent about once a second at most.
+
+use super::ledger::ClosedTrade;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LaneView {
+    pub id: String,
+    pub name: String,
+    pub evidence: String,
+    pub enabled: bool,
+    pub swing: bool,
+    pub trades: u32,
+    pub wins: u32,
+    pub open: u32,
+    pub pnl: f64,
+    pub pnl_today: f64,
+    /// Average net return per trade (fraction) and its 95% bootstrap range, when there are enough trades.
+    pub avg_ret: Option<f64>,
+    pub ci_low: Option<f64>,
+    pub ci_high: Option<f64>,
+    pub verdict: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PosView {
+    pub id: i64,
+    pub lane: String,
+    pub symbol: String,
+    pub shares: f64,
+    pub entry_px: f64,
+    pub last_px: f64,
+    pub stop: f64,
+    pub target: Option<f64>,
+    pub pnl: f64,
+    pub entry_ms: i64,
+    pub swing: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchView {
+    pub symbol: String,
+    pub price: f64,
+    pub spread_bps: f64,
+    pub rvol: Option<f64>,
+    pub gap_pct: Option<f64>,
+    pub vwap: Option<f64>,
+    pub vwap_dist_pct: Option<f64>,
+    pub rsi2: Option<f64>,
+    pub ema9: Option<f64>,
+    pub ema20: Option<f64>,
+    pub atr_pct: Option<f64>,
+    pub or5_high: Option<f64>,
+    pub or5_low: Option<f64>,
+    pub day_high: Option<f64>,
+    pub in_play: bool,
+    pub stale: bool,
+    pub gapper: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsView {
+    pub id: String,
+    pub ts: i64,
+    pub source: String,
+    pub headline: String,
+    pub url: String,
+    pub symbols: Vec<String>,
+    pub score: f64,
+    pub class: String,
+    pub flags: Vec<String>,
+    pub ret5: Option<f64>,
+    pub ret15: Option<f64>,
+    pub ret60: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TwinView {
+    pub lane: String,
+    pub exit: String,
+    pub trades: u32,
+    pub avg_ret: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StocksView {
+    pub ts: i64,
+    pub enabled: bool,
+    pub crypto_enabled: bool,
+    /// Always "paper" in this version.
+    pub money: String,
+    pub real_locked: String,
+    pub keys_saved: bool,
+    pub email_saved: bool,
+    pub finnhub_saved: bool,
+    pub connected: bool,
+    pub status: String,
+    pub session: String,
+    pub minutes_to_close: Option<i64>,
+    pub next_open_ms: Option<i64>,
+    pub symbols: usize,
+    pub cap: usize,
+    pub cash: f64,
+    pub unsettled: f64,
+    pub equity: f64,
+    pub start_cash: f64,
+    pub unrealized: f64,
+    pub pnl_today: f64,
+    pub pnl_total: f64,
+    pub trades_today: u32,
+    pub trades_total: u32,
+    pub open_count: u32,
+    pub paper_unlimited: bool,
+    pub halted: bool,
+    pub killed: bool,
+    pub reviewed: u32,
+    pub review_target: u32,
+    pub lanes: Vec<LaneView>,
+    pub positions: Vec<PosView>,
+    pub watch: Vec<WatchView>,
+    pub news: Vec<NewsView>,
+    pub twins: Vec<TwinView>,
+    pub recent: Vec<ClosedTrade>,
+}

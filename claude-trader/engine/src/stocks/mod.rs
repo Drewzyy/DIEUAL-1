@@ -15,3 +15,7 @@ pub mod secrets;
 
 /// Where the SEC contact email is kept (a setting, not a secret).
 pub const EMAIL_KEY: &str = "stocks.sec_email";
+pub mod core;
+pub mod settings;
+pub mod view;
+pub mod runtime;

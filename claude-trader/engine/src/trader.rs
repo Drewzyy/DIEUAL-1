@@ -86,6 +86,8 @@ pub struct Trader {
     poll_checks: std::sync::atomic::AtomicU32,
     /// Kill switch (persisted in SQLite kv "killed"; this flag is refreshed from it every second).
     killed: std::sync::atomic::AtomicBool,
+    /// The Crypto market switch (Settings, Markets): off means no new entries, open positions are still managed. Saved in kv `market.cryptoEnabled`.
+    crypto_off: std::sync::atomic::AtomicBool,
     /// "Closing for an update": not persisted, not the kill switch. No new entries, open positions are sold by the
     /// normal exit path, and a restart (or `cancel_update_close`) clears it.
     updating: std::sync::atomic::AtomicBool,
@@ -231,6 +233,7 @@ impl Trader {
             })
             .collect();
         let killed = db.killed_at().is_some();
+        let crypto_on = crate::stocks::settings::crypto_enabled(&db);
         let switches: HashMap<String, bool> = db.kv_get("lanes.switch").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         let paused: HashMap<String, String> = styles.iter().filter_map(|s| db.kv_get(&format!("lane.paused:{s}")).filter(|n| !n.is_empty()).map(|n| (s.clone(), n))).collect();
         let fees = FeeModel::from_config(&cfg);
@@ -259,6 +262,7 @@ impl Trader {
             migrated: Mutex::new(HashSet::new()),
             poll_checks: std::sync::atomic::AtomicU32::new(0),
             killed: std::sync::atomic::AtomicBool::new(killed),
+            crypto_off: std::sync::atomic::AtomicBool::new(!crypto_on),
             updating: std::sync::atomic::AtomicBool::new(false),
             unlimited: std::sync::atomic::AtomicBool::new(unl),
             twins: Mutex::new(HashMap::new()),
@@ -700,6 +704,14 @@ impl Trader {
 
     // ------------------------------------------------------------ kill switch
 
+    pub fn set_crypto_enabled(&self, on: bool) {
+        self.crypto_off.store(!on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn crypto_enabled(&self) -> bool {
+        !self.crypto_off.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn is_killed(&self) -> bool {
         self.killed.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -956,6 +968,10 @@ impl Trader {
         if self.is_killed() {
             self.block(style, p, "KILLED", "Kill switch is on. No new entries.");
             return Err("KILLED".into());
+        }
+        if !self.crypto_enabled() {
+            self.block(style, p, "CRYPTO_OFF", "The Crypto market switch is off. No new entries.");
+            return Err("CRYPTO_OFF".into());
         }
         if self.is_updating() {
             self.block(style, p, "UPDATING", "An update is being installed. No new entries.");
@@ -2723,6 +2739,24 @@ mod tests {
         assert_eq!(t2.lane_opts("quick-scalp").preset, "tjr");
         // a test lane runs with its lane's options
         assert_eq!(t2.lane_strategies("shadow-quick-scalp").opts_for("shadow-quick-scalp").preset, "tjr");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_crypto_market_switch_blocks_new_entries_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ct-cryptooff-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(test_cfg(), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        t.set_crypto_enabled(false);
+        assert_eq!(t.try_enter("momentum", &pick()).await.unwrap_err(), "CRYPTO_OFF");
+        t.set_crypto_enabled(true);
+        assert!(t.try_enter("momentum", &pick()).await.is_ok());
+        // the engine saves the switch in kv; a new trader reads it
+        db.kv_set(crate::stocks::settings::CRYPTO_KEY, "off");
+        let (t2, _) = mk(test_cfg(), db, &dir);
+        assert!(!t2.crypto_enabled());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

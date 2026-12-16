@@ -374,6 +374,11 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     crate::notify::init(db.clone(), Arc::new(crate::notify::ConnSecrets::system(opts.secrets_path())), opts.config.mode == crate::config::Mode::Paper);
     let mut opts = opts;
     apply_user_overrides(&mut opts.config, &db);
+    // the stock venue (paper only): it sleeps unless Stocks is switched on and Alpaca keys are saved
+    let stocks = crate::stocks::runtime::StocksEngine::new(db.clone(), hub.clone(), Arc::new(crate::stocks::secrets::StockSecrets::system(opts.secrets_path())), Arc::new(crate::stocks::http::Real));
+    if opts.replay.is_none() {
+        tokio::spawn(stocks.clone().run(stop.clone()));
+    }
     let rpc = Arc::new(Rpc::new(&opts.rpc_url, 6.0));
     hub.log(format!("engine: rpc endpoint {}", rpc.masked_url()));
     if opts.replay.is_none() {
@@ -427,7 +432,21 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         let lab2 = lab.clone();
         let boost2 = boost_lane.clone();
         let slot = ctx_slot.clone();
+        let stocks2 = stocks.clone();
         hub.set_command_handler(Arc::new(move |cmd| match cmd {
+            // Markets: the stock venue (`stocks-market:on|off`, `stocks-money:`, `stocks-lane:`, `stocks-config:`, ...)
+            c if c.starts_with("stocks-") => stocks2.command(c),
+            // Markets: Crypto on or off (no new crypto entries when off; open positions are still managed)
+            c if c.starts_with("crypto-market:") => match &c["crypto-market:".len()..] {
+                v @ ("on" | "off") => {
+                    db2.kv_set(crate::stocks::settings::CRYPTO_KEY, v);
+                    tr.set_crypto_enabled(v == "on");
+                    hub2.log(format!("engine: the Crypto market switch is {v}"));
+                    stocks2.emit_view();
+                    format!("Crypto is now {v}")
+                }
+                _ => "use on or off".to_string(),
+            },
             // Settings > Strategy Lab: the post-grad-boost lane switch (`boost-set:on|off`)
             c if c.starts_with("boost-set:") => match &c["boost-set:".len()..] {
                 "on" => {
@@ -440,13 +459,22 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 }
                 _ => "use on or off".to_string(),
             },
-            "kill" => tr.kill("dashboard"),
-            "resume" => tr.resume_trading("dashboard"),
+            "kill" => {
+                stocks2.kill_now();
+                tr.kill("dashboard")
+            }
+            "resume" => {
+                stocks2.resume_now();
+                tr.resume_trading("dashboard")
+            }
             "kill-state" => tr.kill_state().text,
             // before an update is installed: sell open positions the normal way (not the persistent kill switch)
-            "update-close" => tr.close_for_update(),
+            "update-close" => {
+                stocks2.flatten_for_update();
+                tr.close_for_update()
+            }
             "update-close-cancel" => tr.cancel_update_close(),
-            "open-count" => tr.open_count().to_string(),
+            "open-count" => (tr.open_count() + stocks2.open_intraday()).to_string(),
             // Settings > Connections: "Watch all pump.fun trades" (`set-feed-mode:all` or `set-feed-mode:curve`) and its status
             c if c.starts_with("set-feed-mode:") => {
                 let on = match &c["set-feed-mode:".len()..] {
