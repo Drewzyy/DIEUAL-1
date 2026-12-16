@@ -1,5 +1,24 @@
 # Claude Trader — STATUS
 
+
+## M4b: Pattern memory and Time Travel for stocks (paper only, live stays locked)
+
+### What works (all tested here with fake data, no network)
+- Scenario features (17 numbers plus 6 forward outcomes per 5 minute slot), compact storage in `pattern-memory.sqlite` (follows the data folder), nearest neighbour matcher with a purge gap and time decay, the pattern vote, and the walk forward check that decides active or shadow (weekly).
+- Resumable history loader (daily context bars, one minute bars newest first, scenarios), feed fallback all exchange to one exchange, retention.
+- Time Travel: replay of stored days through the same lanes in a separate ledger, weak-regime day picker, pause rules (market open, 30 minutes before the open, battery, kill switch, busy), low priority thread, speed cap.
+- Dashboard widgets Time Travel and Pattern memory, two graph nodes, settings, Tips.
+
+### Not verified (honest list)
+- Nothing has run against real Alpaca data: the all exchange feed for older bars on the free plan, the paging for years of one minute bars, the real size on disk and memory (estimates are in docs/stocks-research.md section 10) are unverified.
+- The economic event table was written from memory; every row is marked unverified.
+- Whether the vote ever beats no vote is unknown. It is shadow only until the weekly check passes; the likely result on real data is that it stays in shadow.
+- Replay P/L uses synthetic quotes made from one minute bars: good for comparing lanes, not a forecast.
+- The battery probe is untested on Windows and macOS (Linux reads /sys). Low priority applies on Linux and macOS only.
+
+### Verification (commands actually run)
+- `cargo test --workspace`, `cd app && npm run build && node --test src/*.test.ts`, `bash scripts/check-live-gate.sh`.
+
 ## M4a: US stocks, paper only (live stays locked, crypto unchanged)
 
 Design basis: `docs/stocks-research.md`. User steps: `docs/stocks-setup.md`. A parallel stack in `engine/src/stocks/`; the crypto `Trader`, lanes, risk, twins and Strategy Lab are NOT used for stocks (they are built around pump.fun coins). Reused: `net` (http client, wss, mask), `secrets::KeyStore`, `stats` (bootstrap), `Hub`, `Db` (kv, `with_conn`), the kill switch kv.
