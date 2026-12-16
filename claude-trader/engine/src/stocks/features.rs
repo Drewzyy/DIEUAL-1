@@ -129,6 +129,10 @@ pub fn profile_from_days(days: &[&[Bar]]) -> Vec<f64> {
     ind::cumulative_profile(&list, SLOTS)
 }
 
+pub fn quant_of(i: usize) -> f32 {
+    QUANT[i]
+}
+
 fn q(i: usize, v: f32) -> i16 {
     (v * QUANT[i]).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
 }
