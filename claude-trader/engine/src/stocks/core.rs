@@ -267,6 +267,7 @@ impl Core {
             s.in_play = false;
         }
         self.entered.clear();
+        self.votes.clear();
         self.swing_checked.clear();
         for a in self.acc.values_mut() {
             a.today = 0.0;

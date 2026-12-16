@@ -227,7 +227,7 @@ pub struct DayRun {
     minutes: Vec<i64>,
     next: usize,
     open_ms: i64,
-    index: Option<Arc<Index>>,
+    indexes: BTreeMap<String, Arc<Index>>,
     k: usize,
     pub votes_seen: u32,
     finished: bool,
@@ -246,7 +246,7 @@ fn synth_quote(sym: &str, price: f64, now: i64, s: &Settings) -> Quote {
 
 impl DayRun {
     /// Prepare day `date` for the focus symbols. Everything the lanes may read before the open comes from days before `date`.
-    pub fn new(store: &MemStore, settings: &Settings, date: Date, regime: &str, index: Option<Arc<Index>>) -> Option<DayRun> {
+    pub fn new(store: &MemStore, settings: &Settings, date: Date, regime: &str, indexes: BTreeMap<String, Arc<Index>>) -> Option<DayRun> {
         let day = calendar::days_from_civil(date.0, date.1, date.2) as i32;
         let open_ms = calendar::utc_ms_for(date, calendar::OPEN_MIN);
         let mut s = settings.clone();
@@ -280,7 +280,7 @@ impl DayRun {
         let mut minutes: Vec<i64> = bars.values().flat_map(|v| v.iter().map(|b| b.t)).filter(|t| *t >= open_ms && *t < open_ms + 390 * 60_000).collect();
         minutes.sort_unstable();
         minutes.dedup();
-        Some(DayRun { date, day, regime: regime.to_string(), core, bars, ctx, minutes, next: 0, open_ms, index, k: s.memory.k, votes_seen: 0, finished: false })
+        Some(DayRun { date, day, regime: regime.to_string(), core, bars, ctx, minutes, next: 0, open_ms, indexes, k: s.memory.k, votes_seen: 0, finished: false })
     }
 
     pub fn total_minutes(&self) -> usize {
@@ -339,7 +339,7 @@ impl DayRun {
         if (t - self.open_ms) / 60_000 % 5 != 4 {
             return;
         }
-        let Some(idx) = self.index.clone() else { return };
+        let Some(idx) = self.indexes.get(sym).cloned() else { return };
         let (Some(bars), Some(ctx)) = (self.bars.get(sym), self.ctx.get(sym)) else { return };
         let n = bars.partition_point(|b| b.t <= t);
         let Some(f) = features::slot_features(&bars[..n], self.open_ms, ctx, None) else { return };
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn a_breakout_day_trades_and_the_trades_are_tagged_replay() {
         let st = seeded_store();
-        let mut run = DayRun::new(&st, &settings(), D, "rally", None).expect("day");
+        let mut run = DayRun::new(&st, &settings(), D, "rally", BTreeMap::new()).expect("day");
         while run.step() {}
         assert!(run.done());
         let r = record(&st, &mut run, 1, 60.0);
@@ -463,7 +463,7 @@ mod tests {
         let (eq, total) = (live.equity(), live.closed_total());
         let cash_before = db.kv_get("stocks.cash");
         let st = seeded_store();
-        let mut run = DayRun::new(&st, &settings(), D, "rally", None).unwrap();
+        let mut run = DayRun::new(&st, &settings(), D, "rally", BTreeMap::new()).unwrap();
         while run.step() {}
         let _ = record(&st, &mut run, 1, 60.0);
         let rows: i64 = db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM stock_trades", [], |r| r.get(0)).unwrap());
@@ -477,7 +477,7 @@ mod tests {
     fn replay_never_reads_bars_after_the_minute_it_is_on() {
         // changing the bars after minute 120 must not change anything that happened before it
         let st = seeded_store();
-        let mut a = DayRun::new(&st, &settings(), D, "rally", None).unwrap();
+        let mut a = DayRun::new(&st, &settings(), D, "rally", BTreeMap::new()).unwrap();
         for _ in 0..120 {
             a.step();
         }
@@ -490,7 +490,7 @@ mod tests {
             b.l *= 0.9;
         }
         st.put_bars("SPY", DAY, "iex", &bars);
-        let mut b = DayRun::new(&st, &settings(), D, "rally", None).unwrap();
+        let mut b = DayRun::new(&st, &settings(), D, "rally", BTreeMap::new()).unwrap();
         for _ in 0..120 {
             b.step();
         }
