@@ -37,6 +37,9 @@ pub struct PosView {
     pub pnl: f64,
     pub entry_ms: i64,
     pub swing: bool,
+    /// The last 90 one-minute bars of the held symbol, `[start ms, open, high, low, close]`, for the dashboard chart.
+    #[serde(default)]
+    pub bars: Vec<[f64; 5]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

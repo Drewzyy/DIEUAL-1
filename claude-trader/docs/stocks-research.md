@@ -245,3 +245,15 @@ Paper trading first. Real money stays locked until the app says the gate is open
 - Alpaca paper balance default, paper fee modelling, extended-hours order rules.
 - Webull sandbox and rate limits; Tradier current free-tier streaming terms; Robinhood agentic trading terms (not recommended either way).
 - Post-2013 persistence of the SPY last-half-hour effect, and the current performance of ORB net of realistic costs. Both should be settled by the app's own paper data.
+
+## 9. Focus on SPY and QQQ (index ETFs)
+
+The stock paper mode now defaults to `stocks.focus` = SPY and QQQ, mode `focus` (config.json `stocks.focus`; modes `focus`, `focusPlus`, `wide`). Reasons and thresholds:
+
+- **Cheapest fills.** SPY and QQQ are the most liquid US instruments; a one cent spread on a price near 500 is under 1 basis point, matching the 1 to 3 bp slippage assumption in section 5 [thresholds U].
+- **Lane fit.** ORB, VWAP pullback and reversion, the daily RSI(2) lane and the last-half-hour lane all come from index-fund evidence or work on any liquid name (Zarattini et al. tested QQQ; Gao et al. tested SPY; the RSI(2) result is on index funds) [V, see section 5]. The Gao et al. paper tested SPY only; running it on QQQ is an extension with no paper of its own [U].
+- **Gap and go.** Stock gapper levels (2% gap, relative volume 2) practically never occur on an index fund. Starting values on index terms: gap at least 0.4% and at least 0.35 times the daily ATR as percent of price (so a calm day needs a smaller gap and a wild day a bigger one), relative volume at least 1.2. SPY's daily ATR(14) is typically near 1% [U, check against the app's own daily bars]; these are unverified guesses to be tuned by paper results.
+- **Stocks in play.** The ORB paper restricts to the top 20 relative-volume stocks; with a two symbol universe that ranking is meaningless, so an index fund counts as in play from relative volume 1.0 [U].
+- **News momentum is skipped** for index funds: their headlines are market wide (Fed, CPI, jobs, mega cap earnings), the move is in the whole market within seconds, and there is no single ticker headline to follow [S: consistent with the section 3 point that a free feed arrives after the move].
+- **Several lanes on one symbol** are allowed so lanes are compared on the same trade. Total exposure per symbol is capped at 50% of the account (`maxSymbolPct`) and by buying power.
+- **focusPlus** sizes non-focus names at 0.5 times (`otherSizeMult`) while they are still watched and traded; **wide** keeps the earlier 20 core names plus gappers.

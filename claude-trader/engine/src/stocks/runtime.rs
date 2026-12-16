@@ -64,6 +64,9 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     chk((0.05..=5.0).contains(&s.risk_pct), "Risk per trade must be between 0.05 and 5 percent.")?;
     chk((0.1..=50.0).contains(&s.daily_loss_pct), "The daily loss limit must be between 0.1 and 50 percent.")?;
     chk((1..=20).contains(&s.max_open_per_lane) && (1..=100).contains(&s.max_open_total), "The open position limits are out of range.")?;
+    chk((5.0..=100.0).contains(&s.max_symbol_pct), "The most money in one symbol must be between 5 and 100 percent of the account.")?;
+    chk(!s.focus.symbols.is_empty() && s.focus.symbols.len() <= 10 && s.focus.symbols.iter().all(|x| !x.is_empty() && x.len() <= 6 && x.chars().all(|c| c.is_ascii_alphabetic())), "The focus list needs 1 to 10 ticker symbols (letters only).")?;
+    chk((0.1..=1.0).contains(&s.focus.other_size_mult), "The size of non focus names must be between 0.1 and 1 times the normal size.")?;
     chk((1..=30).contains(&s.flatten_minutes_before_close), "Flatten between 1 and 30 minutes before the close.")?;
     chk(s.fees.sec_per_million >= 0.0 && s.fees.sec_per_million < 100.0 && s.fees.taf_per_share >= 0.0 && s.fees.taf_per_share < 0.01 && s.fees.taf_cap >= 0.0, "The fee numbers are out of range.")?;
     chk(s.slip.core_etf_bps >= 0.0 && s.slip.other_bps < 200.0 && s.slip.participation > 0.0 && s.slip.participation <= 1.0 && s.slip.stale_secs >= 5, "The fill realism numbers are out of range.")?;
@@ -312,14 +315,21 @@ impl StocksEngine {
             Ok(cal) => self.core.lock().unwrap().cal = cal,
             Err(e) => self.log(format!("calendar not read, using the built in rules ({e})")),
         }
-        let rules = self.core.lock().unwrap().settings.rules;
+        let (rules, focus) = {
+            let c = self.core.lock().unwrap();
+            (c.settings.rules, c.settings.focus.clone())
+        };
         // candidates: the core list, a fixed broader list, and what the screener says (it may be refused on the free plan)
-        let mut cand: Vec<String> = scanner::CORE.iter().chain(scanner::SCAN_LIST.iter()).map(|s| s.to_string()).collect();
-        if let Ok(m) = client.movers(20).await {
-            cand.extend(m.into_iter().map(|x| x.0));
-        }
-        if let Ok(a) = client.most_actives(20).await {
-            cand.extend(a);
+        let only_focus = focus.mode == crate::config::FocusMode::Focus;
+        let mut cand: Vec<String> = focus.symbols.iter().map(|s| s.to_ascii_uppercase()).collect();
+        if !only_focus {
+            cand.extend(scanner::CORE.iter().chain(scanner::SCAN_LIST.iter()).map(|s| s.to_string()));
+            if let Ok(m) = client.movers(20).await {
+                cand.extend(m.into_iter().map(|x| x.0));
+            }
+            if let Ok(a) = client.most_actives(20).await {
+                cand.extend(a);
+            }
         }
         let mut seen = HashSet::new();
         cand.retain(|s| seen.insert(s.clone()));
@@ -370,9 +380,10 @@ impl StocksEngine {
                 gap_pct: ind::gap_pct(prev_close, price).unwrap_or(0.0),
             });
         }
-        let gappers = scanner::pick_gappers(&cs, &rules);
+        // focus mode looks for no gappers: only the focus symbols are traded
+        let gappers = if only_focus { vec![] } else { scanner::pick_gappers(&cs, &rules) };
         let names: Vec<String> = gappers.iter().map(|g| g.symbol.clone()).collect();
-        let universe = scanner::build_universe(&gappers, scanner::STREAM_CAP);
+        let universe = scanner::build_universe_focus(&focus, &gappers, scanner::STREAM_CAP);
         self.log(format!("universe {} symbols, gappers: {}.{volume_note}", universe.len(), if names.is_empty() { "none".into() } else { names.join(",") }));
         {
             let mut c = self.core.lock().unwrap();

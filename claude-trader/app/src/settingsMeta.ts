@@ -25,6 +25,7 @@ export const SECTIONS: { key: string; title: string; blurb: string }[] = [
   { key: "marketMode", title: "Market mode", blurb: "The risk dial: Hot, Normal or Cold from the SOL price, the trench and our own lanes. Cold only reduces risk." },
   { key: "slicing", title: "Selling in pieces", blurb: "Big sells go out in small pieces, a few seconds apart, after buy trades." },
   { key: "strategies", title: "Strategy lanes", blurb: "Extra paper lanes tested side by side with momentum. Paper only." },
+  { key: "stocks", title: "Stock paper trading", blurb: "Which stocks the pretend stock account trades. Starts focused on the two big index funds, SPY and QQQ." },
   { key: "learning", title: "Learning", blurb: "How the app reviews its own closed trades and tests changes." },
 ];
 
@@ -1133,6 +1134,24 @@ export const META: Record<string, Explain> = {
   "xMonitor.follow.maxAccounts": e("Followed X accounts: most accounts", "How many accounts you can follow. Each one uses part of the hourly X budget.", "30.", "Lower uses less of the budget."),
   "xMonitor.follow.maxPostAgeMins": e("Followed X accounts: post age limit (min)", "A post older than this no longer counts as a signal for a coin.", "30.", "Lower only trusts fresher posts."),
   "learning.labExtraExitSets": e("Learning: extra exit tests in the Lab", "When on, the Strategy Lab exit comparison also replays three experimental ways out: sell if still under +10% after 5 minutes, a trailing stop that tightens over 5 minutes, and a sell when buying dries up. They only add rows to the comparison and never change a lane. Each one is another full replay, so it uses more CPU while a comparison runs.", "Off.", "Switch on to see them. Treat results as a hint: the ideas come from public guides, not from studies."),
+  "stocks.focus.symbols": e(
+    "Stock focus: symbols",
+    "The tickers the pretend stock account mainly trades, and the first ones the app subscribes to. SPY and QQQ are index funds (the 500 and the 100 biggest US companies), so one trade is a bet on the whole market, not on one company. Several strategy lanes can hold the same symbol at the same time, so their results are compared on the same moves. Together they never hold more than the stock setting 'most money in one symbol' (50% of the account) in one symbol.",
+    "SPY, QQQ. Both trade millions of shares a day with a spread of one cent, which keeps pretend fills close to real ones.",
+    "Edit the list in config.json (1 to 10 ticker symbols). The first time the stock account runs it copies this list; after that the saved stock settings win."
+  ),
+  "stocks.focus.mode": e(
+    "Stock focus: mode",
+    "focus: trade only the focus symbols, and stream only them (and anything already held), which is light on the laptop and the free data connection. focusPlus: focus symbols get priority and full size; the other core names and the day's gappers are still watched and traded, at the reduced size below. wide: the earlier behavior, 20 core names plus gappers, all at full size. For index funds the lanes use their own thresholds, based on how far SPY and QQQ usually move (a daily range of about 1%, starting values, not measured): gap and go needs a gap of at least 0.4% and a third of the daily range with relative volume 1.2 (stocks: 2%, relative volume 2.0); the opening range lanes count an index fund as in play from relative volume 1.0; relative volume momentum needs 1.2. News momentum is skipped for index funds, because their news is market wide (Fed, CPI, jobs, big company earnings) and moves everything within seconds. The last half hour lane also runs on QQQ (the research paper tested SPY only).",
+    "focus. The research behind these lanes is weak to mixed (see docs/stocks-research.md): ORB gains mostly vanish after costs, the SPY last half hour effect was small and is unchecked since 2013. Fewer symbols means each lane collects its paper trades on the instruments with the cheapest fills.",
+    "Type focus, focusPlus or wide. Takes effect at the next morning preparation or app restart."
+  ),
+  "stocks.focus.otherSizeMult": e(
+    "Stock focus: size of other names (focusPlus)",
+    "In focusPlus mode, names that are not focus symbols get this share of the normal position size and risk. 0.5 means half. Ignored in the other two modes.",
+    "0.5. Between 0.1 and 1.",
+    "Lower to make the extra names matter less in the results."
+  ),
 };
 
 export interface Row {

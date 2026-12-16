@@ -18,10 +18,10 @@ pub const LANES: [LaneInfo; 9] = [
     LaneInfo { id: "orb15", name: "Opening range breakout, 15 minutes", evidence: "Same idea with a longer range. The research found the 5 minute range worked best. Evidence: weak.", swing: false },
     LaneInfo { id: "vwap-pullback", name: "VWAP trend pullback", evidence: "Trader practice, not peer reviewed research. Evidence: weak.", swing: false },
     LaneInfo { id: "vwap-reversion", name: "VWAP mean reversion", evidence: "Trader practice, not peer reviewed research. Evidence: weak.", swing: false },
-    LaneInfo { id: "gap-and-go", name: "Gap and go", evidence: "Trader practice only, and the most variable setup because of halts and wide spreads. Evidence: weak.", swing: false },
+    LaneInfo { id: "gap-and-go", name: "Gap and go", evidence: "Trader practice only, and the most variable setup because of halts and wide spreads. Evidence: weak. For SPY and QQQ the gap must be about 0.4% and at least a third of the daily range, with relative volume 1.2 or more (stock levels are 2%).", swing: false },
     LaneInfo { id: "rvol-momentum", name: "Relative volume momentum", evidence: "Trader practice. Evidence: weak.", swing: false },
-    LaneInfo { id: "spy-last-half", name: "SPY last half hour", evidence: "Peer reviewed (Gao, Han, Li, Zhou 2018) on 1993 to 2013 data, small effect, not checked since. Evidence: moderate in the past, unknown now.", swing: false },
-    LaneInfo { id: "news-momentum", name: "News momentum", evidence: "Most of the move happens in seconds, before a free feed and a retail order arrive. Evidence: weak. Paper only to measure it.", swing: false },
+    LaneInfo { id: "spy-last-half", name: "Last half hour (SPY, QQQ)", evidence: "Peer reviewed (Gao, Han, Li, Zhou 2018) on 1993 to 2013 data, small effect, not checked since. Evidence: moderate in the past, unknown now. The paper tested SPY; QQQ is the same idea on the other big index fund and has no paper of its own.", swing: false },
+    LaneInfo { id: "news-momentum", name: "News momentum", evidence: "Most of the move happens in seconds, before a free feed and a retail order arrive. Evidence: weak. Paper only to measure it. Skipped for SPY and QQQ in focus mode, because their news is market wide.", swing: false },
     LaneInfo { id: "rsi2-daily", name: "Daily RSI(2) reversion (swing)", evidence: "Practitioner result on index funds, weaker in recent years. Held for days, so it is not day trading. Evidence: weak.", swing: true },
 ];
 
@@ -73,6 +73,8 @@ pub struct Snap {
     pub daily_sma200: Option<f64>,
     pub daily_sma5: Option<f64>,
     pub daily_close: f64,
+    /// The symbol is a focus symbol (an index ETF) in focus or focusPlus mode, so lanes use the index ETF terms below.
+    pub index_terms: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -93,11 +95,19 @@ pub struct Params {
     pub swing_rsi2: f64,
     pub swing_max_days: i64,
     pub max_spread_bps: f64,
+    /// Index ETF terms (SPY, QQQ): their daily range is about 1%, so a gap of 0.4% is already a big one. Starting values, not measured.
+    pub focus_gap_min_pct: f64,
+    /// Also the gap must be at least this share of the daily range (ATR as percent of price), so a calm day needs a smaller gap and a wild day a bigger one.
+    pub focus_gap_atr_frac: f64,
+    pub focus_gap_min_rvol: f64,
+    pub focus_mom_min_rvol: f64,
+    /// Relative volume that makes an index ETF "in play" for the opening range lanes (stocks need the market's top names, ETFs are always liquid).
+    pub focus_in_play_rvol: f64,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { orb_last_minute: 11 * 60 + 30, orb_atr_cap: 0.5, pullback_min_rvol: 1.2, reversion_band: 2.0, reversion_rsi2: 10.0, gap_min_pct: 2.0, gap_min_rvol: 2.0, mom_min_rvol: 2.0, news_min_score: 2.0, news_max_age_min: 10.0, news_min_rvol: 2.0, news_min_move_pct: 0.3, swing_rsi2: 10.0, swing_max_days: 10, max_spread_bps: 10.0 }
+        Params { orb_last_minute: 11 * 60 + 30, orb_atr_cap: 0.5, pullback_min_rvol: 1.2, reversion_band: 2.0, reversion_rsi2: 10.0, gap_min_pct: 2.0, gap_min_rvol: 2.0, mom_min_rvol: 2.0, news_min_score: 2.0, news_max_age_min: 10.0, news_min_rvol: 2.0, news_min_move_pct: 0.3, swing_rsi2: 10.0, swing_max_days: 10, max_spread_bps: 10.0, focus_gap_min_pct: 0.4, focus_gap_atr_frac: 0.35, focus_gap_min_rvol: 1.2, focus_mom_min_rvol: 1.2, focus_in_play_rvol: 1.0 }
     }
 }
 
@@ -138,6 +148,27 @@ fn orb(lane: &str, s: &Snap, p: &Params, range: Option<(f64, f64, bool)>, mins: 
         stop = stop.max(s.price - p.orb_atr_cap * a);
     }
     sig(lane, s, stop, None, None, None, format!("closed above the {mins} minute high {hi:.2} with relative volume {:.1}", s.rvol.unwrap_or(0.0)))
+}
+
+/// The gap size and relative volume a gap-and-go needs. Stocks: the plain settings. Index ETFs (focus symbols): a small gap is a big
+/// move for them, so the gap must be at least `focus_gap_min_pct` and also at least a share of the daily range (ATR as percent of price).
+pub fn gap_terms(s: &Snap, p: &Params) -> (f64, f64) {
+    if !s.index_terms {
+        return (p.gap_min_pct, p.gap_min_rvol);
+    }
+    let atr_pct = match (s.atr_daily, s.price) {
+        (Some(a), px) if px > 0.0 => a / px * 100.0,
+        _ => 0.0,
+    };
+    (p.focus_gap_min_pct.max(p.focus_gap_atr_frac * atr_pct), p.focus_gap_min_rvol)
+}
+
+/// Why a lane does not run on a focus symbol (an index ETF) in focus mode. None means it runs, on index ETF terms where they differ.
+pub fn focus_skip_reason(lane: &str) -> Option<&'static str> {
+    match lane {
+        "news-momentum" => Some("Single headline momentum does not fit index ETFs: news about SPY or QQQ is mostly market wide (Fed, CPI, jobs, big company earnings) and moves the whole index in seconds, so there is no single ticker headline to follow. Skipped for focus symbols."),
+        _ => None,
+    }
 }
 
 /// Run one lane on one snapshot.
@@ -182,7 +213,8 @@ pub fn evaluate(lane: &str, s: &Snap, p: &Params) -> Option<Signal> {
         }
         "gap-and-go" => {
             let (gap, rv, vwap) = (s.gap_pct?, s.rvol?, s.vwap?);
-            if gap < p.gap_min_pct || rv < p.gap_min_rvol || s.minute < 570 || s.minute > 630 {
+            let (min_gap, min_rv) = gap_terms(s, p);
+            if gap < min_gap || rv < min_rv || s.minute < 570 || s.minute > 630 {
                 return None;
             }
             let level = match (s.levels.pre_high, s.or5) {
@@ -199,19 +231,22 @@ pub fn evaluate(lane: &str, s: &Snap, p: &Params) -> Option<Signal> {
         }
         "rvol-momentum" => {
             let (rv, vwap, hod, atr) = (s.rvol?, s.vwap?, s.day_high_prior?, s.atr5m?);
-            if rv < p.mom_min_rvol || s.minute < 600 || s.minute > 900 || !(s.bar.c > hod && s.price > vwap) {
+            if rv < if s.index_terms { p.focus_mom_min_rvol } else { p.mom_min_rvol } || s.minute < 600 || s.minute > 900 || !(s.bar.c > hod && s.price > vwap) {
                 return None;
             }
             sig(lane, s, s.price - 1.5 * atr, None, Some(atr), Some(45), format!("new high of the day {hod:.2} on relative volume {rv:.1}"))
         }
         "spy-last-half" => {
             let r = s.first_half_hour_ret?;
-            if s.symbol != "SPY" || !(930..=935).contains(&s.minute) || r <= 0.0 {
+            if !matches!(s.symbol.as_str(), "SPY" | "QQQ") || !(930..=935).contains(&s.minute) || r <= 0.0 {
                 return None;
             }
-            sig(lane, s, s.price * 0.99, None, None, None, format!("SPY rose {r:.2}% from the prior close to 10:00, so buy the last half hour"))
+            sig(lane, s, s.price * 0.99, None, None, None, format!("{} rose {r:.2}% from the prior close to 10:00, so buy the last half hour", s.symbol))
         }
         "news-momentum" => {
+            if s.index_terms {
+                return None; // see focus_skip_reason
+            }
             let n = s.news?;
             let (rv, vwap, atr, mv) = (s.rvol?, s.vwap?, s.atr5m?, s.ret_5m_pct?);
             if n.risk_flag || n.score < p.news_min_score || n.age_min > p.news_max_age_min || rv < p.news_min_rvol || mv < p.news_min_move_pct || s.price <= vwap || s.minute < 575 || s.minute > 945 {
@@ -271,7 +306,7 @@ mod tests {
             ..Default::default()
         }
     }
-    const P: Params = Params { orb_last_minute: 690, orb_atr_cap: 0.5, pullback_min_rvol: 1.2, reversion_band: 2.0, reversion_rsi2: 10.0, gap_min_pct: 2.0, gap_min_rvol: 2.0, mom_min_rvol: 2.0, news_min_score: 2.0, news_max_age_min: 10.0, news_min_rvol: 2.0, news_min_move_pct: 0.3, swing_rsi2: 10.0, swing_max_days: 10, max_spread_bps: 10.0 };
+    const P: Params = Params { orb_last_minute: 690, orb_atr_cap: 0.5, pullback_min_rvol: 1.2, reversion_band: 2.0, reversion_rsi2: 10.0, gap_min_pct: 2.0, gap_min_rvol: 2.0, mom_min_rvol: 2.0, news_min_score: 2.0, news_max_age_min: 10.0, news_min_rvol: 2.0, news_min_move_pct: 0.3, swing_rsi2: 10.0, swing_max_days: 10, max_spread_bps: 10.0, focus_gap_min_pct: 0.4, focus_gap_atr_frac: 0.35, focus_gap_min_rvol: 1.2, focus_mom_min_rvol: 1.2, focus_in_play_rvol: 1.0 };
 
     #[test]
     fn every_lane_has_info_and_evidence_text() {
@@ -390,6 +425,43 @@ mod tests {
     }
 
     #[test]
+    fn gap_and_go_uses_small_gap_terms_for_index_etfs() {
+        let mut s = base();
+        s.symbol = "SPY".into();
+        s.minute = 9 * 60 + 40;
+        s.gap_pct = Some(0.5);
+        s.rvol = Some(1.5);
+        s.levels.pre_high = Some(100.7);
+        assert!(evaluate("gap-and-go", &s, &P).is_none(), "a 0.5% gap is nothing for a stock");
+        s.index_terms = true;
+        // daily range 2.0 on a price of 101 is 1.98%; a third of it is 0.69%, so 0.5% is still too small on a wild day
+        assert!(evaluate("gap-and-go", &s, &P).is_none());
+        s.atr_daily = Some(1.0); // 0.99%: threshold max(0.4, 0.35 * 0.99) = 0.4
+        assert!(evaluate("gap-and-go", &s, &P).is_some());
+        s.gap_pct = Some(0.3);
+        assert!(evaluate("gap-and-go", &s, &P).is_none(), "under 0.4%");
+        s.gap_pct = Some(0.5);
+        s.rvol = Some(1.1);
+        assert!(evaluate("gap-and-go", &s, &P).is_none(), "relative volume under 1.2");
+        let (g, rv) = gap_terms(&s, &P);
+        assert!((g - 0.4).abs() < 1e-9 && rv == 1.2);
+        s.index_terms = false;
+        assert_eq!(gap_terms(&s, &P), (2.0, 2.0));
+    }
+
+    #[test]
+    fn news_momentum_is_skipped_for_index_etfs_with_a_reason() {
+        let mut s = base();
+        s.minute = 10 * 60;
+        s.news = Some(NewsInfo { score: 3.0, age_min: 3.0, risk_flag: false });
+        assert!(evaluate("news-momentum", &s, &P).is_some());
+        s.index_terms = true;
+        assert!(evaluate("news-momentum", &s, &P).is_none());
+        assert!(focus_skip_reason("news-momentum").unwrap().contains("market wide"));
+        assert!(focus_skip_reason("orb5").is_none() && focus_skip_reason("gap-and-go").is_none());
+    }
+
+    #[test]
     fn rvol_momentum_needs_a_new_high_of_day() {
         let mut s = base();
         s.minute = 10 * 60 + 30;
@@ -419,6 +491,8 @@ mod tests {
         assert!(evaluate("spy-last-half", &s, &P).is_none());
         s.minute = 15 * 60 + 30;
         s.symbol = "QQQ".into();
+        assert!(evaluate("spy-last-half", &s, &P).is_some(), "QQQ is allowed too");
+        s.symbol = "AAPL".into();
         assert!(evaluate("spy-last-half", &s, &P).is_none());
     }
 

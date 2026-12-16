@@ -167,5 +167,6 @@
     "blockWhenNoXLink": false,
     "pacing": { "minGapSecs": 8, "maxGapSecs": 15, "maxLoadsPerHour": 120, "cacheMinutes": 30 },
     "follow": { "enabled": true, "sharePct": 40, "minPollMins": 10, "maxAccounts": 30, "maxPostAgeMins": 30, "boostBase": 3, "boostMax": 6, "themeBoostShare": 0.5, "outcomeMins": 30, "hitPct": 50, "missPct": 50, "muteMinSignals": 15, "muteBelowHitPct": 30, "goodMinSignals": 10, "goodHitPct": 50, "preRisePct": 50, "preRiseMins": 5, "bigSellPctSupply": 1, "suggestMinCoins": 3, "suggestMinWinners": 2, "suggestWinnerRealSol": 50 }
-  }
+  },
+  "stocks": { "focus": { "symbols": ["SPY", "QQQ"], "mode": "focus", "otherSizeMult": 0.5 } }
 }

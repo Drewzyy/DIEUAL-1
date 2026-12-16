@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const MAX_BARS: usize = 420;
+/// How many recent one-minute bars of a held symbol go to the dashboard chart.
+const VIEW_BARS: usize = 90;
 const MAX_TWINS: usize = 200;
 const MAX_NEWS: usize = 40;
 const MAX_PENDING: usize = 100;
@@ -335,8 +337,14 @@ impl Core {
         let mins = self.minutes_into_session(now);
         let rv: Vec<(String, f64)> = self.syms.iter().filter_map(|(k, s)| Some((k.clone(), Self::rvol_of(s, mins)?))).collect();
         let top = scanner::in_play(&rv, 10, self.settings.rules.min_rvol);
+        let focus = self.settings.focus.clone();
+        let min_etf = self.settings.params.focus_in_play_rvol;
         for (k, s) in self.syms.iter_mut() {
             s.in_play = top.contains(k);
+            if focus.index_terms(k) {
+                // index ETFs are always liquid: in play on a lower relative volume than the stock rule asks for
+                s.in_play = rv.iter().any(|(n, r)| n == k && *r >= min_etf);
+            }
         }
     }
 
@@ -435,6 +443,7 @@ impl Core {
             recent_low: Some(bars[n.saturating_sub(5)..].iter().map(|b| b.l).fold(f64::MAX, f64::min)),
             ret_5m_pct: ret_5m,
             in_play: s.in_play,
+            index_terms: self.settings.focus.index_terms(sym),
             spread_bps: q.spread_bps(),
             first_half_hour_ret: first_half,
             news,
@@ -449,6 +458,13 @@ impl Core {
         !self.settings.paper_unlimited && self.day_start_equity > 0.0 && self.day_pnl <= -self.day_start_equity * self.settings.daily_loss_pct / 100.0
     }
 
+    /// Dollars still free for one more position in this symbol: several lanes may hold the same symbol, but together they stay
+    /// within `max_symbol_pct` of the account.
+    fn symbol_room(&self, sym: &str, equity: f64) -> f64 {
+        let held: f64 = self.positions.iter().filter(|p| p.symbol == sym).map(|p| p.shares * p.last_px.max(p.entry_px)).sum();
+        (equity * self.settings.max_symbol_pct / 100.0 - held).max(0.0)
+    }
+
     fn lane_open(&self, lane: &str) -> usize {
         self.positions.iter().filter(|p| p.lane == lane).count()
     }
@@ -460,6 +476,9 @@ impl Core {
         let Some(mtc) = self.cal.minutes_to_close(now) else { return 0 };
         if mtc <= self.settings.flatten_minutes_before_close + 1 {
             return 0;
+        }
+        if !self.settings.focus.allows(sym) {
+            return 0; // focus mode: only the focus symbols get new entries (anything already held is still managed)
         }
         let Some(snap) = self.build_snap(sym, now) else { return 0 };
         let mut opened = 0;
@@ -486,7 +505,9 @@ impl Core {
         }
         self.cash.settle(now);
         let eq = self.equity();
-        let want = ledger::size_shares(eq, self.cash.buying_power(), q.ask, sig.stop, self.settings.size_pct, self.settings.risk_pct);
+        let mult = self.settings.focus.size_mult(&sig.symbol);
+        let bp = self.cash.buying_power().min(self.symbol_room(&sig.symbol, eq));
+        let want = ledger::size_shares(eq, bp, q.ask, sig.stop, self.settings.size_pct * mult, self.settings.risk_pct * mult);
         let recent_vol = self.syms.get(&sig.symbol).and_then(|s| s.bars.back().map(|b| b.v)).unwrap_or(0.0);
         let Some(fill) = ledger::buy_fill(&q, want, self.settings.slip.bps_for(&sig.symbol), recent_vol, &self.settings.slip, now) else { return false };
         if !self.cash.debit(fill.price * fill.shares) {
@@ -781,7 +802,7 @@ impl Core {
             let verdict = if a.n == 0 { "No trades yet.".to_string() } else { crate::stats::holdout_verdict(&rets, 20, 400).1 };
             lanes_v.push(LaneView { id: l.id.into(), name: l.name.into(), evidence: l.evidence.into(), enabled: self.settings.lane_on(l.id), swing: l.swing, trades: a.n, wins: a.wins, open: self.lane_open(l.id) as u32, pnl: a.pnl, pnl_today: a.today, avg_ret: if rets.is_empty() { None } else { Some(crate::stats::mean(&rets)) }, ci_low: ci.map(|c| c.1), ci_high: ci.map(|c| c.2), verdict });
         }
-        let positions: Vec<PosView> = self.positions.iter().map(|p| PosView { id: p.id, lane: p.lane.clone(), symbol: p.symbol.clone(), shares: p.shares, entry_px: p.entry_px, last_px: p.last_px, stop: p.stop, target: p.target, pnl: p.unrealized(), entry_ms: p.entry_ms, swing: p.swing }).collect();
+        let positions: Vec<PosView> = self.positions.iter().map(|p| PosView { id: p.id, lane: p.lane.clone(), symbol: p.symbol.clone(), shares: p.shares, entry_px: p.entry_px, last_px: p.last_px, stop: p.stop, target: p.target, pnl: p.unrealized(), entry_ms: p.entry_ms, swing: p.swing, bars: self.syms.get(&p.symbol).map(|s| { let skip = s.bars.len().saturating_sub(VIEW_BARS); s.bars.iter().skip(skip).map(|b| [b.t as f64, fnum(b.o), fnum(b.h), fnum(b.l), fnum(b.c)]).collect() }).unwrap_or_default() }).collect();
         let mut watch = vec![];
         for (k, s) in &self.syms {
             let q = s.quote.filter(|q| q.ok());
@@ -887,6 +908,7 @@ pub fn expected_cum(profile: &[f64], mins: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::FocusMode;
     use calendar::utc_ms_for;
 
     const DAY: Date = (2026, 12, 16);
@@ -900,24 +922,37 @@ mod tests {
         Quote { bid, ask, bid_size: 5000.0, ask_size: 5000.0, ts }
     }
 
+    /// The older tests run in wide mode (the behavior before the SPY and QQQ focus existed).
     fn core_with(db: Option<Arc<Db>>) -> Core {
-        let mut c = Core::new(Settings { enabled: true, ..Settings::default() }, db, t(9, 0));
-        c.set_universe(&["AAPL".to_string()], &[]);
-        c.load_daily("AAPL", daily(30, 100.0));
-        c.load_profile("AAPL", (1..=78).map(|i| i as f64 * 1000.0).collect());
+        core_for(db, &["AAPL"], FocusMode::Wide)
+    }
+
+    fn core_for(db: Option<Arc<Db>>, syms: &[&str], mode: FocusMode) -> Core {
+        let mut settings = Settings { enabled: true, ..Settings::default() };
+        settings.focus.mode = mode;
+        let mut c = Core::new(settings, db, t(9, 0));
+        c.set_universe(&syms.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[]);
+        for s in syms {
+            c.load_daily(s, daily(30, 100.0));
+            c.load_profile(s, (1..=78).map(|i| i as f64 * 1000.0).collect());
+        }
         c
     }
 
     /// One rising minute: price 100.2 at 9:30 up by 0.03 a minute, volume 600 (rvol about 3).
     fn feed(c: &mut Core, from: u16, to: u16) -> usize {
+        feed_sym(c, "AAPL", from, to)
+    }
+
+    fn feed_sym(c: &mut Core, sym: &str, from: u16, to: u16) -> usize {
         let mut opened = 0;
         for m in from..=to {
             let mins_from_open = m - 570;
             let px = 100.0 + 0.03 * mins_from_open as f64;
             let bar = Bar { t: utc_ms_for(DAY, m), o: px - 0.01, h: px + 0.01, l: px - 0.05, c: px, v: 600.0 };
             let now = bar.t + 61_000;
-            c.on_quote("AAPL", q(px + 0.04, px + 0.06, now), now);
-            opened += c.on_bar("AAPL", bar, now);
+            c.on_quote(sym, q(px + 0.04, px + 0.06, now), now);
+            opened += c.on_bar(sym, bar, now);
             c.tick(now);
         }
         opened
@@ -1050,6 +1085,52 @@ mod tests {
         assert_eq!(feed(&mut c, 570, 600), 0);
         c.settings.paper_unlimited = true;
         assert!(!c.halted(), "paper take every trade mode ignores the loss stop");
+    }
+
+    #[test]
+    fn focus_mode_only_opens_new_entries_on_the_focus_symbols() {
+        let mut c = core_for(None, &["AAPL", "SPY", "QQQ"], FocusMode::Focus);
+        assert_eq!(feed_sym(&mut c, "AAPL", 570, 600), 0, "AAPL is not a focus symbol");
+        assert!(c.positions.is_empty());
+        assert!(feed_sym(&mut c, "SPY", 570, 600) > 0);
+        assert!(feed_sym(&mut c, "QQQ", 570, 600) > 0);
+        assert!(c.positions.iter().all(|p| p.symbol == "SPY" || p.symbol == "QQQ"));
+    }
+
+    #[test]
+    fn wide_mode_still_trades_every_symbol_at_full_size() {
+        let mut c = core_for(None, &["AAPL", "SPY"], FocusMode::Wide);
+        assert!(feed_sym(&mut c, "AAPL", 570, 600) > 0);
+        let mut d = core_for(None, &["AAPL", "SPY"], FocusMode::Wide);
+        assert!(feed_sym(&mut d, "SPY", 570, 600) > 0);
+        let a = c.positions.iter().find(|p| p.lane == "orb5").unwrap().shares;
+        let s = d.positions.iter().find(|p| p.lane == "orb5").unwrap().shares;
+        assert_eq!(a, s, "wide mode sizes every name the same");
+    }
+
+    #[test]
+    fn focus_plus_trades_others_at_reduced_size() {
+        let mut c = core_for(None, &["AAPL", "SPY"], FocusMode::FocusPlus);
+        assert!(feed_sym(&mut c, "AAPL", 570, 600) > 0);
+        let mut d = core_for(None, &["AAPL", "SPY"], FocusMode::FocusPlus);
+        assert!(feed_sym(&mut d, "SPY", 570, 600) > 0);
+        let a = c.positions.iter().find(|p| p.lane == "orb5").unwrap().shares;
+        let s = d.positions.iter().find(|p| p.lane == "orb5").unwrap().shares;
+        assert!(s >= 2.0 && a < s && (a - (s * 0.5).floor()).abs() <= 1.0, "other {a} vs focus {s}");
+        assert_eq!(c.settings.focus.size_mult("AAPL"), 0.5);
+        assert_eq!(c.settings.focus.size_mult("SPY"), 1.0);
+    }
+
+    #[test]
+    fn several_lanes_can_hold_one_symbol_within_the_symbol_cap() {
+        let mut c = core_for(None, &["SPY"], FocusMode::Focus);
+        c.settings.max_symbol_pct = 25.0;
+        feed_sym(&mut c, "SPY", 570, 620);
+        let lanes: HashSet<&str> = c.positions.iter().filter(|p| p.symbol == "SPY").map(|p| p.lane.as_str()).collect();
+        assert!(lanes.len() >= 2, "{lanes:?}");
+        let exposure: f64 = c.positions.iter().map(|p| p.shares * p.entry_px).sum();
+        assert!(exposure <= c.equity() * 0.25 + 150.0, "exposure {exposure}");
+        assert!(exposure <= c.equity());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Universe rules: a fixed list of liquid names plus a few daily "gappers" that pass measurable filters.
 //! The filters are starting values from the research doc, to be tuned by the paper results. Pure functions.
 
+use crate::config::{FocusMode, StockFocus};
 use serde::{Deserialize, Serialize};
 
 /// Liquid ETFs and mega caps that are always watched (20 names).
@@ -98,6 +99,32 @@ pub fn build_universe(gappers: &[Candidate], cap: usize) -> Vec<String> {
     v
 }
 
+/// The streamed list for a focus setting. The focus symbols always come first. Focus mode streams only them (a light connection);
+/// focusPlus and wide add the core names and then the gappers, up to the cap.
+pub fn build_universe_focus(focus: &StockFocus, gappers: &[Candidate], cap: usize) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for s in &focus.symbols {
+        let s = s.to_ascii_uppercase();
+        if !v.contains(&s) {
+            v.push(s);
+        }
+    }
+    if focus.mode == FocusMode::Focus {
+        v.truncate(cap);
+        return v;
+    }
+    for s in build_universe(gappers, cap) {
+        if v.len() >= cap {
+            break;
+        }
+        if !v.contains(&s) {
+            v.push(s);
+        }
+    }
+    v.truncate(cap);
+    v
+}
+
 /// "Stocks in play": the highest relative volume names of the day (at most `top`), and only those at or above `min_rvol`.
 pub fn in_play(rvols: &[(String, f64)], top: usize, min_rvol: f64) -> Vec<String> {
     let mut v: Vec<&(String, f64)> = rvols.iter().filter(|(_, r)| *r >= min_rvol).collect();
@@ -164,6 +191,21 @@ mod tests {
         assert_eq!(build_universe(&g, 22).len(), 22);
         // a duplicate of a core name is not added twice
         assert_eq!(build_universe(&[cand("SPY", 3.0, 2.0)], 30).len(), 20);
+    }
+
+    #[test]
+    fn focus_universe_is_light_in_focus_mode_and_starts_with_the_focus_symbols_otherwise() {
+        let mut f = StockFocus::default();
+        assert_eq!(build_universe_focus(&f, &[cand("GGG", 3.0, 2.0)], STREAM_CAP), vec!["SPY", "QQQ"]);
+        f.symbols = vec!["qqq".into(), "TSLA".into(), "QQQ".into()];
+        f.mode = FocusMode::FocusPlus;
+        let u = build_universe_focus(&f, &[cand("GGG", 3.0, 2.0)], STREAM_CAP);
+        assert_eq!(&u[..2], &["QQQ", "TSLA"]);
+        assert!(u.contains(&"SPY".to_string()) && u.contains(&"GGG".to_string()));
+        assert_eq!(u.iter().filter(|s| *s == "TSLA").count(), 1);
+        assert!(u.len() <= STREAM_CAP);
+        f.mode = FocusMode::Wide;
+        assert_eq!(build_universe_focus(&f, &[], 22).len(), 20, "core names only when there are no gappers");
     }
 
     #[test]

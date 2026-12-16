@@ -375,6 +375,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     let mut opts = opts;
     apply_user_overrides(&mut opts.config, &db);
     // the stock venue (paper only): it sleeps unless Stocks is switched on and Alpaca keys are saved
+    crate::stocks::settings::Settings::seed_focus(&db, &opts.config.stocks.focus);
     let stocks = crate::stocks::runtime::StocksEngine::new(db.clone(), hub.clone(), Arc::new(crate::stocks::secrets::StockSecrets::system(opts.secrets_path())), Arc::new(crate::stocks::http::Real));
     if opts.replay.is_none() {
         tokio::spawn(stocks.clone().run(stop.clone()));

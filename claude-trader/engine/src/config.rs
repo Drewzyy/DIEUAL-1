@@ -48,6 +48,67 @@ pub struct Config {
     /// and an online model that learns from every closed trade. Paper only: it never runs in live mode.
     #[serde(default)]
     pub learning_mode: LearningModeCfg,
+    /// The stock paper venue (paper only). Today only the focus list: which symbols it trades.
+    #[serde(default)]
+    pub stocks: StocksCfg,
+}
+
+/// Stock paper venue settings that ship in config.json.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct StocksCfg {
+    pub focus: StockFocus,
+}
+
+/// How strictly the stock paper venue sticks to its focus symbols.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FocusMode {
+    /// Trade only the focus symbols (and finish anything already held).
+    #[default]
+    Focus,
+    /// Focus symbols get priority and full size; other core names and gappers are still watched and traded at reduced size.
+    FocusPlus,
+    /// The earlier behavior: 20 core names plus gappers, all at full size.
+    Wide,
+}
+
+/// The stock focus: the symbols the paper venue mainly trades. Starting choice: the two big US index ETFs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct StockFocus {
+    pub symbols: Vec<String>,
+    pub mode: FocusMode,
+    /// Size multiplier for non-focus names in focusPlus mode (0.5 = half the normal position).
+    pub other_size_mult: f64,
+}
+
+impl Default for StockFocus {
+    fn default() -> Self {
+        StockFocus { symbols: vec!["SPY".into(), "QQQ".into()], mode: FocusMode::Focus, other_size_mult: 0.5 }
+    }
+}
+
+impl StockFocus {
+    pub fn is_focus(&self, sym: &str) -> bool {
+        self.symbols.iter().any(|s| s.eq_ignore_ascii_case(sym))
+    }
+    /// Whether a new entry may be opened on this symbol.
+    pub fn allows(&self, sym: &str) -> bool {
+        self.mode != FocusMode::Focus || self.is_focus(sym)
+    }
+    /// Position size multiplier for a symbol.
+    pub fn size_mult(&self, sym: &str) -> f64 {
+        if self.mode == FocusMode::FocusPlus && !self.is_focus(sym) {
+            self.other_size_mult.clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    }
+    /// Focus symbols are treated on index ETF terms (gap size, relative volume) unless the mode is wide.
+    pub fn index_terms(&self, sym: &str) -> bool {
+        self.mode != FocusMode::Wide && self.is_focus(sym)
+    }
 }
 
 /// The raw feed recorder. Files live in the app data folder under `recordings/`.

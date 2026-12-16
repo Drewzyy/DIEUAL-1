@@ -3,6 +3,7 @@
 use super::ledger::{AccountKind, FeeModel, SlipModel};
 use super::lanes::{Params, LANES};
 use super::scanner::Rules;
+use crate::config::StockFocus;
 use crate::db::Db;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +29,10 @@ pub struct Settings {
     pub daily_loss_pct: f64,
     pub max_open_per_lane: usize,
     pub max_open_total: usize,
+    /// All lanes together may hold at most this percent of the account in one symbol (several lanes can trade the same symbol).
+    pub max_symbol_pct: f64,
+    /// Which symbols are traded. Starts as the two index ETFs, SPY and QQQ.
+    pub focus: StockFocus,
     pub flatten_minutes_before_close: i64,
     pub fees: FeeModel,
     pub slip: SlipModel,
@@ -56,6 +61,8 @@ impl Default for Settings {
             daily_loss_pct: 3.0,
             max_open_per_lane: 5,
             max_open_total: 25,
+            max_symbol_pct: 50.0,
+            focus: StockFocus::default(),
             flatten_minutes_before_close: 5,
             fees: FeeModel::default(),
             slip: SlipModel::default(),
@@ -79,6 +86,15 @@ impl Settings {
     pub fn save(&self, db: &Db) {
         if let Ok(j) = serde_json::to_string(self) {
             db.kv_set(KEY, &j);
+        }
+    }
+
+    /// Seed the focus from config.json, only when the user has never saved stock settings.
+    pub fn seed_focus(db: &Db, focus: &StockFocus) {
+        if db.kv_get(KEY).is_none() {
+            let mut s = Settings::default();
+            s.focus = focus.clone();
+            s.save(db);
         }
     }
 
@@ -142,6 +158,31 @@ mod tests {
         assert!(s.enabled && s.start_cash == 2500.0 && s.size_pct == 10.0);
         db.kv_set(KEY, "garbage");
         assert!(!Settings::load(&db).enabled);
+    }
+
+    #[test]
+    fn focus_defaults_to_spy_and_qqq_and_is_seeded_from_config_once() {
+        use crate::config::{Config, FocusMode};
+        let s = Settings::default();
+        assert_eq!(s.focus.symbols, vec!["SPY", "QQQ"]);
+        assert_eq!(s.focus.mode, FocusMode::Focus);
+        let cfg = Config::from_json(include_str!("../../../config.json")).unwrap();
+        assert_eq!(cfg.stocks.focus, s.focus, "the shipped config and the built in default agree");
+        let db = Db::open(":memory:").unwrap();
+        let mut f = cfg.stocks.focus.clone();
+        f.mode = FocusMode::Wide;
+        Settings::seed_focus(&db, &f);
+        assert_eq!(Settings::load(&db).focus.mode, FocusMode::Wide);
+        f.mode = FocusMode::FocusPlus;
+        Settings::seed_focus(&db, &f);
+        assert_eq!(Settings::load(&db).focus.mode, FocusMode::Wide, "a saved choice is never overwritten");
+        db.kv_set(KEY, r#"{"enabled":true,"focus":{"mode":"focusPlus"}}"#);
+        let l = Settings::load(&db);
+        assert!(l.focus.mode == FocusMode::FocusPlus && l.focus.symbols.len() == 2 && l.max_symbol_pct == 50.0);
+        assert!(super::super::runtime::validate(&l).is_ok());
+        let mut bad = l.clone();
+        bad.focus.symbols = vec![];
+        assert!(super::super::runtime::validate(&bad).is_err());
     }
 
     #[test]
