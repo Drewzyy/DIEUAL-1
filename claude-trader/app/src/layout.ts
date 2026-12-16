@@ -44,6 +44,8 @@ export const WIDGETS: WidgetDef[] = [
   { id: "learning", label: "Crypto: what it learned", span: "full", market: "crypto" },
   { id: "champion", label: "Crypto: best strategy right now", span: "full", market: "crypto" },
   { id: "stockslanes", label: "Stocks: strategies", span: "full", market: "stocks" },
+  { id: "stockstimetravel", label: "Stocks: Time Travel", span: "half", market: "stocks" },
+  { id: "stockspatterns", label: "Stocks: Pattern memory", span: "half", market: "stocks" },
   { id: "lab", label: "Crypto: Strategy Lab", span: "full", market: "crypto" },
   { id: "shield", label: "Crypto: Scam Shield", span: "half", market: "crypto" },
   { id: "fees", label: "Crypto: fees paid", span: "half", market: "crypto" },

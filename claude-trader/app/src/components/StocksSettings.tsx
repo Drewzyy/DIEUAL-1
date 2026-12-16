@@ -1,3 +1,4 @@
+import { MemorySettings } from "./MemorySettings";
 import { useEffect, useState } from "react";
 import { api } from "../source";
 import type { StockKeys } from "../types";
@@ -108,6 +109,7 @@ export function StocksConnections({ engine }: { engine: EngineState }) {
       <ResultLine r={res.email} />
 
       <StocksOptions engine={engine} />
+      <MemorySettings />
       {nextStep(engine.stocks) < 5 && <SetupSteps step={nextStep(engine.stocks)} />}
       <div className="s-help">The steps: {SETUP_STEPS.map((s, i) => `${i + 1}. ${s.title}`).join("  ")}</div>
     </div>

@@ -1152,6 +1152,13 @@ export const META: Record<string, Explain> = {
     "0.5. Between 0.1 and 1.",
     "Lower to make the extra names matter less in the results."
   ),
+  "stocks.timeTravel.enabled": e("Time Travel: on or off", "After the US market closes the app replays past trading days minute by minute through the same stock strategies, paper fees and fill rules, in a separate replay ledger that is left out of your paper balance, the top bar and the 100 trade review. It stops 30 minutes before the open.", "On. It only runs while Stocks is on, the market is closed, the kill switch is off and (by default) the laptop is plugged in.", "Turn it off in Settings, Stocks if you want the laptop fully quiet after hours."),
+  "stocks.timeTravel.speed": e("Time Travel: speed", "How many times faster than real time a replay runs. 60 means one replayed minute per second.", "60. Between 1 and 600.", "Lower to use less of the processor."),
+  "stocks.timeTravel.pauseOnBattery": e("Time Travel: pause on battery", "Wait while the laptop runs on battery. If the app cannot tell, it counts the laptop as plugged in.", "On.", "Turn off to let it run on battery."),
+  "stocks.memory.enabled": e("Pattern memory: on or off", "Loads years of SPY and QQQ history from Alpaca's free data after hours, stores compact scenarios (what the market looked like and what came next) and compares the market now with them. Matching often finds noise; a weekly check on unseen days decides if it is used.", "On. Needs Alpaca keys.", "Turn off to stop the history download and the comparison."),
+  "stocks.memory.vote": e("Pattern memory: strategies consult the vote", "Each stock lane asks the memory for a vote (boost, neutral, reduce size or skip). The vote is applied to paper trades only when the weekly walk forward check shows it beat not voting on days it never saw. Otherwise it is shadow only and the dashboard says so.", "On.", "Turn off to ignore the vote completely."),
+  "stocks.memory.retentionYears": e("Pattern memory: years of history", "How many years of one minute history and scenarios are kept. Older days are deleted.", "10. Between 1 and 15. Roughly 60 to 150 MB on disk for SPY and QQQ.", "Lower to use less disk."),
+  "stocks.memory.k": e("Pattern memory: similar days used", "How many of the most similar past days are averaged for each answer.", "50. Between 10 and 200.", "Higher is steadier and less specific."),
 };
 
 export interface Row {

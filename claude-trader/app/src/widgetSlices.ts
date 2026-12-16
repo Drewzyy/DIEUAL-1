@@ -11,6 +11,8 @@ export const SLICES: Record<string, (keyof EngineState)[]> = {
   stockstrades: ["stocks"],
   recenttrades: ["positions"],
   stockslanes: ["stocks"],
+  stockstimetravel: ["stocks"],
+  stockspatterns: ["stocks"],
   stockswatch: ["stocks"],
   stocksnews: ["stocks"],
   graph: ["agents", "decisions", "pulses", "xmon", "feed", "stocks"],

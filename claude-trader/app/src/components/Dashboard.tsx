@@ -21,6 +21,7 @@ import { ChampionCard } from "./Allocator";
 import { openSection } from "../nav";
 import { XCommunityCard, ThesisCard, FollowedCard } from "./XMonitor";
 import { MarketChip } from "./Market";
+import { PatternMemoryCard, TimeTravelCard } from "./MemoryWidgets";
 import { StocksBar, StocksLanes, StocksNews, StocksPositions, StocksWatch } from "./Stocks";
 
 const label = (id: string) => WIDGETS.find((w) => w.id === id)?.label ?? id;
@@ -69,6 +70,8 @@ const WidgetView = memo(
       case "recenttrades": return <RecentTrades engine={engine} market="crypto" />;
       case "stockstrades": return <RecentTrades engine={engine} market="stocks" />;
       case "stockslanes": return <StocksLanes engine={engine} />;
+      case "stockstimetravel": return <TimeTravelCard engine={engine} />;
+      case "stockspatterns": return <PatternMemoryCard engine={engine} />;
       case "stockswatch": return <StocksWatch engine={engine} />;
       case "stocksnews": return <StocksNews engine={engine} />;
       case "settings": return <SettingsSummary config={config} openSettings={openSettings} />;
