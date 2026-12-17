@@ -76,13 +76,13 @@ jobs:
   build-mac:
     needs: plan
     if: needs.plan.outputs.need == 'true'
-    # macos-14 first, then macos-13 (Intel). max-parallel 1 makes it a fallback: the second one starts only after the
+    # macos-15, then macos-26, then macos-14 (macos-13 is retired). max-parallel 1 makes it a fallback: the second one starts only after the
     # first ended (done, failed or cancelled for no capacity) and does nothing if the first already finished the job.
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        os: [macos-14, macos-13]
+        os: [macos-15, macos-26, macos-14]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
