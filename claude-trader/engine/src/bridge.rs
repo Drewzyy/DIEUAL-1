@@ -527,10 +527,20 @@ impl Bridge {
         "Asked the extension to open the missing pages.".into()
     }
 
+    /// Ask the extension to close every tab it opened itself (never a tab you opened). Returns a short sentence.
+    pub fn close_bot_tabs(&self) -> String {
+        if !self.connected() {
+            return "The extension is not connected, so it cannot close tabs. In Chrome, open the Claude Trader side panel and press Close all bot tabs.".into();
+        }
+        let _ = self.ctl.send(json!({"t": "closetabs"}).to_string());
+        "Asked the extension to close the tabs it opened. Your own tabs are not touched.".into()
+    }
+
     fn ext_command(&self, cmd: &str) -> String {
         match cmd {
             "ext-test" => self.test_connection(),
             "ext-open-pages" => self.open_missing_pages(),
+            "ext-close-tabs" => self.close_bot_tabs(),
             _ => format!("unknown command {cmd}"),
         }
     }
@@ -1344,6 +1354,9 @@ mod tests {
         let h2 = h.clone();
         assert!(tokio::task::spawn_blocking(move || h2.command("ext-open-pages")).await.unwrap().contains("Asked"));
         next_t(&mut ws, "openpages").await;
+        let h2 = h.clone();
+        assert!(tokio::task::spawn_blocking(move || h2.command("ext-close-tabs")).await.unwrap().contains("close the tabs"));
+        next_t(&mut ws, "closetabs").await;
         // an unknown ext- command does nothing
         let h2 = h.clone();
         assert!(tokio::task::spawn_blocking(move || h2.command("ext-buy")).await.unwrap().contains("unknown"));

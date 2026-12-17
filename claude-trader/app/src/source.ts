@@ -197,6 +197,8 @@ export interface Api {
   extTest(): Promise<ExtTest>;
   /** Ask the extension to open the pages the bot needs. */
   extOpenPages(): Promise<string>;
+  /** Ask the extension to close the tabs it opened (never your own). */
+  extCloseTabs(): Promise<string>;
   getXmonSettings(): Promise<XSettings>;
   setXmonSettings(s: XSettings): Promise<void>;
   /** Dashboard layout as JSON text, or null when none was saved. Desktop app: SQLite. Browser and demo: localStorage. */
@@ -384,6 +386,7 @@ function tauriApi(): Api {
     openExtensionFolder: () => call("open_extension_folder"),
     extTest: async () => JSON.parse(await call<string>("ext_test")) as ExtTest,
     extOpenPages: () => call("ext_open_pages"),
+    extCloseTabs: () => call("ext_close_tabs"),
     getXmonSettings: () => call("get_xmon_settings"),
     setXmonSettings: (settings) => call("set_xmon_settings", { settings }),
     layoutGet: () => call<string | null>("get_dashboard_layout"),
@@ -634,6 +637,10 @@ function localApi(demo: boolean): Api {
       needApp();
       return "DEMO: asked the extension to open the missing pages.";
     },
+    extCloseTabs: async () => {
+      needApp();
+      return "DEMO: asked the extension to close the tabs it opened.";
+    },
     getXmonSettings: async () => xset,
     setXmonSettings: async (s) => {
       needApp();
@@ -701,6 +708,7 @@ function wsApi(): Api {
       return { ok: false, error: "The ping was sent. Its result is in the engine log here, and on screen in the desktop app." };
     },
     extOpenPages: async () => await source.command("ext-open-pages"),
+    extCloseTabs: async () => await source.command("ext-close-tabs"),
     twinsTable: async () => JSON.parse(await source.command("twins-table")) as TwinTable,
     recorderStatus: async () => JSON.parse(await source.command("recorder-status")) as RecorderStatus,
     feedMode: async () => JSON.parse(await source.command("feed-mode")) as FeedMode,

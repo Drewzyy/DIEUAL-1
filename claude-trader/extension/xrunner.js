@@ -33,7 +33,7 @@ function withTimeout(p, ms, onTimeout) {
 }
 
 export function createXRunner(deps) {
-  const { chrome, ask, connected, now, sleep, rand, getSettings, store, log = () => {}, refreshSettings = null, onChange = () => {}, onTab = () => {} } = deps;
+  const { chrome, ask, connected, now, sleep, rand, getSettings, store, log = () => {}, refreshSettings = null, onChange = () => {}, onTab = () => {}, owns = null, mark = (u) => u } = deps;
   // onTab("opened" | "used", tabId, url): tells the bot-tab list about the job tab, so it can close it when idle
   const tabNote = (what, id, url) => {
     try {
@@ -143,17 +143,19 @@ export function createXRunner(deps) {
     const id = await store.get("xTab");
     if (id != null) {
       try {
+        // never load a page in a tab the bot does not own (an id kept across a browser restart can be the user's tab now)
+        if (owns && !(await owns(id))) throw new Error("not ours");
         await chrome.tabs.get(id);
-        await chrome.tabs.update(id, { url, active: false });
+        await chrome.tabs.update(id, { url: mark(url), active: false });
         tabNote("used", id, url);
         return id;
       } catch {
         /* the tab was closed: open a new one */
       }
     }
-    const t = await chrome.tabs.create({ url, active: false });
+    const t = await chrome.tabs.create({ url: mark(url), active: false });
     await store.set("xTab", t.id);
-    tabNote("opened", t.id, url);
+    tabNote("opened", t.id, mark(url));
     return t.id;
   }
 

@@ -410,6 +410,7 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
   const ext = engine.extension;
   const [test, setTest] = useState<ExtTest | "running" | null>(null);
   const [opening, setOpening] = useState(false);
+  const [closing, setClosing] = useState(false);
   const [now, setNow] = useState(Date.now());
   const visible = useVisible();
   useEffect(() => {
@@ -434,6 +435,17 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
       setMsg({ ok: false, text: err(e) });
     } finally {
       setTimeout(() => setOpening(false), 1500);
+    }
+  };
+
+  const closeTabs = async () => {
+    setClosing(true);
+    try {
+      setMsg({ ok: true, text: await api.extCloseTabs() });
+    } catch (e) {
+      setMsg({ ok: false, text: err(e) });
+    } finally {
+      setTimeout(() => setClosing(false), 1500);
     }
   };
 
@@ -552,7 +564,7 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
               <p className="note">{(() => { const c = pagesSummary(ext.pages); return `${c.ok} of ${c.need} open. Checked ${ago(ext.pagesTs, now)}.`; })()} {ext.pages.some((p) => p.state === "loggedout") && "x.com shows a login page: log in with your spare X account in that tab. "}Pages you switched off above are not opened.</p>
             </>
           )}
-          <div className="btns"><button className="btn ghost" onClick={openPages} disabled={!ext.connected || opening} data-testid="open-pages-btn">{opening ? "Opening..." : "Open missing pages"}</button></div>
+          <div className="btns"><button className="btn ghost" onClick={openPages} disabled={!ext.connected || opening} data-testid="open-pages-btn">{opening ? "Opening..." : "Open missing pages"}</button> <button className="btn ghost" onClick={closeTabs} disabled={!ext.connected || closing} data-testid="close-tabs-btn">{closing ? "Closing..." : "Close all bot tabs"}</button></div>
         </div>
       )}
       {part === "simple" && code && (
@@ -588,7 +600,7 @@ export function StartupBrowser({ engine, part }: { engine: EngineState; part: "s
           </Toggle>
           <Toggle id="su-idle" label="Close tabs the bot is not using" checked={st.closeIdleTabs} onChange={(v) => change({ closeIdleTabs: v })}>
             <p><b>What it does.</b> The extension keeps a list of the tabs it opened itself. When the X reader has had no job for a while, its x.com tab is closed and opened again for the next job. An optional page it opened (like pump.fun home) is closed after it sits unused, unless the checklist still needs it.</p>
-            <p><b>Your tabs are safe.</b> It never closes a tab you opened. If you click on a bot tab, focus its window or go to another site in it, that tab becomes yours and the bot never closes or reuses it. The side panel lists the bot tabs and has "Close all bot tabs".</p>
+            <p><b>Your tabs are safe.</b> It never closes a tab you opened. If you switch to a bot tab or go to another site in it, that tab becomes yours and the bot never closes or reuses it. The side panel lists the bot tabs and has "Close all bot tabs".</p>
             <p><b>A good value.</b> On.</p>
           </Toggle>
           <div className="subtoggles">

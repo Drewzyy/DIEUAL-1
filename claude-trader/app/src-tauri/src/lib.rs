@@ -523,6 +523,12 @@ fn ext_open_pages(hub: tauri::State<Arc<Hub>>) -> String {
     hub.command("ext-open-pages")
 }
 
+/// "Close all bot tabs": the extension closes only the tabs it opened itself.
+#[tauri::command]
+fn ext_close_tabs(hub: tauri::State<Arc<Hub>>) -> String {
+    hub.command("ext-close-tabs")
+}
+
 // ---------------------------------------------------------------- X Monitor settings (on/off, pause, pacing)
 
 #[tauri::command]
@@ -677,6 +683,7 @@ pub fn run() {
             open_extension_folder,
             ext_test,
             ext_open_pages,
+            ext_close_tabs,
             get_xmon_settings,
             set_xmon_settings,
             get_dashboard_layout,

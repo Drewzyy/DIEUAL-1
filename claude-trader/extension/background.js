@@ -4,7 +4,7 @@
 import { DEFAULT_PREFS, emptyState, applyEvent, resetPrimed, badgeFor, diffNotifications, closedMints, heldMints, dexUrl } from "./lib/core.js";
 import { createXRunner } from "./xrunner.js";
 import { requiredPages, findTab, planOpen, checklist, reloadAllowed, requiredNow, urlMatches } from "./lib/pages.js";
-import { createTabKeeper, tabRules } from "./lib/tabkeeper.js";
+import { createTabKeeper, tabRules, markUrl } from "./lib/tabkeeper.js";
 import { DEFAULT_PACE, DEFAULT_FOLLOW } from "./lib/xpace.js";
 
 const URL_WS = "ws://127.0.0.1:8766";
@@ -200,6 +200,8 @@ function openSocket(first) {
       doReload();
     } else if (v.t === "openpages") {
       ensurePages({ force: true });
+    } else if (v.t === "closetabs") {
+      closeAllBotTabs(); // the app's "Close all bot tabs" button
     } else if (v.t === "event") {
       onEvent(v.e);
     } else if (v.t === "settings") {
@@ -361,10 +363,13 @@ const xRunner = createXRunner({
   getSettings: () => xSettings,
   refreshSettings: refreshXSettings,
   onChange: () => changed(),
+  // local, not session: the list of bot tabs is local too, and storage.session is wiped on every extension reload
   store: {
-    get: async (k) => (await store.session.get(k))[k],
-    set: (k, v) => store.session.set({ [k]: v }),
+    get: async (k) => (await store.local.get(k))[k],
+    set: (k, v) => store.local.set({ [k]: v }),
   },
+  owns: (id) => keeper.has(id), // only a tab on the bot-tab list may be reused for X jobs, never a tab that is the user's now
+  mark: markUrl,
   log: (t) => console.log(t),
   onTab: (what, id, url) => {
     if (what === "opened") keeper.track(id, { kind: "x", pageId: "x", url });
@@ -374,10 +379,8 @@ const xRunner = createXRunner({
 xRunner.tick("worker start");
 // no separate timer: the 30 s "xrunner" alarm below ticks it, awake or not (one wake-up less every 20 s)
 chrome.tabs.onRemoved.addListener((id) => {
-  quiet(
-    store.session.get("xTab").then((r) => (r && r.xTab === id ? store.session.remove("xTab") : null)),
-    "tab closed",
-  );
+  quiet(() => store.local.get("xTab").then((r) => (r && r.xTab === id ? store.local.remove("xTab") : null)), "tab closed");
+  keeper.noteRemoved();
   keeper.forget(id);
 });
 
@@ -397,9 +400,9 @@ const keeper = createTabKeeper({
   chrome,
   now: () => Date.now(),
   store: {
-    get: async (k) => (await store.session.get(k))[k],
+    get: async (k) => (await store.local.get(k))[k],
     set: async (k, v) => {
-      await store.session.set({ [k]: v });
+      await store.local.set({ [k]: v });
       botTabsView = Object.values(v)
         .sort((a, b) => a.openedAt - b.openedAt)
         .map((r) => ({ id: r.id, kind: r.kind, mint: r.mint, url: r.url, openedAt: r.openedAt, usedAt: r.usedAt }));
@@ -408,25 +411,50 @@ const keeper = createTabKeeper({
   },
   // a handed-over X tab is the user's now: the X reader must never load pages in it again
   onRelease: (rec) => {
-    if (rec.kind === "x") quiet(store.session.get("xTab").then((r) => (r && r.xTab === rec.id ? store.session.remove("xTab") : null)), "x tab");
+    if (rec.kind === "x") quiet(() => store.local.get("xTab").then((r) => (r && r.xTab === rec.id ? store.local.remove("xTab") : null)), "x tab");
   },
   log: (t) => console.log(t),
 });
 quiet(
-  keeper.list().then((l) => {
-    botTabsView = l.map((r) => ({ id: r.id, kind: r.kind, mint: r.mint, url: r.url, openedAt: r.openedAt, usedAt: r.usedAt }));
-  }),
+  () =>
+    keeper.list().then((l) => {
+      botTabsView = l.map((r) => ({ id: r.id, kind: r.kind, mint: r.mint, url: r.url, openedAt: r.openedAt, usedAt: r.usedAt }));
+    }),
   "bot tabs",
 );
 chrome.tabs.onActivated.addListener((info) => keeper.onActivated(info));
 chrome.tabs.onUpdated.addListener((id, info) => keeper.onUpdated(id, info));
-chrome.windows?.onFocusChanged?.addListener((w) => keeper.onFocus(w));
+// a window getting focus is not "you used this tab" (Chrome may only have put a bot tab in a new window): no focus listener
 
-/** Close the bot tabs nothing is using (runs on the 30 s alarm and after position changes). */
-function sweepTabs() {
-  if (state.conn !== "connected" || !state.settings) return;
-  const held = state.primed?.positions ? new Set(heldMints(state)) : null;
-  return quiet(keeper.sweep({ rules: tabRules(state.settings), required: requiredNow(neededPages()), held, xBusy: xRunner.busy() }), "sweep");
+/** Close every tab the bot opened (and marked leftovers). Tabs the user opened or took over are never touched. */
+async function closeAllBotTabs() {
+  const n = (await quiet(keeper.closeAll(), "close all")) || 0;
+  pagesSoon();
+  return n;
+}
+
+/** Close the bot tabs nothing is using (runs on the 30 s alarm, after position changes, and also while the app is closed). */
+async function sweepTabs(reserve = 0) {
+  let rules;
+  if (state.settings) {
+    rules = tabRules(state.settings);
+    quiet(() => store.local.set({ tabRulesCache: state.settings }), "tab rules");
+  } else {
+    // the app is closed or has not answered yet: use the last rules it sent (or the defaults) so idle tabs still close
+    let cached = null;
+    try {
+      cached = (await store.local.get("tabRulesCache")).tabRulesCache;
+    } catch {
+      /* storage unavailable: defaults */
+    }
+    rules = tabRules(cached);
+  }
+  const online = state.conn === "connected" && !!state.settings;
+  const held = online && state.primed?.positions ? new Set(heldMints(state)) : null; // unknown: charts are left alone
+  const required = online ? requiredNow(neededPages()) : new Set();
+  const out = await quiet(keeper.sweep({ rules, required, held, xBusy: xRunner.busy(), reserve }), "sweep");
+  if (rules.closeIdle) await quiet(keeper.reap(), "leftover tabs");
+  return out;
 }
 
 // one tab job at a time, so two quick events can never open the same page twice
@@ -486,11 +514,15 @@ function ensurePages({ force = false, openMissing = true } = {}) {
       const t = await tabsGet();
       const plan = planOpen(required, tabs, t.gates, force);
       t.gates = plan.gates;
+      if (plan.open.length) {
+        await sweepTabs(plan.open.length); // keep to the cap: the longest idle bot tab goes first
+        tabs = await allTabs();
+      }
       for (const p of plan.open) {
         try {
-          const tab = await chrome.tabs.create({ url: p.url, active: false, ...(p.pinned ? { pinned: true } : {}) });
-          await keeper.track(tab.id, { kind: p.mint ? "dex" : p.id === "x" ? "x" : "page", pageId: p.id, mint: p.mint || "", url: p.url }); // ours: may be closed later
-          if (p.id === "x") await store.session.set({ xTab: tab.id }); // the X runner reuses it instead of opening a second tab
+          const tab = await chrome.tabs.create({ url: markUrl(p.url), active: false, ...(p.pinned ? { pinned: true } : {}) });
+          await keeper.track(tab.id, { kind: p.mint ? "dex" : p.id === "x" ? "x" : "page", pageId: p.id, mint: p.mint || "", url: markUrl(p.url) }); // ours: may be closed later
+          if (p.id === "x") await store.local.set({ xTab: tab.id }); // the X runner reuses it instead of opening a second tab
         } catch {
           /* Chrome refused (no window yet): the next check tries again if forced */
         }
@@ -610,7 +642,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         changed();
         return send({ ok: true });
       case "closeBotTabs":
-        return send({ ok: true, closed: await keeper.closeAll() });
+        return send({ ok: true, closed: await closeAllBotTabs() });
       case "openPages":
         await ensurePages({ force: true });
         return send({ ok: true });
@@ -654,7 +686,12 @@ chrome.runtime.onInstalled.addListener(() => {
   quiet(() => chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }), "side panel");
   connect();
 });
-chrome.runtime.onStartup.addListener(connect);
+// a browser start: tab ids are new, so forget the saved ones; marked leftovers that Chrome restored are closed by the sweeps
+chrome.runtime.onStartup.addListener(() => {
+  quiet(() => store.local.remove("xTab"), "x tab");
+  quiet(keeper.resetIds().then(() => sweepTabs()), "start");
+  connect();
+});
 quiet(() => chrome.alarms.create("keepalive", { periodInMinutes: 0.5 }), "alarm");
 quiet(() => chrome.alarms.create("xrunner", { periodInMinutes: 0.5 }), "alarm");
 chrome.alarms.onAlarm.addListener((a) => {
@@ -662,7 +699,7 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === "keepalive") {
     connect();
     if (state.conn === "connected") ensurePages({ openMissing: false });
-    sweepTabs();
+    sweepTabs(); // always: idle bot tabs close even while the app is closed
   }
 });
 connect();
