@@ -266,6 +266,11 @@ impl Position {
     /// Should this position be closed now, judged on the quote? A stale quote (a halt) never closes anything: the position waits
     /// and the exit fills at the first fresh price, not at the stop. Updates the high water mark and last price.
     pub fn check_exit(&mut self, q: &Quote, now: i64, cal: &Calendar, flatten_min: i64, m: &SlipModel) -> Option<ExitReason> {
+        self.check_exit_with(q, now, cal, flatten_min, m, None)
+    }
+
+    /// Same as `check_exit`. `late` overrides the flatten decision when the caller applies its own deadline (extended hours positions).
+    pub fn check_exit_with(&mut self, q: &Quote, now: i64, cal: &Calendar, flatten_min: i64, m: &SlipModel, late: Option<bool>) -> Option<ExitReason> {
         if q.stale(now, m) || !q.ok() {
             return None;
         }
@@ -275,10 +280,10 @@ impl Position {
             self.high_water = px;
         }
         if !self.swing {
-            let late = match cal.minutes_to_close(now) {
+            let late = late.unwrap_or_else(|| match cal.minutes_to_close(now) {
                 Some(mins) => mins <= flatten_min,
                 None => true, // the market is not in its regular session: never carry an intraday position
-            };
+            });
             if late {
                 return Some(ExitReason::Flatten);
             }

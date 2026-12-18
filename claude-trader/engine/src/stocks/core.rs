@@ -3,6 +3,7 @@
 //! position) and compared. Exit twins replay the same entry with other exit rules. Nothing here sends an order anywhere.
 
 use super::calendar::{self, Calendar, Date, Session};
+use super::extended::{self, XSnap};
 use super::indicators::{self as ind, Bar, Vwap};
 use super::lanes::{self, NewsInfo, Signal, Snap, LANES};
 use super::ledger::{self, close_trade, AccountKind, Cash, ClosedTrade, ExitReason, Fill, Position, Quote};
@@ -40,6 +41,11 @@ struct Sym {
     news: Option<(Scored, i64)>,
     gapper: bool,
     in_play: bool,
+    /// Bars of the current extended session (pre-market from 4:00, or after hours from the close). Never mixed with the regular bars.
+    ext_bars: VecDeque<Bar>,
+    ext_vwap: Vwap,
+    /// Which extended session `ext_bars` belongs to: Some(true) after hours, Some(false) pre-market.
+    ext_post: Option<bool>,
 }
 
 #[derive(Default, Clone)]
@@ -108,6 +114,8 @@ pub struct Core {
     vote_active: bool,
     log_closed: bool,
     closed_log: Vec<(ClosedTrade, String)>,
+    /// Fresh earnings and guidance headlines about mega cap companies: (company, score, time). They move SPY and QQQ after the close.
+    mega_earn: Vec<(String, f64, i64)>,
 }
 
 fn fnum(x: f64) -> f64 {
@@ -118,10 +126,22 @@ impl Core {
     pub fn new(settings: Settings, db: Option<Arc<Db>>, now: i64) -> Core {
         let day = calendar::to_et(now).date;
         let cash = db.as_ref().and_then(|d| d.kv_get(CASH_KEY)).and_then(|j| serde_json::from_str::<Cash>(&j).ok()).filter(|c| c.kind == settings.account).unwrap_or_else(|| Cash::new(settings.start_cash, settings.account));
-        let mut c = Core { cash, settings, cal: Calendar::default(), db, syms: BTreeMap::new(), positions: vec![], twins: vec![], twin_stats: BTreeMap::new(), acc: BTreeMap::new(), recent: VecDeque::new(), entered: HashSet::new(), swing_checked: HashSet::new(), news: VecDeque::new(), seen_news: VecDeque::new(), pending: vec![], day, day_pnl: 0.0, day_start_equity: 0.0, trades_today: 0, trades_total: 0, killed: false, next_id: 1, cash_saved_ms: 0, notes: vec![], votes: BTreeMap::new(), vote_active: false, log_closed: false, closed_log: vec![] };
+        let mut c = Core { cash, settings, cal: Calendar::default(), db, syms: BTreeMap::new(), positions: vec![], twins: vec![], twin_stats: BTreeMap::new(), acc: BTreeMap::new(), recent: VecDeque::new(), entered: HashSet::new(), swing_checked: HashSet::new(), news: VecDeque::new(), seen_news: VecDeque::new(), pending: vec![], day, day_pnl: 0.0, day_start_equity: 0.0, trades_today: 0, trades_total: 0, killed: false, next_id: 1, cash_saved_ms: 0, notes: vec![], votes: BTreeMap::new(), vote_active: false, log_closed: false, closed_log: vec![], mega_earn: vec![] };
         c.load_history(now);
         c.day_start_equity = c.equity();
+        c.sync_calendar_flags();
         c
+    }
+
+    fn sync_calendar_flags(&mut self) {
+        let e = &self.settings.extended_hours;
+        self.cal.set_extended(e.pre_on(), e.post_on());
+    }
+
+    /// Replace the market calendar (it was just read from the broker) and keep the extended hours window flags.
+    pub fn set_calendar(&mut self, cal: Calendar) {
+        self.cal = cal;
+        self.sync_calendar_flags();
     }
 
     /// Lane totals from the stored trades, and the positions that were open when the app stopped.
@@ -194,6 +214,7 @@ impl Core {
             self.cash.kind = s.account;
         }
         self.settings = s;
+        self.sync_calendar_flags();
     }
 
     pub fn set_killed(&mut self, on: bool) {
@@ -266,7 +287,11 @@ impl Core {
             s.pre = None;
             s.news = None;
             s.in_play = false;
+            s.ext_bars.clear();
+            s.ext_vwap = Vwap::default();
+            s.ext_post = None;
         }
+        self.mega_earn.clear();
         self.entered.clear();
         self.votes.clear();
         self.swing_checked.clear();
@@ -324,12 +349,53 @@ impl Core {
         self.roll_day(now);
         for b in bars {
             self.ingest(sym, *b);
+            let bs = self.cal.session_at(b.t);
+            if matches!(bs, Session::Pre | Session::After) {
+                self.ingest_ext(sym, *b, bs);
+            }
         }
+    }
+
+    /// Keep a bar of an extended session in its own buffer with a VWAP that starts at the session start (4:00, or the close).
+    fn ingest_ext(&mut self, sym: &str, bar: Bar, bs: Session) -> bool {
+        if !self.settings.extended_hours.enabled {
+            return false;
+        }
+        let post = bs == Session::After;
+        let Some(s) = self.syms.get_mut(sym) else { return false };
+        if s.ext_post != Some(post) {
+            s.ext_bars.clear();
+            s.ext_vwap = Vwap::default();
+            s.ext_post = Some(post);
+        }
+        match s.ext_bars.back().map(|b| b.t) {
+            Some(t) if bar.t < t => return false,
+            Some(t) if bar.t == t => {
+                *s.ext_bars.back_mut().unwrap() = bar;
+                s.ext_vwap = Vwap::from_bars(&s.ext_bars.iter().copied().collect::<Vec<_>>());
+            }
+            _ => {
+                s.ext_bars.push_back(bar);
+                if s.ext_bars.len() > MAX_BARS {
+                    s.ext_bars.pop_front();
+                }
+                s.ext_vwap.add(&bar);
+            }
+        }
+        true
     }
 
     /// A finished one minute bar. Runs every lane on it. Returns how many positions were opened.
     pub fn on_bar(&mut self, sym: &str, bar: Bar, now: i64) -> usize {
         self.roll_day(now);
+        let bs = self.cal.session_at(bar.t);
+        if matches!(bs, Session::Pre | Session::After) {
+            self.ingest(sym, bar); // keeps the pre-market high and low
+            if !self.ingest_ext(sym, bar, bs) || now - bar.t > 150_000 {
+                return 0;
+            }
+            return self.evaluate_ext(sym, now);
+        }
         if !self.ingest(sym, bar) {
             return 0;
         }
@@ -375,6 +441,15 @@ impl Core {
         self.seen_news.push_back(item.id.clone());
         if self.seen_news.len() > 600 {
             self.seen_news.pop_front();
+        }
+        if matches!(scored.class.as_str(), "earnings beat" | "earnings miss" | "guidance raise" | "guidance cut") {
+            let ts = if item.ts > 0 { item.ts } else { now };
+            for s in item.symbols.iter().filter(|s| ledger::MEGA_CAPS.contains(&s.as_str())) {
+                self.mega_earn.push((s.clone(), scored.score, ts));
+            }
+            if self.mega_earn.len() > 50 {
+                self.mega_earn.remove(0);
+            }
         }
         let watched: Vec<String> = item.symbols.iter().filter(|s| self.syms.contains_key(*s)).cloned().collect();
         let ts = if item.ts > 0 { item.ts } else { now };
@@ -460,6 +535,120 @@ impl Core {
             daily_sma5: ind::sma_last(&daily_closes, 5),
             daily_close: q.mid(),
         })
+    }
+
+    // ------------------------------------------------------------------ extended hours
+
+    fn build_xsnap(&self, sym: &str, now: i64, sess: Session) -> Option<XSnap> {
+        let s = self.syms.get(sym)?;
+        let q = s.quote.filter(|q| q.ok())?;
+        let bar = *s.ext_bars.back()?;
+        let post = sess == Session::After;
+        if s.ext_post != Some(post) {
+            return None;
+        }
+        let ref_close = if post { s.bars.back().map(|b| b.c).or(s.daily.last().map(|b| b.c))? } else { s.daily.last().map(|b| b.c)? };
+        if ref_close <= 0.0 {
+            return None;
+        }
+        let bars: Vec<Bar> = s.ext_bars.iter().copied().collect();
+        let n = bars.len();
+        let b5 = ind::aggregate(&bars, 5);
+        let atr = if b5.len() >= 4 { ind::atr(&b5, (b5.len() - 1).min(14)) } else { None };
+        let closes: Vec<f64> = bars.iter().map(|b| b.c).collect();
+        let rvol = if n >= 15 {
+            let all = bars.iter().map(|b| b.v).sum::<f64>() / n as f64;
+            let recent = bars[n - 5..].iter().map(|b| b.v).sum::<f64>() / 5.0;
+            if all > 0.0 { Some(recent / all) } else { None }
+        } else {
+            None
+        };
+        let fresh: Vec<&(String, f64, i64)> = self.mega_earn.iter().filter(|(_, _, t)| now - *t <= 60 * 60_000 && now >= *t).collect();
+        let earn_score = fresh.iter().map(|(_, sc, _)| *sc).sum::<f64>().clamp(-6.0, 6.0);
+        let earn_age_min = fresh.iter().map(|(_, _, t)| (now - *t) as f64 / 60_000.0).fold(f64::INFINITY, f64::min);
+        let sma200 = ind::sma_last(&s.daily.iter().map(|b| b.c).collect::<Vec<_>>(), 200);
+        Some(XSnap {
+            symbol: sym.to_string(),
+            post,
+            minute: calendar::to_et(now).minute,
+            price: q.ask,
+            spread_bps: q.spread_bps(),
+            bar,
+            bars_n: n,
+            vwap: s.ext_vwap.value(),
+            vwap_sd: s.ext_vwap.sd(),
+            rsi2: ind::rsi(&closes, 2),
+            atr,
+            ref_close,
+            move_pct: Some((q.mid() / ref_close - 1.0) * 100.0),
+            rvol,
+            high_prior: if n >= 2 { Some(bars[..n - 1].iter().map(|b| b.h).fold(f64::MIN, f64::max)) } else { None },
+            recent_low: Some(bars[n.saturating_sub(5)..].iter().map(|b| b.l).fold(f64::MAX, f64::min)),
+            above_sma200: sma200.map(|m| ref_close > m),
+            earn_score,
+            earn_age_min: if earn_age_min.is_finite() { earn_age_min } else { f64::MAX },
+            minutes_left: extended::minutes_left(&self.cal, now).unwrap_or(0),
+        })
+    }
+
+    /// New entries in pre-market or after hours: focus symbols only, fresh quote, tight spread, half size, limit fills only.
+    fn evaluate_ext(&mut self, sym: &str, now: i64) -> usize {
+        if self.killed || self.halted() {
+            return 0;
+        }
+        let e = self.settings.extended_hours.clone();
+        let Some(sess) = extended::trading_session(&self.cal, &e, now) else { return 0 };
+        let Some(left) = extended::minutes_left(&self.cal, now) else { return 0 };
+        if left <= self.settings.flatten_minutes_before_close + 1 || !self.settings.focus.is_focus(sym) {
+            return 0;
+        }
+        let Some(q) = self.syms.get(sym).and_then(|s| s.quote) else { return 0 };
+        if extended::entry_block(&q, now, &e).is_some() {
+            return 0;
+        }
+        let Some(x) = self.build_xsnap(sym, now, sess) else { return 0 };
+        let tag = if x.post { "post" } else { "pre" };
+        let mut opened = 0;
+        for l in LANES.iter() {
+            let key = (format!("{}@{tag}", l.id), sym.to_string());
+            if !self.settings.lane_on(l.id) || self.entered.contains(&key) || extended::skip_reason(l.id, x.post).is_some() {
+                continue;
+            }
+            if self.lane_open(l.id) >= self.settings.max_open_per_lane || self.positions.len() >= self.settings.max_open_total {
+                continue;
+            }
+            if let Some(sig) = extended::evaluate(l.id, &x, &e) {
+                if self.open_ext(&sig, &x, now) {
+                    self.entered.insert(key);
+                    opened += 1;
+                }
+            }
+        }
+        opened
+    }
+
+    fn open_ext(&mut self, sig: &Signal, x: &XSnap, now: i64) -> bool {
+        let e = self.settings.extended_hours.clone();
+        let Some(q) = self.syms.get(&sig.symbol).and_then(|s| s.quote) else { return false };
+        if extended::entry_block(&q, now, &e).is_some() {
+            return false;
+        }
+        self.cash.settle(now);
+        let eq = self.equity();
+        let mult = self.settings.focus.size_mult(&sig.symbol) * e.size_mult;
+        let bp = self.cash.buying_power().min(self.symbol_room(&sig.symbol, eq));
+        let want = ledger::size_shares(eq, bp, q.ask, sig.stop, self.settings.size_pct * mult, self.settings.risk_pct * mult);
+        let Some(fill) = extended::ext_buy_fill(&q, want, self.settings.slip.bps_for(&sig.symbol), now, &e) else { return false };
+        if !self.cash.debit(fill.price * fill.shares) {
+            return false;
+        }
+        let features = serde_json::json!({"session": if x.post { "after hours" } else { "premarket" }, "extended": true, "spreadBps": fnum(x.spread_bps), "minute": x.minute, "rvol": x.rvol.map(fnum), "movePct": x.move_pct.map(fnum), "earnScore": fnum(x.earn_score), "sizeMult": e.size_mult}).to_string();
+        let mut p = Position { id: 0, lane: sig.lane.clone(), symbol: sig.symbol.clone(), shares: fill.shares, entry_ms: now, entry_px: fill.price, stop: sig.stop, target: sig.target, trail: sig.trail, high_water: fill.price, time_stop_ms: sig.time_limit_min.map(|m| now + m * 60_000), swing: false, features, last_px: q.bid };
+        p.id = self.db_insert(&p, &sig.why);
+        self.notes.push(format!("{} bought {} {} at {:.2} in {} ({})", sig.lane, fill.shares, sig.symbol, fill.price, extended::label(if x.post { Session::After } else { Session::Pre }).to_lowercase(), sig.why));
+        self.positions.push(p);
+        self.persist_cash(now, true);
+        true
     }
 
     fn halted(&self) -> bool {
@@ -588,15 +777,32 @@ impl Core {
         let after = self.after_session(now);
         let flatten = self.settings.flatten_minutes_before_close;
         let slip = self.settings.slip;
+        let ext = self.settings.extended_hours.clone();
+        let sess_now = self.cal.session_at(now);
         // positions
         let mut i = self.positions.len();
         while i > 0 {
             i -= 1;
             let sym = self.positions[i].symbol.clone();
             let swing = self.positions[i].swing;
-            let forced = after && !swing;
+            // intraday positions opened in extended hours (or held into after hours) follow their own deadline
+            let ext_path = !swing && extended::extended_path(&self.cal, &ext, &self.positions[i]);
+            let dl = if ext_path {
+                let home = extended::home_of(&self.cal, self.positions[i].entry_ms);
+                Some(extended::deadline(&self.cal, &ext, home, self.positions[i].entry_ms, flatten))
+            } else {
+                None
+            };
+            let forced = if swing {
+                false
+            } else if let Some(d) = dl {
+                d.map(|(_, end)| now > end + 3 * 60_000).unwrap_or(true)
+            } else {
+                after
+            };
+            let late = dl.map(|d| d.map(|(t, _)| now >= t).unwrap_or(true));
             let Some(q) = self.sell_quote(&sym, now, forced) else { continue };
-            let mut reason = if self.killed { if q.ok() && !q.stale(now, &slip) { Some(ExitReason::Kill) } else { None } } else { self.positions[i].check_exit(&q, now, &self.cal, flatten, &slip) };
+            let mut reason = if self.killed { if q.ok() && !q.stale(now, &slip) { Some(ExitReason::Kill) } else { None } } else { self.positions[i].check_exit_with(&q, now, &self.cal, flatten, &slip, late) };
             if reason.is_none() && forced && q.ok() {
                 reason = Some(ExitReason::Flatten);
             }
@@ -615,7 +821,9 @@ impl Core {
             }
             let Some(r) = reason else { continue };
             let bps = slip.bps_for(&sym);
-            let Some(fill) = ledger::sell_fill(&q, self.positions[i].shares, bps, &slip, now) else { continue };
+            // in an extended session the exit is a limit order too: it waits for a fresh, marketable quote (a forced end of session close does not)
+            let fill = if !forced && ext.allows(sess_now) { extended::ext_sell_fill(&q, self.positions[i].shares, bps, now, &ext) } else { ledger::sell_fill(&q, self.positions[i].shares, bps, &slip, now) };
+            let Some(fill) = fill else { continue };
             let p = self.positions.remove(i);
             self.finish(p, fill, now, r);
         }
@@ -822,7 +1030,7 @@ impl Core {
             let rets: Vec<f64> = a.returns.iter().copied().collect();
             let ci = crate::stats::bootstrap_mean_ci(&rets, 400, 7);
             let verdict = if a.n == 0 { "No trades yet.".to_string() } else { crate::stats::holdout_verdict(&rets, 20, 400).1 };
-            lanes_v.push(LaneView { id: l.id.into(), name: l.name.into(), evidence: l.evidence.into(), enabled: self.settings.lane_on(l.id), swing: l.swing, trades: a.n, wins: a.wins, open: self.lane_open(l.id) as u32, pnl: a.pnl, pnl_today: a.today, avg_ret: if rets.is_empty() { None } else { Some(crate::stats::mean(&rets)) }, ci_low: ci.map(|c| c.1), ci_high: ci.map(|c| c.2), verdict });
+            lanes_v.push(LaneView { id: l.id.into(), name: l.name.into(), evidence: l.evidence.into(), enabled: self.settings.lane_on(l.id), swing: l.swing, trades: a.n, wins: a.wins, open: self.lane_open(l.id) as u32, pnl: a.pnl, pnl_today: a.today, avg_ret: if rets.is_empty() { None } else { Some(crate::stats::mean(&rets)) }, ci_low: ci.map(|c| c.1), ci_high: ci.map(|c| c.2), verdict, ext_note: if self.settings.extended_hours.enabled { extended::lane_note(l.id) } else { "Extended hours trading is off.".into() } });
         }
         let positions: Vec<PosView> = self.positions.iter().map(|p| PosView { id: p.id, lane: p.lane.clone(), symbol: p.symbol.clone(), shares: p.shares, entry_px: p.entry_px, last_px: p.last_px, stop: p.stop, target: p.target, pnl: p.unrealized(), entry_ms: p.entry_ms, swing: p.swing, bars: self.syms.get(&p.symbol).map(|s| { let skip = s.bars.len().saturating_sub(VIEW_BARS); s.bars.iter().skip(skip).map(|b| [b.t as f64, fnum(b.o), fnum(b.h), fnum(b.l), fnum(b.c)]).collect() }).unwrap_or_default() }).collect();
         let mut watch = vec![];
@@ -864,6 +1072,7 @@ impl Core {
             Session::After => "after hours",
             Session::Closed => "closed",
         };
+        let ext_active = extended::active_now(&self.cal, &self.settings.extended_hours, now);
         StocksView {
             ts: now,
             enabled: self.settings.enabled,
@@ -876,6 +1085,9 @@ impl Core {
             connected: ctx.connected,
             status: ctx.status.clone(),
             session: session.into(),
+            extended_active: ext_active,
+            extended_on: self.settings.extended_hours.pre_on() || self.settings.extended_hours.post_on(),
+            extended_minutes_left: if ext_active { extended::minutes_left(&self.cal, now) } else { None },
             minutes_to_close: self.cal.minutes_to_close(now),
             next_open_ms: self.cal.next_open_ms(now),
             symbols: self.syms.len(),
@@ -1252,7 +1464,7 @@ mod tests {
         let v = c.view(t(9, 51), &ViewCtx { reviewed: 4, crypto_enabled: true, ..Default::default() });
         assert_eq!(v.money, "paper");
         assert_eq!(v.real_locked, "Locked until 100 stock paper trades are reviewed (4 so far).");
-        assert_eq!(v.lanes.len(), 9);
+        assert_eq!(v.lanes.len(), 11);
         assert_eq!(v.watch.len(), 1);
         let w = &v.watch[0];
         assert!(w.vwap.is_some() && w.rvol.unwrap() > 1.5 && w.in_play && w.ema9.is_none() || w.ema9.is_some());
@@ -1317,5 +1529,147 @@ mod tests {
         c.on_quote("AAPL", q(100.0, 100.02, next), next);
         assert!(c.syms["AAPL"].bars.is_empty() && c.entered.is_empty());
         assert_eq!(c.syms["AAPL"].daily.len(), 30);
+    }
+
+    // ------------------------------------------------------------------ extended hours
+
+    /// QQQ after the close: 20 flat quiet minutes, then a burst to new highs on heavy volume. Returns how many positions opened.
+    fn feed_after_hours(c: &mut Core, spread: f64, quote_age_ms: i64) -> usize {
+        let mut opened = 0;
+        for k in 0..30u16 {
+            let m = 16 * 60 + k;
+            let (px, v) = if k < 20 { (100.0 + 0.01 * (k % 3) as f64, 100.0) } else { (100.0 + 0.10 * (k - 19) as f64, 800.0) };
+            let bar = Bar { t: utc_ms_for(DAY, m), o: px - 0.01, h: px + 0.02, l: px - 0.03, c: px, v };
+            let now = bar.t + 61_000;
+            c.on_quote("QQQ", Quote { bid: px, ask: px + spread, bid_size: 400.0, ask_size: 400.0, ts: now - quote_age_ms }, now);
+            opened += c.on_bar("QQQ", bar, now);
+        }
+        opened
+    }
+
+    #[test]
+    fn an_after_hours_entry_is_half_size_limit_filled_has_no_twins_and_flattens_at_1955() {
+        let mut c = core_for(None, &["QQQ"], FocusMode::Focus);
+        let n = feed_after_hours(&mut c, 0.02, 0);
+        assert!(n >= 1, "opened {n}");
+        // take the lane's own exits out of the way, to test the session deadline alone
+        c.positions[0].time_stop_ms = None;
+        c.positions[0].trail = None;
+        c.positions[0].target = None;
+        let p = c.positions[0].clone();
+        assert_eq!(p.lane, "rvol-momentum");
+        assert_eq!(c.cal.session_at(p.entry_ms), Session::After);
+        assert!(c.twins.is_empty(), "no exit twins for extended entries");
+        assert!(p.features.contains("after hours") && p.shares >= 1.0);
+        // half size: a regular entry of this price and stop would hold more shares
+        let eq = c.equity();
+        let full = ledger::size_shares(eq, 10_000.0, p.entry_px, p.stop, c.settings.size_pct, c.settings.risk_pct);
+        assert!(p.shares <= (full * 0.5).ceil() + 1e-9, "{} vs full {}", p.shares, full);
+        // still open at 18:00 on a fresh quote that stays near the entry
+        let last = p.last_px.max(p.entry_px);
+        let at = |h, m| t(h, m);
+        c.on_quote("QQQ", Quote { bid: last, ask: last + 0.02, bid_size: 400.0, ask_size: 400.0, ts: at(18, 0) }, at(18, 0));
+        c.tick(at(18, 0));
+        assert_eq!(c.open_intraday(), 1);
+        // 19:55: flattened by a limit exit
+        c.on_quote("QQQ", Quote { bid: last, ask: last + 0.02, bid_size: 400.0, ask_size: 400.0, ts: at(19, 55) }, at(19, 55));
+        c.tick(at(19, 55));
+        assert_eq!(c.open_intraday(), 0);
+        assert_eq!(c.recent.front().unwrap().reason, "flatten before close");
+        assert!(c.recent.front().unwrap().exit_ms == at(19, 55));
+    }
+
+    #[test]
+    fn an_after_hours_exit_waits_for_a_fresh_marketable_quote_but_the_session_end_closes_it() {
+        let mut c = core_for(None, &["QQQ"], FocusMode::Focus);
+        feed_after_hours(&mut c, 0.02, 0);
+        assert_eq!(c.open_intraday(), 1);
+        c.positions[0].time_stop_ms = None;
+        c.positions[0].trail = None;
+        c.positions[0].target = None;
+        c.positions[0].stop = 50.0;
+        // 19:56 with only a 40 second old quote: the exit waits
+        let late = t(19, 56);
+        c.on_quote("QQQ", Quote { bid: 100.9, ask: 100.92, bid_size: 400.0, ask_size: 400.0, ts: late - 40_000 }, late);
+        c.tick(late);
+        assert_eq!(c.open_intraday(), 1, "no fill on a stale quote");
+        // 20:04: the session is over, nothing is carried overnight
+        let over = t(20, 4);
+        c.tick(over);
+        assert_eq!(c.open_intraday(), 0);
+        assert_eq!(c.recent.front().unwrap().reason, "flatten before close");
+    }
+
+    #[test]
+    fn no_extended_entry_on_a_wide_spread_a_stale_quote_or_when_it_is_switched_off() {
+        let mut wide = core_for(None, &["QQQ"], FocusMode::Focus);
+        assert_eq!(feed_after_hours(&mut wide, 0.10, 0), 0, "10 bps spread is past 0.05%");
+        let mut stale = core_for(None, &["QQQ"], FocusMode::Focus);
+        assert_eq!(feed_after_hours(&mut stale, 0.02, 45_000), 0, "a 45 second old quote is no quote");
+        let mut off = core_for(None, &["QQQ"], FocusMode::Focus);
+        off.set_settings(Settings { extended_hours: extended::ExtendedHours { enabled: false, ..Default::default() }, ..off.settings.clone() });
+        assert_eq!(feed_after_hours(&mut off, 0.02, 0), 0);
+        assert!(off.syms["QQQ"].ext_bars.is_empty(), "nothing is kept when it is off");
+        let mut no_post = core_for(None, &["QQQ"], FocusMode::Focus);
+        no_post.set_settings(Settings { extended_hours: extended::ExtendedHours { post: false, ..Default::default() }, ..no_post.settings.clone() });
+        assert_eq!(feed_after_hours(&mut no_post, 0.02, 0), 0);
+        let mut ok = core_for(None, &["QQQ"], FocusMode::Focus);
+        assert!(feed_after_hours(&mut ok, 0.02, 0) >= 1);
+    }
+
+    #[test]
+    fn extended_entries_are_for_the_focus_symbols_only() {
+        let mut c = core_for(None, &["QQQ", "AAPL"], FocusMode::FocusPlus);
+        let mut opened = 0;
+        for k in 0..30u16 {
+            let (px, v) = if k < 20 { (100.0 + 0.01 * (k % 3) as f64, 100.0) } else { (100.0 + 0.10 * (k - 19) as f64, 800.0) };
+            let bar = Bar { t: utc_ms_for(DAY, 16 * 60 + k), o: px - 0.01, h: px + 0.02, l: px - 0.03, c: px, v };
+            let now = bar.t + 61_000;
+            c.on_quote("AAPL", Quote { bid: px, ask: px + 0.02, bid_size: 400.0, ask_size: 400.0, ts: now }, now);
+            opened += c.on_bar("AAPL", bar, now);
+        }
+        assert_eq!(opened, 0, "AAPL is not a focus symbol");
+    }
+
+    #[test]
+    fn regular_positions_flatten_before_the_close_unless_held_into_after_hours() {
+        for hold in [false, true] {
+            let mut c = core_with(None);
+            let mut s = c.settings.clone();
+            s.extended_hours.hold_into_after_hours = hold;
+            c.set_settings(s);
+            feed(&mut c, 570, 590);
+            assert!(c.open_intraday() > 0);
+            let quote = |c: &mut Core, now: i64| c.on_quote("AAPL", Quote { bid: 100.65, ask: 100.67, bid_size: 5000.0, ask_size: 5000.0, ts: now }, now);
+            quote(&mut c, t(15, 55));
+            c.tick(t(15, 55));
+            if hold {
+                assert!(c.open_intraday() > 0, "held into after hours");
+                quote(&mut c, t(16, 10));
+                c.tick(t(16, 10));
+                assert!(c.open_intraday() > 0, "still held at 16:10");
+                quote(&mut c, t(19, 55));
+                c.tick(t(19, 55));
+            }
+            assert_eq!(c.open_intraday(), 0, "hold={hold}");
+        }
+    }
+
+    #[test]
+    fn mega_cap_earnings_headlines_feed_the_after_hours_score_and_expire() {
+        let mut c = core_for(None, &["QQQ"], FocusMode::Focus);
+        let now = t(16, 10);
+        let item = NewsItem { id: "e1".into(), ts: now - 5 * 60_000, source: "x".into(), headline: "Apple beats estimates and raises guidance".into(), summary: String::new(), url: String::new(), symbols: vec!["AAPL".into()] };
+        let sc = news::score_text(&item.headline, &item.summary);
+        c.on_news(&item, sc, now);
+        assert_eq!(c.mega_earn.len(), 1);
+        c.on_bar("QQQ", Bar { t: utc_ms_for(DAY, 16 * 60 + 8), o: 100.0, h: 100.1, l: 99.9, c: 100.0, v: 100.0 }, now);
+        c.on_quote("QQQ", q(100.0, 100.02, now), now);
+        let x = c.build_xsnap("QQQ", now, Session::After).unwrap();
+        assert!(x.earn_score >= 2.0 && x.earn_age_min >= 5.0 && x.earn_age_min < 6.0);
+        let later = x.minute as i64;
+        assert!(later > 0);
+        let x2 = c.build_xsnap("QQQ", now + 2 * 3_600_000, Session::After).unwrap();
+        assert_eq!(x2.earn_score, 0.0, "older than an hour");
     }
 }

@@ -133,13 +133,13 @@ export function stepSize(l: Layout, id: string, axis: "w" | "h", dir: -1 | 1, de
 
 export const sizeText = (e: Entry): string => `${widthOf(e)} of ${COLS} columns, ${e.h ? `${e.h} rows` : "automatic height"}`;
 
-export interface ArrangeCtx { stocksOn: boolean; stocksClosed: boolean; takeOver: boolean }
-export interface Shown extends Entry { dim: boolean }
+export interface ArrangeCtx { stocksOn: boolean; stocksClosed: boolean; takeOver: boolean; /** Pre-market or after hours with extended hours on: stock widgets stay bright, slightly muted. */ stocksExtended?: boolean }
+export interface Shown extends Entry { dim: boolean; /** An extended hours session: bright but slightly muted, with a badge. */ muted?: boolean }
 
 /** What to draw, worked out at render time from the saved layout. The saved layout is never changed by this.
  *  Stocks off: stock widgets are left out (and returned so the picker can offer them).
  *  Stocks closed and takeover on: stock widgets move after the others, keeping their saved order; open again: the saved order.
- *  Stocks closed: stock widgets are dimmed either way. `editing` shows the true saved order. */
+ *  Stocks closed: stock widgets are dimmed either way. `stocksClosed` means fully closed: an extended hours session that is being traded is not closed. `editing` shows the true saved order. */
 export function arrange(l: Layout, ctx: ArrangeCtx, editing = false, defs: WidgetDef[] = WIDGETS): { shown: Shown[]; offered: Entry[] } {
   const market = new Map(defs.map((d) => [d.id, d.market]));
   const isStock = (e: Entry) => market.get(e.id) === "stocks";
@@ -147,7 +147,7 @@ export function arrange(l: Layout, ctx: ArrangeCtx, editing = false, defs: Widge
   const offered = ctx.stocksOn ? [] : l.items.filter(isStock);
   const list = ctx.stocksOn ? vis : vis.filter((e) => !isStock(e));
   const moved = !editing && ctx.stocksOn && ctx.stocksClosed && ctx.takeOver ? [...list.filter((e) => !isStock(e)), ...list.filter(isStock)] : list;
-  return { shown: moved.map((e) => ({ ...e, dim: ctx.stocksOn && ctx.stocksClosed && isStock(e) })), offered };
+  return { shown: moved.map((e) => ({ ...e, dim: ctx.stocksOn && ctx.stocksClosed && isStock(e), muted: ctx.stocksOn && !ctx.stocksClosed && ctx.stocksExtended === true && isStock(e) })), offered };
 }
 
 

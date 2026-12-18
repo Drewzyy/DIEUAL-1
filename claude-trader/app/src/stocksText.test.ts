@@ -67,3 +67,11 @@ test("no text on the stocks screens uses an em dash", () => {
   const all = [SEC_NOTE, MONEY_NOTE, ...SETUP_STEPS.flatMap((s) => [s.title, s.body]), moneyChoices(null).real.why, stocksStatusLine(v({ halted: true })), sessionText(v())];
   for (const t of all) assert.ok(!/—|–/.test(t), t);
 });
+
+test("session text names the extended hours sessions", () => {
+  const v = (o: object) => ({ session: "after hours", minutesToClose: null, ...o }) as never;
+  assert.equal(sessionText(v({ extendedActive: true })), "After hours, extended hours trading");
+  assert.equal(sessionText(v({ session: "premarket", extendedActive: true })), "Pre-market, extended hours trading");
+  assert.equal(sessionText(v({ extendedActive: false })), "After the close");
+  assert.equal(sessionText(v({ session: "premarket" })), "Before the open");
+});

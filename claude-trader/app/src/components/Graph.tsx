@@ -109,7 +109,7 @@ export default function Graph({ engine, config, openSettings }: { engine: Engine
   // the stock side: nodes worked out from the stocks state, lit by real changes between two states
   const sv: StocksView | null = engine.stocks;
   const clock = stockClock(sv, Date.now());
-  const stockStates = useMemo(() => stockNodeStates(sv, clock.open, clock.label), [sv, clock.open, clock.label]);
+  const stockStates = useMemo(() => stockNodeStates(sv, clock.active, clock.label), [sv, clock.active, clock.label]);
   const prevStocks = useRef<StocksView | null>(null);
   const [stockLit, setStockLit] = useState<{ key: number; ids: StockNodeId[] }>({ key: 0, ids: [] });
   useEffect(() => {
@@ -121,7 +121,7 @@ export default function Graph({ engine, config, openSettings }: { engine: Engine
     return () => clearTimeout(t);
   }, [sv, visible]);
   const stockDef = selected ? STOCK_NODES.find((n) => n.id === selected) : undefined;
-  const hubDim = !sv?.enabled || !clock.open;
+  const hubDim = !sv?.enabled || !clock.active;
 
   return (
     <div className="graph-wrap" ref={wrap} style={{ height: H * scale }}>

@@ -21,6 +21,8 @@ pub struct LaneView {
     pub ci_low: Option<f64>,
     pub ci_high: Option<f64>,
     pub verdict: String,
+    /// Whether and when the lane runs in extended hours, in plain words.
+    pub ext_note: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -116,6 +118,12 @@ pub struct StocksView {
     pub connected: bool,
     pub status: String,
     pub session: String,
+    /// The current session is a pre-market or after hours session that is being traded (extended hours on for it).
+    pub extended_active: bool,
+    /// Extended hours trading is switched on for at least one session.
+    pub extended_on: bool,
+    /// Minutes until the current extended session ends (pre-market ends at the open).
+    pub extended_minutes_left: Option<i64>,
     pub minutes_to_close: Option<i64>,
     pub next_open_ms: Option<i64>,
     pub symbols: usize,

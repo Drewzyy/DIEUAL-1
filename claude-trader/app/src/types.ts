@@ -1212,7 +1212,7 @@ export interface TwinTable {
 }
 
 /** Mirrors engine/src/stocks/view.rs: the stock venue (paper only). */
-export interface StockLane { id: string; name: string; evidence: string; enabled: boolean; swing: boolean; trades: number; wins: number; open: number; pnl: number; pnlToday: number; avgRet: number | null; ciLow: number | null; ciHigh: number | null; verdict: string }
+export interface StockLane { id: string; name: string; evidence: string; enabled: boolean; swing: boolean; trades: number; wins: number; open: number; pnl: number; pnlToday: number; avgRet: number | null; ciLow: number | null; ciHigh: number | null; verdict: string; /** Whether the lane runs in extended hours. */ extNote?: string }
 export interface StockPosition { id: number; lane: string; symbol: string; shares: number; entryPx: number; lastPx: number; stop: number; target: number | null; pnl: number; entryMs: number; swing: boolean; /** Last one minute bars: [start ms, open, high, low, close]. */ bars?: number[][] }
 export interface StockWatch { symbol: string; price: number; spreadBps: number; rvol: number | null; gapPct: number | null; vwap: number | null; vwapDistPct: number | null; rsi2: number | null; ema9: number | null; ema20: number | null; atrPct: number | null; or5High: number | null; or5Low: number | null; dayHigh: number | null; inPlay: boolean; stale: boolean; gapper: boolean }
 export interface StockNews { id: string; ts: number; source: string; headline: string; url: string; symbols: string[]; score: number; class: string; flags: string[]; ret5: number | null; ret15: number | null; ret60: number | null }
@@ -1220,7 +1220,7 @@ export interface StockTwin { lane: string; exit: string; trades: number; avgRet:
 export interface StockClosed { lane: string; symbol: string; shares: number; entryMs: number; exitMs: number; entryPx: number; exitPx: number; fees: number; pnl: number; ret: number; reason: string }
 export interface StocksView {
   ts: number; enabled: boolean; cryptoEnabled: boolean; money: string; realLocked: string; keysSaved: boolean; emailSaved: boolean; finnhubSaved: boolean;
-  connected: boolean; status: string; session: string; minutesToClose: number | null; nextOpenMs: number | null; symbols: number; cap: number;
+  connected: boolean; status: string; session: string; /** The current pre-market or after hours session is being traded. */ extendedActive?: boolean; /** Extended hours trading is on for at least one session. */ extendedOn?: boolean; extendedMinutesLeft?: number | null; minutesToClose: number | null; nextOpenMs: number | null; symbols: number; cap: number;
   cash: number; unsettled: number; equity: number; startCash: number; unrealized: number; pnlToday: number; pnlTotal: number;
   tradesToday: number; tradesTotal: number; openCount: number; paperUnlimited: boolean; account: string; halted: boolean; killed: boolean; reviewed: number; reviewTarget: number;
   lanes: StockLane[]; positions: StockPosition[]; watch: StockWatch[]; news: StockNews[]; twins: StockTwin[]; recent: StockClosed[];

@@ -125,11 +125,11 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
   const clock = useMemo(() => stockClock(engine.stocks, now), [engine.stocks, now]);
   const stocksOn = engine.stocks?.enabled === true;
   // what is drawn is worked out here from the saved layout: the saved layout itself is never rearranged by the market clock
-  const { shown, offered } = useMemo(() => arrange(layout, { stocksOn, stocksClosed: !clock.open, takeOver }, editing), [layout, stocksOn, clock.open, takeOver, editing]);
+  const { shown, offered } = useMemo(() => arrange(layout, { stocksOn, stocksClosed: !clock.active, takeOver, stocksExtended: clock.extended }, editing), [layout, stocksOn, clock.active, clock.extended, takeOver, editing]);
   const offeredIds = new Set(offered.map((e) => e.id));
   const hidden = hiddenItems(layout).filter((e) => !offeredIds.has(e.id));
   const isDefault = sameLayout(layout, defaultLayout());
-  const rearranged = !editing && stocksOn && !clock.open && takeOver && shown.map((e) => e.id).join() !== layout.items.filter((e) => !e.hidden).map((e) => e.id).join();
+  const rearranged = !editing && stocksOn && !clock.active && takeOver && shown.map((e) => e.id).join() !== layout.items.filter((e) => !e.hidden).map((e) => e.id).join();
 
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
@@ -234,11 +234,12 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
           return (
             <div
               key={e.id}
-              className={`wcell ${e.span}${e.dim ? " dim" : ""}${drag === e.id ? " dragging" : ""}${over === e.id && drag && drag !== e.id ? " drop" : ""}`}
+              className={`wcell ${e.span}${e.dim ? " dim" : ""}${e.muted ? " ext" : ""}${drag === e.id ? " dragging" : ""}${over === e.id && drag && drag !== e.id ? " drop" : ""}`}
               style={{ "--w": w } as React.CSSProperties}
               data-widget={e.id}
               data-market={mk}
               data-dim={e.dim ? "true" : undefined}
+              data-extended={e.muted ? "true" : undefined}
               onDragOver={editing ? (ev) => { if (drag) { ev.preventDefault(); setOver(e.id); } } : undefined}
               onDrop={editing ? (ev) => {
                 ev.preventDefault();
@@ -251,6 +252,7 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
                 <div className="wstrip">
                   <span className={`mtag ${mk}`}>{MARKET_NAME[mk]}</span>
                   {e.dim && <span className="mclosed" role="status">{clock.label}</span>}
+                  {e.muted && <span className="mext" role="status">Extended hours, {clock.sessionLabel.toLowerCase()}</span>}
                 </div>
               )}
               {editing && (

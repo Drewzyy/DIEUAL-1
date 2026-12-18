@@ -73,6 +73,7 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     chk(s.fees.sec_per_million >= 0.0 && s.fees.sec_per_million < 100.0 && s.fees.taf_per_share >= 0.0 && s.fees.taf_per_share < 0.01 && s.fees.taf_cap >= 0.0, "The fee numbers are out of range.")?;
     chk(s.slip.core_etf_bps >= 0.0 && s.slip.other_bps < 200.0 && s.slip.participation > 0.0 && s.slip.participation <= 1.0 && s.slip.stale_secs >= 5, "The fill realism numbers are out of range.")?;
     chk((1.0..=600.0).contains(&s.time_travel.speed), "Time Travel speed must be between 1 and 600 times real time.")?;
+    super::extended::validate(&s.extended_hours)?;
     chk((1..=15).contains(&s.memory.retention_years), "Pattern memory keeps between 1 and 15 years of history.")?;
     chk((10..=200).contains(&s.memory.k), "The number of similar days must be between 10 and 200.")?;
     Ok(())
@@ -429,7 +430,7 @@ impl StocksEngine {
         let today = calendar::to_et(now).date;
         let end = calendar::civil_from_days(calendar::days_from_civil(today.0, today.1, today.2) + 30);
         match client.calendar(today, end).await {
-            Ok(cal) => self.core.lock().unwrap().cal = cal,
+            Ok(cal) => self.core.lock().unwrap().set_calendar(cal),
             Err(e) => self.log(format!("calendar not read, using the built in rules ({e})")),
         }
         let (rules, focus) = {
@@ -663,7 +664,14 @@ impl StocksEngine {
             let c = client.clone();
             v.push(tokio::spawn(async move {
                 loop {
-                    let syms = me.core.lock().unwrap().symbols();
+                    let mut syms = me.core.lock().unwrap().symbols();
+                    {
+                        // after the close and before the open the earnings lane also needs headlines about the mega cap companies
+                        let core = me.core.lock().unwrap();
+                        if super::extended::active_now(&core.cal, &core.settings.extended_hours, now_ms()) {
+                            syms.extend(super::ledger::MEGA_CAPS.iter().map(|s| s.to_string()));
+                        }
+                    }
                     match c.news(&syms, 40).await {
                         Ok(items) => me.feed_news(items.into_iter().map(|i| { let sc = news::score_text(&i.headline, &i.summary); (i, sc) }).collect(), 90),
                         Err(e) => me.log(format!("news not read ({e})")),

@@ -2,6 +2,7 @@
 //! The stock market data comes from the broker's free data feed; every fill is simulated locally by `ledger`.
 
 pub mod calendar;
+pub mod extended;
 pub mod indicators;
 pub mod ledger;
 pub mod lanes;

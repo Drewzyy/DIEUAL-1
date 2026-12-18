@@ -1,5 +1,6 @@
 //! Stock settings, saved in the database (kv) as one JSON value. Missing fields fall back to the defaults, so an older save still loads.
 
+use super::extended::ExtendedHours;
 use super::ledger::{AccountKind, FeeModel, SlipModel};
 use super::lanes::{Params, LANES};
 use super::scanner::Rules;
@@ -51,6 +52,8 @@ pub struct Settings {
     pub memory: PatternSettings,
     /// Time Travel: replay past days after hours.
     pub time_travel: TimeTravelSettings,
+    /// Extended hours paper trading (pre-market and after hours) for the focus symbols.
+    pub extended_hours: ExtendedHours,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -115,6 +118,7 @@ impl Default for Settings {
             twins: true,
             memory: PatternSettings::default(),
             time_travel: TimeTravelSettings::default(),
+            extended_hours: ExtendedHours::default(),
         }
     }
 }

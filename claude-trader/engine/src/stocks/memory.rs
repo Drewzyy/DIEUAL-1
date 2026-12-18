@@ -506,7 +506,7 @@ impl Memory {
             "verdict": verdict,
             "loader": self.progress.lock().unwrap().clone(),
             "eventNote": super::econ::caveat(),
-            "settings": {"memory": s.memory, "timeTravel": s.time_travel},
+            "settings": {"memory": s.memory, "timeTravel": s.time_travel, "extendedHours": s.extended_hours},
             "tt": self.tt_state(),
             "live": self.live.lock().unwrap().values().cloned().collect::<Vec<_>>(),
         });

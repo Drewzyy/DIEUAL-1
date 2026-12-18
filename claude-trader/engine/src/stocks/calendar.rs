@@ -12,6 +12,11 @@ pub const EARLY_CLOSE_MIN: u16 = 13 * 60;
 pub const PRE_OPEN_MIN: u16 = 4 * 60;
 pub const AFTER_CLOSE_MIN: u16 = 20 * 60;
 
+/// When after-hours trading ends on a day that closes at `close`: 20:00 on a normal day, four hours after an early close (13:00 to 17:00).
+pub fn after_end_min(close: u16) -> u16 {
+    if close < CLOSE_MIN { close + 240 } else { AFTER_CLOSE_MIN }
+}
+
 pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y as i64 - 1 } else { y as i64 };
     let era = y.div_euclid(400);
@@ -190,6 +195,9 @@ pub enum Session {
 pub struct Calendar {
     days: BTreeMap<Date, (u16, u16)>,
     range: Option<(Date, Date)>,
+    /// Extended hours trading is on for pre-market and after hours. They widen the data connection window, which also keeps Time Travel waiting.
+    ext_pre: bool,
+    ext_post: bool,
 }
 
 fn hm(s: &str) -> Option<u16> {
@@ -216,7 +224,7 @@ impl Calendar {
         if days.is_empty() {
             return Err("the calendar answer had no days".into());
         }
-        Ok(Calendar { days, range: Some((start, end)) })
+        Ok(Calendar { days, range: Some((start, end)), ext_pre: false, ext_post: false })
     }
 
     pub fn hours(&self, date: Date) -> Option<(u16, u16)> {
@@ -237,7 +245,7 @@ impl Calendar {
                     Session::Regular
                 } else if et.minute >= PRE_OPEN_MIN && et.minute < o {
                     Session::Pre
-                } else if et.minute >= c && et.minute < AFTER_CLOSE_MIN {
+                } else if et.minute >= c && et.minute < after_end_min(c) {
                     Session::After
                 } else {
                     Session::Closed
@@ -284,12 +292,34 @@ impl Calendar {
         None
     }
 
-    /// Is it worth keeping the data connection open? From 30 minutes before the open to 10 minutes after the close.
+    /// Tell the calendar which extended sessions are being traded. Changes the connection window only.
+    pub fn set_extended(&mut self, pre: bool, post: bool) {
+        self.ext_pre = pre;
+        self.ext_post = post;
+    }
+
+    pub fn extended(&self) -> (bool, bool) {
+        (self.ext_pre, self.ext_post)
+    }
+
+    /// UTC ms of the end of today's after-hours session (20:00, or 17:00 after an early close).
+    pub fn after_end_ms(&self, utc_ms: i64) -> Option<i64> {
+        let et = to_et(utc_ms);
+        self.hours(et.date).map(|(_, c)| utc_ms_for(et.date, after_end_min(c)))
+    }
+
+    /// Is it worth keeping the data connection open? Regular hours: from 30 minutes before the open to 10 minutes after the close.
+    /// With extended hours on, pre-market starts the window at 4:00 (a few minutes early) and after hours extends it to the end of the
+    /// session. Overnight and weekends stay closed, so the laptop rests.
     pub fn wants_connection(&self, utc_ms: i64) -> bool {
         let et = to_et(utc_ms);
         match self.hours(et.date) {
             None => false,
-            Some((o, c)) => et.minute + 30 >= o && et.minute <= c + 10,
+            Some((o, c)) => {
+                let start = if self.ext_pre { PRE_OPEN_MIN.saturating_sub(5) } else { o.saturating_sub(30) };
+                let end = if self.ext_post { after_end_min(c) } else { c + 10 };
+                et.minute >= start && if self.ext_post { et.minute < end } else { et.minute <= end }
+            }
         }
     }
 }

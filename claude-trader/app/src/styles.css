@@ -140,6 +140,8 @@ h1, h2, h3, p { margin: 0; }
 .wcell[data-market="stocks"] .wbody > .card { border-top: 3px solid var(--mk-stocks); }
 .wcell.dim .wbody { opacity: .45; filter: saturate(.55); transition: opacity .2s; }
 .wcell.dim:hover .wbody, .wcell.dim:focus-within .wbody { opacity: .85; }
+.mext { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--line-idle); border-radius: 999px; padding: 0 8px; }
+.wcell.ext .wbody { opacity: .88; filter: saturate(.85); }
 .wsize { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .wval { font-size: 12px; color: var(--muted); min-width: 38px; text-align: center; }
 .wresize { position: absolute; right: 4px; bottom: 4px; width: 22px; height: 22px; display: grid; place-items: center; cursor: nwse-resize; color: var(--muted); background: var(--card); border: 1px solid var(--line-idle); border-radius: 6px; touch-action: none; z-index: 2; }

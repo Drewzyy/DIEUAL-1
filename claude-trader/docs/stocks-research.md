@@ -275,3 +275,18 @@ The **vote** is boost (size times 1.25), neutral, reduce (times 0.5) or skip, fr
 **Honest caveats.** Pattern matching on price history often finds noise; with 17 numbers and a few thousand days, similar looking days are frequently just coincidence. The check exists because the likely answer is "no edge". Replay results are optimistic where the fill model is: bars are one minute and the quote spread is synthetic, so replay P/L is for comparing lanes and kinds of day, not a forecast. The first third of the history is only ever memory. The event table, the free plan's access to older all exchange bars, the endpoint paging for years of one minute data and the feed's volume mismatch between history (all exchanges) and the live stream (one exchange, handled by using the live relative volume the lanes already measure) are all unverified until a real run.
 
 **Cost.** Disk: about 5 KB of compressed bars and about 2.5 KB of scenarios per symbol and day, so about 40 MB for ten years of SPY and QQQ and up to 150 MB with poorly compressing data. Memory: 52 bytes per scenario, about 190,000 scenarios per symbol for ten years, so about 10 MB per symbol; capped at 600,000 scenarios per symbol (about 31 MB). Network: about 130 requests per symbol for ten years of minute bars, spaced under the 150 per minute client limit. These are estimates from fake data, not measured on real bars.
+
+
+---
+
+## Extended hours (pre-market and after hours), paper only
+
+Added 2026-12-18. Nothing here was fetched from a primary source in this session; every item is tagged as in the sections above.
+
+- Sessions [U for exact venue hours, general knowledge]: pre-market 4:00 to 9:30 am New York, after hours 4:00 to 8:00 pm, and on early close days (1:00 pm close) after hours runs 1:00 to 5:00 pm. 1:00 to 5:00 pm Pacific on a normal day is 4:00 to 8:00 pm New York.
+- Order rules [S, from memory of Alpaca's docs, recheck before any real order is ever built]: extended hours orders must be limit orders with the extended hours flag and a day time in force. The paper executor copies this: limit only, filled only when marketable against a fresh quote.
+- Data [U]: the free IEX feed trades only part of the extended day (roughly 8:00 am to 9:30 am and 4:00 pm to 5:00 pm New York as far as I remember), so quotes after 5:00 pm are often missing or stale. A quote older than 30 seconds means no trade. The app keeps the data connection open from 3:55 am to 8:00 pm on trading days only.
+- Costs: the paper model uses 2.5 times the regular slippage, half the participation of the quoted size, a limit buffer of 8 basis points and a spread cap of 0.05 percent (5 basis points). These numbers are guesses, not measured.
+- Lanes that run: VWAP reversion and relative volume momentum (on extended session bars, VWAP anchored at the session start), after hours earnings drift, pre-market gap continuation. Evidence for the two new ones is weak and unverified: post earnings drift (Bernard and Thomas 1989, from memory [U]) is about single stocks over days; overnight return research (Lou, Polk, Skouras 2019, from memory [U]) does not test a pre-market rule. Opening range, gap and go, VWAP pullback, the last half hour lane, news momentum and the daily swing lane skip with a written reason.
+- Risk rules: regular session day positions still flatten before 4:00 pm (setting: hold into after hours, default off). After hours positions flatten by 7:55 pm (4:55 pm after an early close). Pre-market positions flatten by 9:25 am, or become regular positions if the setting allows. Nothing is held overnight except the daily RSI(2) swing lane.
+- Time Travel runs only while the market is fully closed (8:00 pm to 4:00 am New York, weekends, holidays) when extended hours trading is on.

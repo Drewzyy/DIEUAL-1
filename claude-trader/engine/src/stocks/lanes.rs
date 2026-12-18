@@ -13,7 +13,7 @@ pub struct LaneInfo {
     pub swing: bool,
 }
 
-pub const LANES: [LaneInfo; 9] = [
+pub const LANES: [LaneInfo; 11] = [
     LaneInfo { id: "orb5", name: "Opening range breakout, 5 minutes", evidence: "Published research (Zarattini, Barbon, Aziz) reports gains on high relative volume stocks, but an independent test found the gain disappears after costs. Evidence: mixed.", swing: false },
     LaneInfo { id: "orb15", name: "Opening range breakout, 15 minutes", evidence: "Same idea with a longer range. The research found the 5 minute range worked best. Evidence: weak.", swing: false },
     LaneInfo { id: "vwap-pullback", name: "VWAP trend pullback", evidence: "Trader practice, not peer reviewed research. Evidence: weak.", swing: false },
@@ -23,6 +23,8 @@ pub const LANES: [LaneInfo; 9] = [
     LaneInfo { id: "spy-last-half", name: "Last half hour (SPY, QQQ)", evidence: "Peer reviewed (Gao, Han, Li, Zhou 2018) on 1993 to 2013 data, small effect, not checked since. Evidence: moderate in the past, unknown now. The paper tested SPY; QQQ is the same idea on the other big index fund and has no paper of its own.", swing: false },
     LaneInfo { id: "news-momentum", name: "News momentum", evidence: "Most of the move happens in seconds, before a free feed and a retail order arrive. Evidence: weak. Paper only to measure it. Skipped for SPY and QQQ in focus mode, because their news is market wide.", swing: false },
     LaneInfo { id: "rsi2-daily", name: "Daily RSI(2) reversion (swing)", evidence: "Practitioner result on index funds, weaker in recent years. Held for days, so it is not day trading. Evidence: weak.", swing: true },
+    LaneInfo { id: super::extended::AH_DRIFT, name: "After hours earnings drift (SPY, QQQ)", evidence: super::extended::AH_DRIFT_EVIDENCE, swing: false },
+    LaneInfo { id: super::extended::PM_GAP, name: "Pre-market gap continuation (SPY, QQQ)", evidence: super::extended::PM_GAP_EVIDENCE, swing: false },
 ];
 
 pub fn info(id: &str) -> Option<&'static LaneInfo> {
@@ -310,7 +312,7 @@ mod tests {
 
     #[test]
     fn every_lane_has_info_and_evidence_text() {
-        assert_eq!(LANES.len(), 9);
+        assert_eq!(LANES.len(), 11);
         for l in &LANES {
             assert!(l.evidence.contains("Evidence"), "{}", l.id);
             assert!(!l.evidence.contains('\u{2014}') && !l.name.contains('\u{2014}'));

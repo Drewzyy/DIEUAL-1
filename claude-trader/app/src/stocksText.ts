@@ -19,8 +19,8 @@ export function stocksStatusLine(v: StocksView | null): string {
 export function sessionText(v: StocksView): string {
   switch (v.session) {
     case "regular": return v.minutesToClose != null ? `Market open, ${v.minutesToClose} minutes to the close` : "Market open";
-    case "premarket": return "Before the open";
-    case "after hours": return "After the close";
+    case "premarket": return v.extendedActive ? "Pre-market, extended hours trading" : "Before the open";
+    case "after hours": return v.extendedActive ? "After hours, extended hours trading" : "After the close";
     default: return "Market closed";
   }
 }

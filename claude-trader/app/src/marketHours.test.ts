@@ -60,3 +60,27 @@ test("after hours and before the open say so", () => {
   assert.match(stockClock(view({ ts: now, session: "after hours", nextOpenMs: utc(2026, 12, 17, 14, 30) }), now).label, /\(after hours\)/);
   assert.match(stockClock(view({ ts: now, session: "premarket", nextOpenMs: utc(2026, 12, 17, 14, 30) }), now).label, /\(before the open\)/);
 });
+
+test("extended hours keep the stock side lit, and a fully closed market does not", () => {
+  const ah = utc(2026, 12, 16, 22, 0); // 5:00 pm New York
+  const on = stockClock(view({ ts: ah, session: "after hours", extendedActive: true, extendedOn: true, nextOpenMs: utc(2026, 12, 17, 14, 30) }), ah);
+  assert.deepEqual([on.open, on.active, on.extended, on.sessionLabel], [false, true, true, "After hours"]);
+  assert.equal(on.label, "Extended hours, after hours");
+  const pre = utc(2026, 12, 16, 13, 0); // 8:00 am New York
+  const p = stockClock(view({ ts: pre, session: "premarket", extendedActive: true, extendedOn: true }), pre);
+  assert.deepEqual([p.active, p.extended, p.sessionLabel, p.label], [true, true, "Pre-market", "Extended hours, pre-market"]);
+  // switched off: the old behavior, dimmed and crypto takes over
+  const off = stockClock(view({ ts: ah, session: "after hours", extendedActive: false, extendedOn: false, nextOpenMs: utc(2026, 12, 17, 14, 30) }), ah);
+  assert.deepEqual([off.active, off.extended], [false, false]);
+  assert.match(off.label, /^Market closed \(after hours\)/);
+  // after hours on but only pre-market is switched on: the engine says it is not active
+  const preOnly = stockClock(view({ ts: ah, session: "after hours", extendedActive: false, extendedOn: true }), ah);
+  assert.equal(preOnly.active, false);
+  // night and weekend are fully closed whatever the setting says
+  const night = utc(2026, 12, 17, 2, 0);
+  assert.deepEqual([stockClock(view({ ts: night, session: "closed", extendedOn: true }), night).active, stockClock(null, utc(2026, 12, 19, 16, 0)).sessionLabel], [false, "Closed"]);
+  // an old state falls back to the clock and the last known switch
+  const stale = stockClock(view({ ts: ah - 3_600_000, session: "regular", extendedOn: true }), ah);
+  assert.deepEqual([stale.source, stale.extended, stale.sessionLabel], ["clock", true, "After hours"]);
+  assert.doesNotMatch(on.label + off.label + p.label, /\u2014/);
+});

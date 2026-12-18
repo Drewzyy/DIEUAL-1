@@ -203,3 +203,16 @@ test("arrange: Stocks off hides the stock widgets and offers them for the picker
   assert.ok(r.shown.some((e) => e.id === "stocksbar"), "the Markets box stays so Stocks can be turned on");
   assert.equal(r.offered.find((e) => e.id === "stockschart")!.hidden, true);
 });
+
+test("arrange: an extended hours session keeps stock widgets bright but muted, crypto takes over only when fully closed", () => {
+  const l = defaultLayout();
+  const ext = arrange(l, { ...opened, stocksExtended: true });
+  assert.deepEqual(ext.shown.map((e) => e.id), l.items.map((e) => e.id), "the saved order stays");
+  assert.ok(ext.shown.every((e) => !e.dim));
+  assert.ok(ext.shown.every((e) => e.muted === stockIds.includes(e.id)));
+  // regular hours: nothing muted
+  assert.ok(arrange(l, opened).shown.every((e) => !e.muted));
+  // fully closed: dim and takeover, nothing muted
+  const closed = arrange(l, { ...opened, stocksClosed: true, stocksExtended: false });
+  assert.ok(closed.shown.every((e) => !e.muted) && closed.shown.some((e) => e.dim));
+});

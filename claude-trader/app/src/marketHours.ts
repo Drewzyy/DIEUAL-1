@@ -60,7 +60,14 @@ export function openText(openMs: number, now: number): string {
 }
 
 export interface StockClock {
+  /** Regular session only. */
   open: boolean;
+  /** Trading is live: the regular session, or an extended session that is switched on. Stock widgets are bright when this is true. */
+  active: boolean;
+  /** An extended session (pre-market or after hours) that is being traded. */
+  extended: boolean;
+  /** Pre-market, Open, After hours or Closed. */
+  sessionLabel: "Pre-market" | "Open" | "After hours" | "Closed";
   /** Where the answer came from. */
   source: "engine" | "clock";
   /** "Market open" or "Market closed, opens Mon 9:30 AM ET". */
@@ -71,8 +78,14 @@ export function stockClock(v: StocksView | null, now: number): StockClock {
   const fresh = !!v && v.ts > 0 && Math.abs(now - v.ts) < FRESH_MS;
   const session: Session = fresh ? (v!.session as Session) : clockSession(now);
   const open = session === "regular";
-  if (open) return { open, source: fresh ? "engine" : "clock", label: "Market open" };
+  const inExt = session === "premarket" || session === "after hours";
+  // the engine knows which extended sessions are switched on; an old state only knows whether any is
+  const extended = inExt && (fresh ? v!.extendedActive === true : v?.extendedOn === true);
+  const sessionLabel = session === "regular" ? "Open" : session === "premarket" ? "Pre-market" : session === "after hours" ? "After hours" : "Closed";
+  const source = fresh ? "engine" : "clock";
+  if (open) return { open, active: true, extended: false, sessionLabel, source, label: "Market open" };
+  if (extended) return { open, active: true, extended: true, sessionLabel, source, label: `Extended hours, ${sessionLabel.toLowerCase()}` };
   const next = fresh && v!.nextOpenMs ? v!.nextOpenMs : clockNextOpen(now);
   const why = session === "premarket" ? " (before the open)" : session === "after hours" ? " (after hours)" : "";
-  return { open, source: fresh ? "engine" : "clock", label: `Market closed${why}, opens ${openText(next, now)}` };
+  return { open, active: false, extended: false, sessionLabel, source, label: `Market closed${why}, opens ${openText(next, now)}` };
 }

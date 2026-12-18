@@ -27,7 +27,7 @@ export function MemorySettings() {
       <div className="lblrow"><b>Time Travel and pattern memory</b></div>
       <div className="s-item">
         <div className="s-head"><span className="s-label">Time Travel after hours</span><span className="s-ctl">{sw("Time Travel", tt?.enabled ?? true, (b) => ({ timeTravel: { enabled: b } }))}</span></div>
-        <div className="s-help">When the US market is closed (and Stocks is on), the app replays past trading days through the same strategies, fees and fill rules, in a separate replay ledger. It never touches your paper balance, the top bar or the 100 trade review. It stops 30 minutes before the open.</div>
+        <div className="s-help">When the US market is closed (and Stocks is on), the app replays past trading days through the same strategies, fees and fill rules, in a separate replay ledger. It never touches your paper balance, the top bar or the 100 trade review. It stops 30 minutes before the open. With extended hours trading on, it waits for the whole extended day: it runs only between 8:00 pm and 4:00 am New York time and on weekends.</div>
       </div>
       <div className="s-item">
         <div className="s-head"><span className="s-label">Replay speed (times real time)</span><span className="s-ctl"><input aria-label="Replay speed" style={{ width: 80 }} value={speed} onChange={(e) => setSpeed(e.target.value)} onBlur={() => { const n = Number(speed); if (Number.isFinite(n)) void send({ timeTravel: { speed: n } }); }} /></span></div>
