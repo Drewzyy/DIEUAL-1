@@ -82,6 +82,8 @@ pub struct Trader {
     stats_cache: Mutex<HashMap<String, (StatsKey, LaneStats)>>,
     feed_refs: Mutex<HashMap<String, u32>>,
     polled: Mutex<HashMap<String, (Curve, i64, bool)>>,
+    /// When each coin's curve was last asked of the node, read or failed (one read per coin per gap, whatever the number of lanes and twins).
+    polling: Mutex<HashMap<String, i64>>,
     migrated: Mutex<HashSet<String>>,
     poll_checks: std::sync::atomic::AtomicU32,
     /// Kill switch (persisted in SQLite kv "killed"; this flag is refreshed from it every second).
@@ -259,6 +261,7 @@ impl Trader {
             stats_cache: Mutex::new(HashMap::new()),
             feed_refs: Mutex::new(HashMap::new()),
             polled: Mutex::new(HashMap::new()),
+            polling: Mutex::new(Default::default()),
             migrated: Mutex::new(HashSet::new()),
             poll_checks: std::sync::atomic::AtomicU32::new(0),
             killed: std::sync::atomic::AtomicBool::new(killed),
@@ -562,6 +565,11 @@ impl Trader {
     // ------------------------------------------------------------ the market mode and lane options (SPEC 6e)
 
     /// The SOL price in USD: the latest reading of the market mode loop, else the one read at start.
+    /// The Helius daily-budget level (normal while no node is in use).
+    pub fn credit_level(&self) -> crate::credits::Level {
+        self.rpc.as_ref().map(|r| r.meter.level()).unwrap_or(crate::credits::Level::Normal)
+    }
+
     pub fn sol_usd(&self) -> f64 {
         let v = f64::from_bits(self.sol_usd_live.load(std::sync::atomic::Ordering::Relaxed));
         if v > 0.0 { v } else { self.sol_usd }
@@ -905,6 +913,30 @@ impl Trader {
             (None, None) => None,
         };
         best.filter(|c| c.valid())
+    }
+
+    /// Read a position's curve from the node, but only when that is needed: a trade event newer than `FRESH_TRADE_MS` already gives the
+    /// price, a read made for any lane in the last few seconds is shared, and the gap between reads follows the daily Helius budget
+    /// (slower for the learning and shadow lanes than for the lanes that matter). One read at a time per coin.
+    async fn poll_curve_if_needed(&self, style: &str, mint: &str, curve_addr: &str) {
+        let Some(rpc) = &self.rpc else { return };
+        let now = now_ms();
+        if self.feed.store.last_trade_ms(mint).is_some_and(|t| now - t < crate::credits::FRESH_TRADE_MS) {
+            return;
+        }
+        let critical = !self.is_learning_lane(style) && !style.starts_with("shadow-");
+        let gap = crate::credits::poll_gap_ms(rpc.meter.level(), critical);
+        {
+            let mut g = self.polling.lock().unwrap();
+            if g.get(mint).is_some_and(|at| now - *at < gap) {
+                return;
+            }
+            if g.len() >= 2000 {
+                g.retain(|_, at| now - *at < 60_000);
+            }
+            g.insert(mint.to_string(), now);
+        }
+        self.poll_curve(mint, curve_addr).await;
     }
 
     async fn poll_curve(&self, mint: &str, curve_addr: &str) {
@@ -1262,8 +1294,8 @@ impl Trader {
             if pos.state == PosState::Closed {
                 return;
             }
-            if !self.replay && tick % 2 == 0 {
-                self.poll_curve(&pos.mint, &pos.curve).await;
+            if !self.replay {
+                self.poll_curve_if_needed(&style, &pos.mint, &pos.curve).await;
             }
             tick += 1;
             let now = now_ms();

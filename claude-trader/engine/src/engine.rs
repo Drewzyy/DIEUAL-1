@@ -268,6 +268,10 @@ struct LifeCoin {
     explore_done: bool,
     /// Lanes whose entry was vetoed for a reason that changes with time: (earliest next try, tries so far). The lane is not done yet.
     veto_retry: std::collections::HashMap<String, (i64, u32)>,
+    /// Chain checks run for this coin after launch (lazily) and when the next try may be made; tries the explorer made after the node could not be asked.
+    chain_tries: u32,
+    chain_next_ms: i64,
+    explore_tries: u32,
 }
 
 /// What the launch itself and the creator's record say about a coin (SPEC 6g).
@@ -946,6 +950,31 @@ fn pulse(ctx: &Ctx, from: AgentId, to: AgentId, text: String, mint: &str) {
 /// tasks without limit; a coin skipped here is simply never seen (a normal pump.fun hour holds a few hundred at most).
 const MAX_INFLIGHT_TOKENS: u32 = 400;
 
+/// The chain checks could not be run (the node was busy, rate limiting or unreachable) and nothing in them says the coin is unsafe: the coin is
+/// UNDECIDED, not blocked. A check that was really answered (a mint authority is set, a bundle, a dev snipe) always wins over this.
+pub fn chain_needs_retry(results: &[crate::shield::rules::CheckResult]) -> bool {
+    use crate::shield::rules::Outcome;
+    let transient = results.iter().any(|r| r.blocks() && r.outcome == Outcome::Undecided && crate::rpc::is_transient_node_error(&r.detail));
+    let answered_hard_block = results.iter().any(|r| r.blocks() && r.outcome == Outcome::Block && crate::curriculum::is_hard_code(&r.code));
+    transient && !answered_hard_block
+}
+
+/// How long to wait before the chain checks of a coin are tried again after the node could not be asked, and how many tries a coin gets.
+pub fn chain_retry_gap_ms() -> i64 {
+    if cfg!(test) { 300 } else { 4_000 }
+}
+pub const CHAIN_TRIES: u32 = 3;
+
+/// The fewest trades a coin must show before its chain checks (about 6 node calls) are made at launch. Most launches never get a third
+/// trade; they are not looked up at all, and a lane that wants one later asks Scam Shield then (the `Unchecked` path).
+pub fn chain_check_min_trades(level: crate::credits::Level) -> u32 {
+    match level {
+        crate::credits::Level::Normal => 5,
+        crate::credits::Level::Saving => 8,
+        crate::credits::Level::Minimum => u32::MAX,
+    }
+}
+
 /// Counts one running process_token; released on drop even if the task panics.
 struct InflightGuard(Arc<Ctx>);
 
@@ -966,7 +995,11 @@ impl Drop for InflightGuard {
 }
 
 async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
-    let t0 = now_ms();
+    process_token_at(ctx, t, now_ms()).await
+}
+
+/// `process_token` for a coin launched at `t0` (the live path passes now; the integration test passes a past time instead of waiting out the watch).
+async fn process_token_at(ctx: Arc<Ctx>, t: FeedMsg, t0: i64) {
     ctx.db.upsert_token(&t.mint, t0, &t.name, &t.symbol, &t.trader_public_key, t.market_cap_sol);
     if let Some(r) = ctx.trader.feed.store.recorder() {
         r.record_launch(t0, &t);
@@ -1007,17 +1040,47 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     // RugCheck runs in parallel from now on (retrying a busy or not-yet-indexed API); it is judged during the watch.
     let rug = ctx.shield.start_rugcheck(&t.mint);
 
-    // Stage B: chain checks (bounded concurrency; waiting too long counts as an undecided required check)
-    let (b, mut facts): (Decision, ChainFacts) = match tokio::time::timeout(Duration::from_secs(8), ctx.chain_slots.acquire()).await {
-        Ok(Ok(_p)) => {
-            let (res, facts) = ctx.shield.stage_b(&t).await;
-            (decide(res), facts)
+    // The chain checks cost node calls (and so Helius credits). Most launches never trade at all: wait until the coin shows a few
+    // trades before spending them. A coin that is still quiet when the watch ends is left to the lifecycle book, which runs the
+    // checks (once, lazily) the moment a lane or the explorer wants it.
+    let min_trades = chain_check_min_trades(ctx.trader.credit_level());
+    let watch_end = t0 + ctx.cfg.entry.min_age_seconds as i64 * 1000;
+    while (ctx.trader.feed.store.life_light(&t.mint, now_ms()).map(|l| l.trades).unwrap_or(0) as u64) < min_trades as u64 {
+        if now_ms() >= watch_end {
+            ctx.checking.fetch_sub(1, Ordering::Relaxed);
+            life_set_verdict(&ctx, &t.mint, ShieldVerdict::Unchecked);
+            let now = now_ms();
+            let n = ctx.trader.feed.store.life_light(&t.mint, now).map(|l| l.trades).unwrap_or(0);
+            ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "observation".into(), outcome: "block".into(), reason: "QUIET".into(), detail: format!("Only {n} trade(s) in the first {} s (needs {min_trades} before the chain checks are made). The checks run later if a lane wants the coin.", (now - t0) / 1000), verdict: String::new() });
+            ctx.db.insert_score(now, &t.mint, &t.symbol, 0.0, false, &["Quiet coin".to_string()], n as u32, 0);
+            ctx.trader.release_feed(&t.mint);
+            return;
         }
-        _ => {
-            let r = crate::shield::rules::CheckResult::block("backlog", "BACKLOG", "Too many coins were being checked at once; this one was skipped.");
-            (decide(vec![r]), ChainFacts::default())
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // Stage B: chain checks (bounded concurrency; waiting too long counts as an undecided required check). When the node could not be
+    // asked (busy, rate limited), the same checks are tried again a few times before the coin is called undecided.
+    let mut tries = 0;
+    let (b, mut facts): (Decision, ChainFacts) = loop {
+        tries += 1;
+        let (d, f) = match tokio::time::timeout(Duration::from_secs(8), ctx.chain_slots.acquire()).await {
+            Ok(Ok(_p)) => {
+                let (res, facts) = ctx.shield.stage_b(&t).await;
+                (decide(res), facts)
+            }
+            _ => {
+                let r = crate::shield::rules::CheckResult::block("backlog", "BACKLOG", "Too many coins were being checked at once; this one was skipped.");
+                (decide(vec![r]), ChainFacts::default())
+            }
+        };
+        if tries < CHAIN_TRIES && chain_needs_retry(&d.results) {
+            tokio::time::sleep(Duration::from_millis(chain_retry_gap_ms() as u64)).await;
+            continue;
         }
+        break (d, f);
     };
+    let node_down = chain_needs_retry(&b.results);
     ctx.checking.fetch_sub(1, Ordering::Relaxed);
     facts.rug = Some(rug);
     // what the offline replay needs to judge the launch group the way the live engine does
@@ -1047,6 +1110,8 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     }
     match &b.block {
         Some(blk) if blk.code == "BACKLOG" => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Unchecked),
+        // the node could not be asked on any of the tries: undecided, checked again by whichever lane wants the coin (never an entry before then)
+        Some(_) if node_down => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Unchecked),
         Some(blk) => {
             let hard = b.results.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code));
             if explorer_on && hard.is_none() {
@@ -1476,7 +1541,7 @@ fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: 
             g.remove(&old);
         }
     }
-    g.entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false, boost: None, explore_at, explore_done: false, veto_retry: Default::default() });
+    g.entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false, boost: None, explore_at, explore_done: false, veto_retry: Default::default(), chain_tries: 0, chain_next_ms: 0, explore_tries: 0 });
 }
 
 fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
@@ -1789,6 +1854,9 @@ async fn lazy_shield(ctx: &Ctx, t: &FeedMsg) -> ShieldVerdict {
     let (res, mut facts) = ctx.shield.stage_b(t).await;
     let d = decide(res);
     record(ctx, t, "chain", &d);
+    if chain_needs_retry(&d.results) {
+        return ShieldVerdict::Unchecked; // the node could not be asked: undecided, tried again later (never an entry before then)
+    }
     if let Some(b) = &d.block {
         return ShieldVerdict::Blocked(b.code.clone());
     }
@@ -1914,9 +1982,17 @@ async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
             crate::strategies::Verdict::Enter(detail) => {
                 if veto.is_none() {
                     // Scam Shield runs once per coin before ANY lane enters: the cached verdict, or a lazy check now
-                    if matches!(c.shield, ShieldVerdict::Unchecked) {
+                    if matches!(c.shield, ShieldVerdict::Unchecked) && now >= c.chain_next_ms {
                         c.shield = ShieldVerdict::Pending;
                         c.shield = lazy_shield(ctx, &t).await;
+                        if matches!(c.shield, ShieldVerdict::Unchecked) {
+                            // the node could not be asked: a few more tries a little later, then the coin is called undecided for good
+                            c.chain_tries += 1;
+                            c.chain_next_ms = now + 15_000;
+                            if c.chain_tries >= CHAIN_TRIES {
+                                c.shield = ShieldVerdict::Blocked("UNDECIDED_NODE".into());
+                            }
+                        }
                     }
                     veto = Some(match &mut c.shield {
                         ShieldVerdict::Passed(f) => shared_veto(ctx, &t, &trades, f).await,
@@ -2088,15 +2164,29 @@ async fn explorer_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         ShieldVerdict::Soft(code, f) => ((**f).clone(), code.clone()),
         ShieldVerdict::SoftA(code) => match explorer_shield(ctx, &t).await {
             Ok(f) => (f, code.clone()),
+            Err(why) if why.starts_with("RETRY:") && c.explore_tries + 1 < CHAIN_TRIES => {
+                // the node could not be asked: not a verdict. The explorer looks at the coin again in a few seconds.
+                c.explore_tries += 1;
+                c.explore_done = false;
+                c.explore_at = age + 8_000;
+                return true;
+            }
             Err(why) => {
-                lane_decision(ctx, &t, &style, "block", "EXPLORER_HARD", &format!("Hard safety check: {why}"));
+                lane_decision(ctx, &t, &style, "block", "EXPLORER_HARD", &format!("Hard safety check: {}", why.trim_start_matches("RETRY:")));
                 return false;
             }
         },
         ShieldVerdict::Unchecked => match explorer_shield(ctx, &t).await {
             Ok(f) => (f, String::new()),
+            Err(why) if why.starts_with("RETRY:") && c.explore_tries + 1 < CHAIN_TRIES => {
+                // the node could not be asked: not a verdict. The explorer looks at the coin again in a few seconds.
+                c.explore_tries += 1;
+                c.explore_done = false;
+                c.explore_at = age + 8_000;
+                return true;
+            }
             Err(why) => {
-                lane_decision(ctx, &t, &style, "block", "EXPLORER_HARD", &format!("Hard safety check: {why}"));
+                lane_decision(ctx, &t, &style, "block", "EXPLORER_HARD", &format!("Hard safety check: {}", why.trim_start_matches("RETRY:")));
                 return false;
             }
         },
@@ -2155,8 +2245,11 @@ async fn explorer_shield(ctx: &Ctx, t: &FeedMsg) -> Result<ChainFacts, String> {
     if let Some(h) = a.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code)) {
         return Err(h.code.clone());
     }
-    let Ok(Ok(_p)) = tokio::time::timeout(Duration::from_secs(8), ctx.chain_slots.acquire()).await else { return Err("too many coins were being checked at once".into()) };
+    let Ok(Ok(_p)) = tokio::time::timeout(Duration::from_secs(8), ctx.chain_slots.acquire()).await else { return Err("RETRY:too many coins were being checked at once".into()) };
     let (res, mut facts) = ctx.shield.stage_b(t).await;
+    if chain_needs_retry(&res) {
+        return Err("RETRY:the node could not be asked".into());
+    }
     if let Some(h) = res.iter().find(|r| r.blocks() && crate::curriculum::is_hard_code(&r.code)) {
         return Err(h.code.clone());
     }
@@ -2432,6 +2525,9 @@ async fn dip_watch(ctx: Arc<Ctx>, p: Pick, t0: i64) {
     }
     ctx.trader.release_feed(&p.mint);
 }
+
+#[cfg(test)]
+mod it_default_flow;
 
 #[cfg(test)]
 mod tests {

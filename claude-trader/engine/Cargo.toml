@@ -42,3 +42,6 @@ keyring = { version = "3", default-features = false, features = ["windows-native
 keyring = { version = "3", default-features = false, features = ["apple-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["linux-native"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

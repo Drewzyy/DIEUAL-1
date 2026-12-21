@@ -12,11 +12,19 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const PUBLIC_RPC: &str = "https://api.mainnet-beta.solana.com";
+
+/// An answer that says "the node could not be asked right now" (queue full, rate limit, network, timeout), as opposed to an answer about
+/// the coin. A check that failed this way is undecided, not unsafe: it is tried again later and never counts as a verdict on the coin.
+pub fn is_transient_node_error(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    ["rpc busy", "429", "rate limited", "rpc send", "rpc body", "timed out", "timeout", "not visible after", "no token accounts visible yet"].iter().any(|k| e.contains(k))
+}
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -25,6 +33,12 @@ pub fn now_ms() -> i64 {
 /// Longest a normal (entry side) call may wait for its turn before it is refused instead. Under a 429 or a launch flood this
 /// keeps the queue from growing without bound.
 pub const MAX_QUEUE_WAIT: Duration = Duration::from_secs(3);
+
+/// Longest an exit read waits for its turn before it is skipped.
+pub const MAX_PRIORITY_WAIT: Duration = Duration::from_secs(4);
+
+/// The share of the rate limit that exit reads may use.
+pub const PRIORITY_SHARE: f64 = 0.7;
 
 /// Simple async rate limiter: at most `per_sec` acquisitions per second. Exit checks use `acquire_priority` and never wait
 /// behind queued entry lookups; every priority grant also pushes the normal queue back one slot so the average rate holds.
@@ -47,19 +61,35 @@ impl Limiter {
     pub async fn try_acquire(&self, max_wait: Duration) -> bool {
         self.take(Some(max_wait)).await
     }
-    /// A slot for an exit check: only waits behind other priority calls.
+    /// A slot for an exit check: only waits behind other priority calls. Waits as long as it takes.
     pub async fn acquire_priority(&self) {
+        let _ = self.take_priority(None).await;
+    }
+    /// A slot for an exit check unless it is more than `max_wait` away (the read is then skipped; the position keeps its last price
+    /// and the next trade event or read refreshes it). Without this cap a burst of exit reads queues up for ever, because the reads
+    /// that gave up still keep their slots.
+    pub async fn try_acquire_priority(&self, max_wait: Duration) -> bool {
+        self.take_priority(Some(max_wait)).await
+    }
+    async fn take_priority(&self, max_wait: Option<Duration>) -> bool {
         let wait = {
             let mut n = self.next.lock().await;
             let now = Instant::now();
             let at = n.1.max(now);
-            n.1 = at + self.interval;
-            n.0 = n.0.max(at + self.interval);
-            at.saturating_duration_since(now)
+            let wait = at.saturating_duration_since(now);
+            if max_wait.is_some_and(|m| wait > m) {
+                return false;
+            }
+            // exit reads run at 70% of the limit at most, and each grant pushes the normal queue back by that share only: a steady
+            // stream of exit reads can slow the entry lookups down to about 40% of the limit, never to nothing
+            n.1 = at + self.interval.mul_f64(1.0 / PRIORITY_SHARE);
+            n.0 = n.0.max(now) + self.interval.mul_f64(PRIORITY_SHARE);
+            wait
         };
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
+        true
     }
     /// Reserve the next normal slot and say how long to wait for it; None when that is longer than `max_wait`.
     async fn reserve(&self, max_wait: Option<Duration>) -> Option<Duration> {
@@ -90,11 +120,13 @@ pub struct Rpc {
     url: std::sync::RwLock<String>,
     http: reqwest::Client,
     limiter: Limiter,
+    /// Estimated Helius credits used today (calls here, stream data in the feed task).
+    pub meter: Arc<crate::credits::CreditMeter>,
 }
 
 impl Rpc {
     pub fn new(url: &str, per_sec: f64) -> Self {
-        Rpc { url: std::sync::RwLock::new(url.to_string()), http: http_client(), limiter: Limiter::new(per_sec) }
+        Rpc { url: std::sync::RwLock::new(url.to_string()), http: http_client(), limiter: Limiter::new(per_sec), meter: Arc::new(crate::credits::CreditMeter::default()) }
     }
     fn url(&self) -> String {
         self.url.read().unwrap().clone()
@@ -120,7 +152,9 @@ impl Rpc {
 
     /// Same as `call` for exit management: never queued behind entry lookups and never shed.
     pub async fn call_priority(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.limiter.acquire_priority().await;
+        if !self.limiter.try_acquire_priority(MAX_PRIORITY_WAIT).await {
+            return Err("rpc busy (exit queue full)".into());
+        }
         self.send(method, params).await
     }
 
@@ -131,6 +165,7 @@ impl Rpc {
         if status.as_u16() == 429 {
             return Err("rpc rate limited (429)".into());
         }
+        self.meter.add_call(method, now_ms());
         let v: Value = resp.json().await.map_err(|e| mask(&format!("rpc body: {e}")))?;
         if let Some(err) = v.get("error") {
             return Err(format!("rpc error: {}", err["message"].as_str().unwrap_or("unknown")));
@@ -142,9 +177,15 @@ impl Rpc {
     /// (8 x 750 ms, SPEC 7). Each attempt is one RPC call.
     pub async fn get_mint(&self, mint: &str) -> Result<MintInfo, String> {
         for attempt in 0..8 {
-            let r = self
-                .call("getAccountInfo", json!([mint, {"encoding":"jsonParsed","commitment":"processed"}]))
-                .await?;
+            // a full queue is not "the mint does not exist": wait and ask again within the same 8 tries (a 429 is not retried here: hammering a limited key makes it worse)
+            let r = match self.call("getAccountInfo", json!([mint, {"encoding":"jsonParsed","commitment":"processed"}])).await {
+                Ok(r) => r,
+                Err(e) if e.contains("rpc busy") && attempt < 7 => {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if !r["value"].is_null() {
                 return parse_mint_account(&r["value"]);
             }
@@ -528,6 +569,10 @@ impl TradeStore {
     pub fn last(&self, mint: &str) -> Option<Trade> {
         self.inner.lock().unwrap().get(mint).and_then(|e| e.trades.iter().max_by_key(|t| (t.slot, t.recv_ms)).cloned())
     }
+    /// When the newest trade of a coin arrived (ms), None when the coin is unknown or has no trade. One map lookup, no copy.
+    pub fn last_trade_ms(&self, mint: &str) -> Option<i64> {
+        self.inner.lock().unwrap().get(mint).map(|b| b.life.last_ms).filter(|m| *m > 0)
+    }
     pub fn start(&self, mint: &str) {
         self.inner.lock().unwrap().entry(mint.to_string()).or_default().held = true;
     }
@@ -694,6 +739,8 @@ pub struct FeedStats {
     pub program_sub: std::sync::atomic::AtomicBool,
     recent: Mutex<std::collections::VecDeque<i64>>,
     last_error: Mutex<String>,
+    /// Today's estimated Helius credits (shared with the `Rpc` that made the feed, so stream data and calls add up in one place).
+    pub meter: Arc<crate::credits::CreditMeter>,
 }
 
 impl FeedStats {
@@ -769,7 +816,7 @@ impl TradeFeed {
         let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let since = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let (url_tx, url_rx) = tokio::sync::watch::channel(ws_url);
-        let stats = Arc::new(FeedStats::default());
+        let stats = Arc::new(FeedStats { meter: rpc.as_ref().map(|r| r.meter.clone()).unwrap_or_default(), ..Default::default() });
         tokio::spawn(feed_task(url_rx, rx, store.clone(), connected.clone(), since.clone(), stats.clone(), rpc, log));
         TradeFeed { tx, url_tx, store, connected, connected_since_ms: since, stats }
     }
@@ -829,6 +876,7 @@ pub struct FeedSession {
 pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &TradeStore, stats: &FeedStats, sess: &mut FeedSession, log: &dyn Fn(String)) {
     use std::sync::atomic::Ordering::Relaxed;
     stats.bytes_total.fetch_add(text.len() as u64, Relaxed);
+    stats.meter.add_ws_bytes(text.len() as u64, now);
     let _ = stats.bytes_since_ms.compare_exchange(0, now, Relaxed, Relaxed);
     // cheap pre-check: a log message with no pump.fun TradeEvent line is counted and dropped without parsing
     if !text.contains(TRADE_B64_PREFIX) && text.contains("\"logsNotification\"") {
@@ -911,8 +959,8 @@ async fn feed_task(
             Err(e) => {
                 log(format!("trade feed: connect failed ({}), retry in {backoff}s", mask(&e)));
                 stats.set_error(&format!("could not connect: {}", mask(&e)));
-                tokio::time::sleep(Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(30);
+                tokio::time::sleep(jittered(backoff)).await;
+                backoff = (backoff * 2).min(60);
                 // keep draining commands so the queue does not grow
                 while let Ok(c) = rx.try_recv() {
                     if let FeedCmd::Mode(m) = c {
@@ -924,7 +972,8 @@ async fn feed_task(
                 continue;
             }
         };
-        backoff = 1;
+        stats.meter.add_connect(now_ms());
+        let connected_at = Instant::now();
         connected.store(true, Ordering::Relaxed);
         since.store(now_ms(), Ordering::Relaxed);
         log("trade feed: connected".into());
@@ -1021,10 +1070,23 @@ async fn feed_task(
             continue;
         }
         stats.set_error(&format!("connection lost: {end}"));
-        log(format!("trade feed: disconnected ({end}), reconnecting in {backoff}s"));
-        tokio::time::sleep(Duration::from_secs(backoff)).await;
-        backoff = (backoff * 2).min(30);
+        // a connection that held for a minute was a healthy one: start the waits again from 1 s. One that dropped within a minute (a
+        // flapping network, a laptop waking from sleep) backs off further each time, so a reconnect storm cannot burn credits on
+        // subscribing, backfilling and connecting again and again.
+        if connected_at.elapsed() >= Duration::from_secs(60) {
+            backoff = 1;
+        }
+        log(format!("trade feed: disconnected ({end}), reconnecting in about {backoff}s"));
+        tokio::time::sleep(jittered(backoff)).await;
+        backoff = (backoff * 2).min(60);
     }
+}
+
+/// `secs` seconds plus up to 30% more, so many clients (or many reconnects) do not line up.
+fn jittered(secs: u64) -> Duration {
+    let ms = secs * 1000;
+    let extra = (now_ms().unsigned_abs() ^ (ms << 7)) % (ms * 3 / 10 + 1);
+    Duration::from_millis(ms + extra)
 }
 
 /// At most this many transactions are read per coin and per reconnect, and in total, so a reconnect cannot burn the RPC budget.
@@ -1035,6 +1097,10 @@ pub const BACKFILL_TOTAL: usize = 60;
 /// `getTransaction` for the ones we do not hold) and put them into the store, which drops repeats.
 fn spawn_backfill(rpc: Arc<Rpc>, store: Arc<TradeStore>, want: HashMap<String, String>, stats: Arc<FeedStats>, log: Arc<dyn Fn(String) + Send + Sync>) {
     tokio::spawn(async move {
+        if stats.meter.level() >= crate::credits::Level::Saving {
+            log("trade feed: reconnected, no backfill (the daily Helius budget is being saved)".into());
+            return;
+        }
         let mut budget = BACKFILL_TOTAL;
         let mut added = 0usize;
         for (mint, curve) in want {
@@ -1188,6 +1254,46 @@ mod tests {
         let t = Instant::now();
         assert!(!l.try_acquire(Duration::from_secs(1)).await);
         assert!(t.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_of_exit_reads_slows_the_entry_lookups_but_never_starves_them() {
+        // 40 open positions each reading their curve every second asked of a node limited to 6 calls a second: the entry lookups of new
+        // coins (the normal queue) used to be pushed back behind every exit read and shed after 3 s, so no coin was ever checked
+        let l = Arc::new(Limiter::new(6.0));
+        let flood = {
+            let l = l.clone();
+            tokio::spawn(async move {
+                for _ in 0..400 {
+                    let l2 = l.clone();
+                    tokio::spawn(async move {
+                        l2.try_acquire_priority(MAX_PRIORITY_WAIT).await;
+                    });
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+        };
+        let mut shed = 0;
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let t = Instant::now();
+            if !l.try_acquire(MAX_QUEUE_WAIT).await {
+                shed += 1;
+            }
+            assert!(t.elapsed() < Duration::from_secs(2), "an entry lookup waited {:?}", t.elapsed());
+        }
+        flood.await.unwrap();
+        assert_eq!(shed, 0, "{shed} entry lookups were shed while exit reads flooded the limiter");
+    }
+
+    #[test]
+    fn a_busy_or_limited_node_is_a_transient_error_and_an_answer_about_the_coin_is_not() {
+        for e in ["rpc busy (queue full)", "rpc rate limited (429)", "rpc send: error sending request", "timed out", "mint account not visible after 8 polls"] {
+            assert!(is_transient_node_error(e), "{e}");
+        }
+        for e in ["account is not a token mint", "rpc error: Invalid param: could not find account", "curve account too short (10 bytes, need at least 125)"] {
+            assert!(!is_transient_node_error(e), "{e}");
+        }
     }
 
     #[test]
