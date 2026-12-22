@@ -211,6 +211,45 @@ fn int(v: &Value) -> Option<i64> {
     }
 }
 
+/// The folders of this computer, as they can appear inside a stored text (plain, and as written inside JSON).
+struct LocalFolders(Vec<String>);
+
+impl LocalFolders {
+    fn new(dirs: &[Option<&Path>]) -> LocalFolders {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        let mut v: Vec<String> = vec![];
+        for d in dirs.iter().copied().chain([home.as_deref()]).flatten() {
+            let s = d.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+            if s.len() < 5 {
+                continue;
+            }
+            let escaped = s.replace('\\', "\\\\");
+            if escaped != s {
+                v.push(escaped);
+            }
+            v.push(s);
+        }
+        // the longest first, so a folder inside the home folder is replaced as a whole
+        v.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        LocalFolders(v)
+    }
+
+    /// Recorded results and notes can quote a path of this computer (an error message, say): it is taken out.
+    fn scrub(&self, v: Value) -> Value {
+        match v {
+            Value::Text(mut s) => {
+                for d in &self.0 {
+                    if s.contains(d.as_str()) {
+                        s = s.replace(d.as_str(), "(folder)");
+                    }
+                }
+                Value::Text(s)
+            }
+            other => other,
+        }
+    }
+}
+
 /// Settings that hold something about one computer are cleaned before they leave it.
 fn clean_setting(k: &str, v: &str) -> String {
     let Ok(mut j) = serde_json::from_str::<serde_json::Value>(v) else { return v.to_string() };
@@ -278,6 +317,7 @@ fn build(db: &Db, pattern_memory: &Path, vault: Option<&Path>, tmp: &Path, opts:
     let tx = out.transaction().map_err(e("write the file"))?;
     tx.execute_batch("CREATE TABLE brain_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE brain_vault(rel TEXT PRIMARY KEY, content BLOB NOT NULL);").map_err(e("write the file"))?;
     let mut included: Vec<String> = vec![];
+    let local = LocalFolders::new(&[pattern_memory.parent(), vault]);
     db.with_conn(|c| -> Result<(), String> {
         // one read transaction: the trades and the rows that point at them are from the same moment
         let snap = c.unchecked_transaction().map_err(e("read the database"))?;
@@ -293,6 +333,7 @@ fn build(db: &Db, pattern_memory: &Path, vault: Option<&Path>, tmp: &Path, opts:
                 None => s.closed_only.map(str::to_string),
             };
             for row in read_rows(&snap, s.table, &cols, only.as_deref())? {
+                let row: Vec<Value> = row.into_iter().map(|v| local.scrub(v)).collect();
                 ins.execute(params_from_iter(row.iter())).map_err(e(s.table))?;
             }
             included.push(s.table.to_string());
@@ -303,7 +344,7 @@ fn build(db: &Db, pattern_memory: &Path, vault: Option<&Path>, tmp: &Path, opts:
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).map_err(e("kv"))?;
         for (k, v) in rows.flatten() {
             if kv_travels(&k) {
-                tx.execute("INSERT INTO kv(k,v) VALUES(?,?)", params![k, v.map(|v| clean_setting(&k, &v))]).map_err(e("kv"))?;
+                tx.execute("INSERT INTO kv(k,v) VALUES(?,?)", params![k, v.map(|v| local.scrub(Value::Text(clean_setting(&k, &v))))]).map_err(e("kv"))?;
             }
         }
         included.push("kv".into());

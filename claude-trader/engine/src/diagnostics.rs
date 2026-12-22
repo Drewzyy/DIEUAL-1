@@ -253,6 +253,10 @@ pub fn headline(i: &Inputs, fills: i64, reasons: &[Reason]) -> String {
     if !i.coins_feed {
         return "The new-coin feed is disconnected, so the bot sees no launches.".into();
     }
+    // positions opened: whatever else went wrong for a moment (one 429, say), the bot is trading; the state list still shows it
+    if fills > 0 {
+        return format!("Working: {fills} paper position(s) opened in the last hour.");
+    }
     if !i.trades_feed || i.trades_last_hour == 0 {
         return "No trade data has arrived in the last hour, so no coin can be scored. Check the node connection in Settings > Connections.".into();
     }
@@ -261,9 +265,6 @@ pub fn headline(i: &Inputs, fills: i64, reasons: &[Reason]) -> String {
     }
     if i.level == 2 {
         return "The daily Helius budget is used up, so the bot only reads open positions. Raise the budget in Settings > Connections or wait until tomorrow.".into();
-    }
-    if fills > 0 {
-        return format!("Working: {fills} paper position(s) opened in the last hour.");
     }
     match reasons.first() {
         Some(r) => format!("No position opened in the last hour. The most common reason: {} ({} times).", r.text.to_lowercase(), r.count),
@@ -377,7 +378,10 @@ mod tests {
         let now = 1_800_000_000_000i64;
         db.with_conn(|c| c.execute("INSERT INTO positions(lane,mint,symbol,state,kind,entry_ms,size_sol) VALUES('explorer','M','S','OPEN','trade',?,0.1)", [now - 1000]).unwrap());
         dec(&db, now - 500, "M", "lane:explorer", "pass", "");
-        let i = healthy();
+        let mut i = healthy();
+        // one refused call a moment ago does not turn an hour with fills into "none is bought"
+        i.node_limited = 1;
+        i.node_limited_ago_s = Some(10);
         let d = build(&db, now, &i);
         assert!(d.headline.starts_with("Working: 1 paper position"), "{}", d.headline);
         assert_eq!(d.lanes[0].lane, "explorer");

@@ -46,7 +46,7 @@ fn learned(d: &Path, db: &Db) {
     sql(db, "INSERT INTO xf_accounts(handle,added_ms,source) VALUES('someone',5,'user')");
     for (k, v) in [
         ("lm.model", "{\"w\":[1,2,3]}"),
-        ("lab.last", "{\"best\":\"trail\"}"),
+        
         ("entry_real:2", "31.5"),
         ("lane.paused:dip", "losing"),
         ("ui.dashboardLayout", "[1]"),
@@ -61,6 +61,10 @@ fn learned(d: &Path, db: &Db) {
     ] {
         db.kv_set(k, v);
     }
+    // stored results and notes can quote a folder of this computer
+    let folder = d.to_string_lossy().to_string();
+    db.kv_set("lab.last", &serde_json::json!({"error": format!("could not read {folder}/recordings/x.gz")}).to_string());
+    sql(db, &format!("INSERT INTO learning_notes(ts,kind,text) VALUES(1,'lab','saved under {folder}/logs')"));
     // secrets in files of the data folder are never read
     std::fs::write(d.join("helius.key.enc"), SECRETS[5]).unwrap();
     std::fs::write(d.join("config.json"), format!("{{\"rpcUrl\":\"https://x/?api-key={}\"}}", SECRETS[2])).unwrap();
@@ -108,7 +112,7 @@ fn a_brain_moves_to_a_fresh_computer_with_everything_learned() {
     assert_eq!(one::<i64>(&b, "SELECT COUNT(*) FROM stock_twins w JOIN stock_trades t ON t.id=w.parent"), 1);
     assert_eq!(one::<String>(&b, "SELECT handle FROM xf_accounts"), "someone");
     assert_eq!(b.kv_get("lm.model").as_deref(), Some("{\"w\":[1,2,3]}"));
-    assert_eq!(b.kv_get("lab.last").as_deref(), Some("{\"best\":\"trail\"}"));
+    assert!(b.kv_get("lab.last").unwrap().contains("(folder)/recordings"));
     let new_id: i64 = one(&b, "SELECT id FROM positions WHERE mint='M2'");
     assert_eq!(b.kv_get(&format!("entry_real:{new_id}")).as_deref(), Some("31.5"));
     assert!(!b.kv_get("vault.settings").unwrap().contains("/Users/"), "no path from the other computer");
@@ -137,6 +141,8 @@ fn no_key_token_or_address_is_in_the_export() {
         assert!(!hay.contains(s), "{s} is in the export");
     }
     assert!(!hay.contains("/Users/sam"), "no absolute path");
+    assert!(!hay.contains(mac.to_string_lossy().as_ref()), "no path of this computer, even inside a stored result");
+    assert!(hay.contains("(folder)/recordings"));
     assert!(!hay.contains("private, not the bot's"), "only the bot's own notes folder travels");
     for k in ["ext.token", "ext.pair", "stocks.sec_email"] {
         let c = Connection::open(&file).unwrap();
