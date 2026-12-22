@@ -1703,6 +1703,13 @@ pub struct Feed {
     /// Off by default: Helius meters WebSocket data (20 credits per MB) and the whole program is far over the free plan.
     #[serde(default)]
     pub all_trades: bool,
+    /// Helius credits to stay under in one day (an estimate counted here); the engine slows its node use down to keep to it.
+    #[serde(default = "default_helius_budget")]
+    pub helius_daily_budget: f64,
+}
+
+fn default_helius_budget() -> f64 {
+    crate::credits::DEFAULT_DAILY_BUDGET
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

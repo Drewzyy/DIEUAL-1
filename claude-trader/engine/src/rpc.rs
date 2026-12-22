@@ -122,11 +122,26 @@ pub struct Rpc {
     limiter: Limiter,
     /// Estimated Helius credits used today (calls here, stream data in the feed task).
     pub meter: Arc<crate::credits::CreditMeter>,
+    /// What the node did with our calls since the app started (and when each kind of refusal last happened), for "Why no trades?".
+    pub outcomes: Arc<CallOutcomes>,
+}
+
+#[derive(Default)]
+pub struct CallOutcomes {
+    pub ok: std::sync::atomic::AtomicU64,
+    /// Calls not made because our own queue was full (entry side or exit side).
+    pub shed: std::sync::atomic::AtomicU64,
+    /// Calls the node answered with HTTP 429 (rate limit or credits used up).
+    pub limited: std::sync::atomic::AtomicU64,
+    /// Network failures and errors the node reported.
+    pub failed: std::sync::atomic::AtomicU64,
+    pub last_shed_ms: std::sync::atomic::AtomicI64,
+    pub last_limited_ms: std::sync::atomic::AtomicI64,
 }
 
 impl Rpc {
     pub fn new(url: &str, per_sec: f64) -> Self {
-        Rpc { url: std::sync::RwLock::new(url.to_string()), http: http_client(), limiter: Limiter::new(per_sec), meter: Arc::new(crate::credits::CreditMeter::default()) }
+        Rpc { url: std::sync::RwLock::new(url.to_string()), http: http_client(), limiter: Limiter::new(per_sec), meter: Arc::new(crate::credits::CreditMeter::default()), outcomes: Default::default() }
     }
     fn url(&self) -> String {
         self.url.read().unwrap().clone()
@@ -145,6 +160,8 @@ impl Rpc {
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         if !self.limiter.try_acquire(MAX_QUEUE_WAIT).await {
+            self.outcomes.shed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.outcomes.last_shed_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
             return Err("rpc busy (queue full)".into());
         }
         self.send(method, params).await
@@ -153,23 +170,42 @@ impl Rpc {
     /// Same as `call` for exit management: never queued behind entry lookups and never shed.
     pub async fn call_priority(&self, method: &str, params: Value) -> Result<Value, String> {
         if !self.limiter.try_acquire_priority(MAX_PRIORITY_WAIT).await {
+            self.outcomes.shed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.outcomes.last_shed_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
             return Err("rpc busy (exit queue full)".into());
         }
         self.send(method, params).await
     }
 
     async fn send(&self, method: &str, params: Value) -> Result<Value, String> {
+        use std::sync::atomic::Ordering::Relaxed;
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-        let resp = self.http.post(self.url()).timeout(Duration::from_secs(8)).json(&body).send().await.map_err(|e| mask(&format!("rpc send: {e}")))?;
+        let resp = match self.http.post(self.url()).timeout(Duration::from_secs(8)).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                self.outcomes.failed.fetch_add(1, Relaxed);
+                return Err(mask(&format!("rpc send: {e}")));
+            }
+        };
         let status = resp.status();
         if status.as_u16() == 429 {
+            self.outcomes.limited.fetch_add(1, Relaxed);
+            self.outcomes.last_limited_ms.store(now_ms(), Relaxed);
             return Err("rpc rate limited (429)".into());
         }
         self.meter.add_call(method, now_ms());
-        let v: Value = resp.json().await.map_err(|e| mask(&format!("rpc body: {e}")))?;
+        let v: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                self.outcomes.failed.fetch_add(1, Relaxed);
+                return Err(mask(&format!("rpc body: {e}")));
+            }
+        };
         if let Some(err) = v.get("error") {
+            self.outcomes.failed.fetch_add(1, Relaxed);
             return Err(format!("rpc error: {}", err["message"].as_str().unwrap_or("unknown")));
         }
+        self.outcomes.ok.fetch_add(1, Relaxed);
         Ok(v["result"].clone())
     }
 
@@ -741,11 +777,50 @@ pub struct FeedStats {
     last_error: Mutex<String>,
     /// Today's estimated Helius credits (shared with the `Rpc` that made the feed, so stream data and calls add up in one place).
     pub meter: Arc<crate::credits::CreditMeter>,
+    /// (when, bytes then, smoothed bytes a second): the stream's current rate, for the daily budget.
+    rate: Mutex<(i64, u64, f64)>,
+    /// Trades decoded per minute for the last hour: (minute number, count).
+    per_minute: Mutex<std::collections::VecDeque<(i64, u32)>>,
 }
 
 impl FeedStats {
+    /// Bytes a second the WebSocket carries now (smoothed over about a minute; read at most every 5 seconds).
+    pub fn bytes_per_sec(&self, now: i64) -> f64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let total = self.bytes_total.load(Relaxed);
+        let mut g = self.rate.lock().unwrap();
+        if g.0 == 0 || now < g.0 {
+            *g = (now, total, g.2);
+            return g.2;
+        }
+        let dt = now - g.0;
+        if dt >= 5_000 {
+            let inst = total.saturating_sub(g.1) as f64 / (dt as f64 / 1000.0);
+            let a = (dt as f64 / 60_000.0).min(1.0);
+            g.2 = if g.2 == 0.0 { inst } else { g.2 + (inst - g.2) * a };
+            g.0 = now;
+            g.1 = total;
+        }
+        g.2
+    }
+    /// Trades decoded in the last `minutes` minutes (at most 60).
+    pub fn trades_last_minutes(&self, now: i64, minutes: i64) -> u64 {
+        let m = now.div_euclid(60_000);
+        self.per_minute.lock().unwrap().iter().filter(|(k, _)| m - *k < minutes).map(|(_, n)| *n as u64).sum()
+    }
     pub fn record_trade(&self, now: i64) {
         use std::sync::atomic::Ordering::Relaxed;
+        {
+            let m = now.div_euclid(60_000);
+            let mut b = self.per_minute.lock().unwrap();
+            match b.back_mut() {
+                Some((k, n)) if *k == m => *n += 1,
+                _ => b.push_back((m, 1)),
+            }
+            while b.front().is_some_and(|(k, _)| m - *k >= 60) {
+                b.pop_front();
+            }
+        }
         self.trades_total.fetch_add(1, Relaxed);
         self.last_trade_ms.store(now, Relaxed);
         let mut g = self.recent.lock().unwrap();

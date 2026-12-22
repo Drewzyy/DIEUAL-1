@@ -44,7 +44,20 @@ export function changeText(c: { kind: string; before: number; after: number }): 
 
 export const LEARNING_HELP = "Starts loose to learn fast, then gets pickier as it learns.";
 
-export function resourceLine(r: { ramMb: number; dbMb: number; eventsPerSec: number }): string {
+export function resourceLine(r: { ramMb: number; dbMb: number; eventsPerSec: number; heliusCredits?: number; heliusBudget?: number }): string {
   const ram = r.ramMb > 0 ? `${Math.round(r.ramMb)} MB` : "unknown";
-  return `Engine memory ${ram}, database ${Math.round(r.dbMb)} MB, ${Math.round(r.eventsPerSec)} events a second.`;
+  const base = `Engine memory ${ram}, database ${Math.round(r.dbMb)} MB, ${Math.round(r.eventsPerSec)} events a second.`;
+  return r.heliusCredits === undefined ? base : `${base} ${heliusLine(r.heliusCredits, r.heliusBudget ?? 0)}`;
+}
+
+const group = (n: number) => Math.round(n).toLocaleString("en-US");
+
+/** "Helius use today: 12,400 credits (est.) of 25,000." The count is made on this computer, so it is always marked as an estimate. */
+export function heliusLine(credits: number, budget: number): string {
+  return budget > 0 ? `Helius use today: ${group(credits)} credits (est.) of ${group(budget)}.` : `Helius use today: ${group(credits)} credits (est.).`;
+}
+
+/** How much of the daily budget is used, as a whole percent (never over 999). */
+export function heliusPct(credits: number, budget: number): number {
+  return budget > 0 ? Math.min(999, Math.round((credits / budget) * 100)) : 0;
 }

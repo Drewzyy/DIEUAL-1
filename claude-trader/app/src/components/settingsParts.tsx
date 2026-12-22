@@ -5,7 +5,8 @@ import { useVisible } from "../useVisible";
 import type { RecorderStatus } from "../source";
 import { readThemePref, saveThemePref } from "../theme";
 import type { ThemePref } from "../theme";
-import type { BuildInfo, Config, ConnTest, ExtTest, FeedMode, KeyStatus, StartupView, UpdateCheck } from "../types";
+import type { BuildInfo, Config, ConnTest, ExtTest, FeedMode, HeliusUsage, KeyStatus, StartupView, UpdateCheck } from "../types";
+import { heliusPct } from "../curriculumText";
 import type { EngineState } from "../useEngine";
 import type { Row } from "../settingsMeta";
 import { FeedHealthLine } from "./Health";
@@ -287,6 +288,55 @@ export function FeedModeToggle() {
           <div><span className="k">Coins with live buy/sell data</span><b>{st.coinsTracked}</b></div>
         </div>
       )}
+      <HeliusUse />
+      {msg && <div className={`result ${msg.ok ? "ok" : "bad"}`} role="status">{msg.text}</div>}
+    </div>
+  );
+}
+
+/** "Helius use today: N credits (est.)", where it went, and the daily budget the engine keeps to by slowing its node use down. */
+export function HeliusUse() {
+  const [u, setU] = useState<HeliusUsage | null>(null);
+  const [budget, setBudget] = useState("");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const load = async () => {
+    try {
+      const j = JSON.parse(await api.learning("helius-usage")) as HeliusUsage;
+      setU(j);
+      setBudget((b) => (b === "" ? String(Math.round(j.budget)) : b));
+    } catch {
+      /* the engine is not there (browser preview): the block stays hidden */
+    }
+  };
+  useEffect(() => {
+    load();
+    const id = setInterval(load, 10_000);
+    return () => clearInterval(id);
+  }, []);
+  const save = async () => {
+    try {
+      const r = await api.learning(`helius-budget:${budget.trim()}`);
+      if (r !== "saved") throw new Error(r);
+      setMsg({ ok: true, text: "Saved. The engine keeps to this budget from now on." });
+      await load();
+    } catch (e) {
+      setMsg({ ok: false, text: String(e instanceof Error ? e.message : e) });
+    }
+  };
+  if (!u) return null;
+  const pct = heliusPct(u.totalCredits, u.budget);
+  return (
+    <div data-testid="helius-use" data-anchor="helius-use">
+      <div className="kvrows">
+        <div><span className="k">Helius use today</span><b>{credits(u.totalCredits)} credits (est.) of {credits(u.budget)} ({pct}%)</b></div>
+        <div><span className="k">Where it went</span>{credits(u.rpcCalls)} node calls ({credits(u.rpcCredits)} credits) and {u.streamMb} MB of live trade data ({credits(u.streamCredits)} credits, {u.connections} connections)</div>
+        <div><span className="k">What the engine is doing</span>{u.levelText}</div>
+        {u.top.length > 0 && <div><span className="k">Biggest calls</span>{u.top.map((t) => `${t.method} ${credits(t.calls)}`).join(", ")}</div>}
+      </div>
+      <div className="s-help">This is counted on this computer from Helius's published prices, so it is an estimate. The Helius dashboard has the exact number. The free plan is about {credits(u.freePerDay)} credits a day.</div>
+      <label className="k" htmlFor="helius-budget">Daily budget (credits)</label>{" "}
+      <input id="helius-budget" className="inp" inputMode="numeric" value={budget} onChange={(e) => setBudget(e.target.value)} aria-label="Daily Helius budget in credits" />{" "}
+      <button className="btn" onClick={save} disabled={budget.trim() === ""}>Save budget</button>
       {msg && <div className={`result ${msg.ok ? "ok" : "bad"}`} role="status">{msg.text}</div>}
     </div>
   );

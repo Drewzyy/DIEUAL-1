@@ -222,6 +222,8 @@ pub struct Ctx {
     /// process_token tasks running now, and launches skipped because too many were already running.
     inflight_tokens: AtomicU32,
     dropped_tokens: AtomicU32,
+    /// Coins taken out of the book (and their curve subscription released) because they never got going or the daily Helius budget is short.
+    dropped_watch: AtomicU32,
     /// The coin lifecycle book of the strategy lanes (SPEC 4g): every launched coin, evaluated over its whole life.
     life: std::sync::Mutex<std::collections::HashMap<String, LifeCoin>>,
     /// Coins taken out of `life` while `life_tick` evaluates them: a verdict that arrives meanwhile is parked here and merged back.
@@ -415,6 +417,14 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     if opts.clear_halt {
         trader.clear_halts();
     }
+    {
+        // the Helius credit estimate of today survives a restart, and so does the budget the user chose
+        let meter = &trader.feed.stats.meter;
+        meter.set_budget(db.kv_get(crate::credits::BUDGET_KEY).and_then(|v| v.parse::<f64>().ok()).unwrap_or(opts.config.feed.helius_daily_budget));
+        if let Some(v) = db.kv_get(crate::credits::USAGE_KEY) {
+            meter.load_json(&v, now_ms());
+        }
+    }
     if opts.replay.is_none() {
         let all = feed_mode_saved(&db, &opts.config);
         trader.feed.set_all_trades(all);
@@ -495,6 +505,17 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 "saved".into()
             }
             "feed-mode" => feed_mode_json(&tr.feed, now_ms()),
+            // Settings > Connections: "Helius use today" (an estimate counted on this computer) and the daily budget the engine keeps to
+            "helius-usage" => helius_usage_json(&tr.feed, now_ms()),
+            c if c.starts_with("helius-budget:") => match c["helius-budget:".len()..].trim().parse::<f64>() {
+                Ok(v) if (1_000.0..=10_000_000.0).contains(&v) => {
+                    db2.kv_set(crate::credits::BUDGET_KEY, &format!("{v:.0}"));
+                    tr.feed.stats.meter.set_budget(v);
+                    hub2.log(format!("engine: the daily Helius budget is now {v:.0} credits"));
+                    "saved".into()
+                }
+                _ => "the daily budget must be a number between 1,000 and 10,000,000 credits".into(),
+            },
             // the Helius key was saved or removed: switch the RPC and the trade feed to the new endpoint, no restart
             "reload-rpc" => {
                 if pinned || replay {
@@ -553,7 +574,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             // Settings > Advanced: the Resource use line
             "resource-use" => {
                 let (ev, sent) = hub2.rates();
-                let mut r = crate::resource::ResourceUse { ram_mb: crate::resource::rss_bytes().map(|b| b as f64 / 1_048_576.0).unwrap_or(0.0), db_mb: db2.size_bytes() as f64 / 1_048_576.0, events_per_sec: ev, sent_per_sec: sent, coins_tracked: tr.feed.store.active(), trades_stored: tr.feed.store.total_trades(), life_coins: slot.get().map(|c| c.life.lock().unwrap().len()).unwrap_or(0), line: String::new() };
+                let mut r = crate::resource::ResourceUse { ram_mb: crate::resource::rss_bytes().map(|b| b as f64 / 1_048_576.0).unwrap_or(0.0), db_mb: db2.size_bytes() as f64 / 1_048_576.0, events_per_sec: ev, sent_per_sec: sent, coins_tracked: tr.feed.store.active(), trades_stored: tr.feed.store.total_trades(), life_coins: slot.get().map(|c| c.life.lock().unwrap().len()).unwrap_or(0), helius_credits: tr.feed.stats.meter.today(now_ms()).total, helius_budget: tr.feed.stats.meter.budget(), line: String::new() };
                 r.line = crate::resource::line(&r);
                 serde_json::to_string(&r).unwrap_or_default()
             }
@@ -708,6 +729,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         picked: AtomicU32::new(0),
         inflight_tokens: AtomicU32::new(0),
         dropped_tokens: AtomicU32::new(0),
+        dropped_watch: AtomicU32::new(0),
         life: Default::default(),
         life_inflight: Default::default(),
         x_scores: Default::default(),
@@ -737,6 +759,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut last_usage_save = 0i64;
     let mut health = crate::health::HealthTracker::default();
     let mut last_warn = String::new();
     let mut stop = stop;
@@ -773,6 +796,10 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             },
             _ = tick.tick() => {
                 let now = now_ms();
+                if now - last_usage_save >= 30_000 {
+                    last_usage_save = now;
+                    ctx.db.kv_set(crate::credits::USAGE_KEY, &ctx.trader.feed.stats.meter.save_json(now));
+                }
                 crate::notify::maybe_daily_summary(&ctx.db, now);
                 // Memecoin Monitor: the new-coin feed AND the buy/sell data (a coin scores 0 without it)
                 let created = mon.created.load(Ordering::Relaxed);
@@ -830,6 +857,28 @@ fn feed_mode_saved(db: &Db, cfg: &Config) -> bool {
         Some("curve") => false,
         _ => cfg.feed.all_trades,
     }
+}
+
+/// Helius use today for Settings > Connections: what was used (an estimate), what it was spent on, the budget and what the engine is doing about it.
+pub fn helius_usage_json(feed: &crate::rpc::TradeFeed, now: i64) -> String {
+    let m = &feed.stats.meter;
+    let t = m.today(now);
+    let level = m.refresh(now);
+    serde_json::json!({
+        "estimate": true,
+        "totalCredits": t.total.round(),
+        "rpcCredits": t.rpc_credits.round(),
+        "rpcCalls": t.calls,
+        "streamMb": (t.ws_mb * 10.0).round() / 10.0,
+        "streamCredits": t.ws_credits.round(),
+        "connections": t.connects,
+        "budget": m.budget(),
+        "level": level as u8,
+        "levelText": match level { crate::credits::Level::Normal => "Normal: on track for the budget.", crate::credits::Level::Saving => "Saving: slower reads, fewer lookups, quiet coins dropped sooner.", crate::credits::Level::Minimum => "Minimum: the budget is used up. Only open positions are read and the stream is cut to the busiest coins." },
+        "freePerDay": crate::credits::FREE_PER_DAY.round(),
+        "top": t.by_method.iter().take(6).map(|(k, n, c)| serde_json::json!({"method": k, "calls": n, "credits": c.round()})).collect::<Vec<_>>(),
+    })
+    .to_string()
 }
 
 /// The feed mode and what the data costs, for Settings > Connections.
@@ -1638,6 +1687,9 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
             life_tick(&ctx, &m, now).await;
         }
         n += 1;
+        if n % 5 == 0 {
+            watch_tick(&ctx, now);
+        }
         if n % 10 == 0 {
             // per-coin side tables follow the book: a coin that left it takes its links with it
             {
@@ -1657,6 +1709,69 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
     }
 }
 
+
+/// Which coins are in the book and not worth their stream: the coins that never got going, and, when the stream is carrying more data
+/// than the daily Helius budget pays for, the least promising ones, until the stream fits. A dropped coin loses its curve subscription
+/// (an open position keeps its own). Called every 5 seconds.
+fn watch_tick(ctx: &Ctx, now: i64) {
+    let stats = &ctx.trader.feed.stats;
+    let meter = &stats.meter;
+    let level = meter.refresh(now);
+    // coins that never got going: none after 2.5 minutes with one trade or fewer (a tighter bar when credits are short)
+    let (after_ms, max_trades): (i64, u64) = match level {
+        crate::credits::Level::Normal => (150_000, 1),
+        crate::credits::Level::Saving => (90_000, 3),
+        crate::credits::Level::Minimum => (60_000, 6),
+    };
+    let mut rows: Vec<(String, u64, u64)> = vec![]; // (mint, buyers, trades) of the coins old enough to judge
+    {
+        let g = ctx.life.lock().unwrap();
+        for (m, c) in g.iter() {
+            if now - c.t0 < after_ms.min(60_000) {
+                continue;
+            }
+            let (buyers, trades) = ctx.trader.feed.store.life_light(m, now).map(|l| (l.unique_buyers as u64, l.trades)).unwrap_or((0, 0));
+            rows.push((m.clone(), buyers, trades));
+        }
+    }
+    let mut drop: Vec<String> = vec![];
+    for (m, _, trades) in &rows {
+        let age = ctx.life.lock().unwrap().get(m).map(|c| now - c.t0).unwrap_or(0);
+        if age >= after_ms && *trades <= max_trades {
+            drop.push(m.clone());
+        }
+    }
+    // the stream's own budget: 70% of the day's credits go to stream data, the rest to node calls
+    let budget_bps = meter.budget() * 0.7 / crate::credits::CREDITS_PER_MB * 1e6 / 86_400.0;
+    let measured = stats.bytes_per_sec(now);
+    let book = ctx.life.lock().unwrap().len();
+    let mut cap = usize::MAX;
+    if measured > budget_bps && book > 0 {
+        cap = ((book as f64 * budget_bps / measured * 0.9) as usize).max(MIN_WATCHED);
+    }
+    match level {
+        crate::credits::Level::Saving => cap = cap.min(80),
+        crate::credits::Level::Minimum => cap = cap.min(MIN_WATCHED),
+        crate::credits::Level::Normal => {}
+    }
+    if book.saturating_sub(drop.len()) > cap {
+        let mut rest: Vec<&(String, u64, u64)> = rows.iter().filter(|r| !drop.contains(&r.0)).collect();
+        rest.sort_by_key(|r| (r.1, r.2)); // fewest buyers first
+        for r in rest.into_iter().take(book - drop.len() - cap) {
+            drop.push(r.0.clone());
+        }
+    }
+    for m in drop {
+        let removed = ctx.life.lock().unwrap().remove(&m);
+        if let Some(c) = removed {
+            ctx.trader.release_feed(&c.t.mint);
+            ctx.dropped_watch.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The fewest coins the stream keeps watching when the budget is short.
+const MIN_WATCHED: usize = 12;
 
 // ------------------------------------------------------------------ market mode and metas (SPEC 6e)
 
@@ -2212,7 +2327,8 @@ async fn explorer_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
     if let Some(m) = &c.boost {
         launch_features(m, &mut features);
     }
-    let sampled = cur.sample_holders(&t.mint);
+    // the explorer's holder reads are a sample (a tenth of the coins); with the daily Helius budget being saved they stop
+    let sampled = cur.sample_holders(&t.mint) && ctx.trader.credit_level() == crate::credits::Level::Normal;
     let sigs = if sampled { coin_signals_at_decision(ctx, &t, &trades, &facts, t0, now).await } else { coin_signals(ctx, &t, &trades, &facts, t0, now) };
     let owners = top_owners(&facts);
     features.extra = crate::curriculum::ExtraFeatures {
@@ -2385,7 +2501,7 @@ fn coin_signals_with(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &ChainFact
 async fn coin_signals_at_decision(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &ChainFacts, t0: i64, now: i64) -> Vec<crate::signals::Signal> {
     let base = coin_signals(ctx, t, trades, facts, t0, now);
     let cfg = &ctx.cfg.filters.signals;
-    if base.is_empty() || !cfg.holder_rpc_checks || crate::signals::first_block(&base).is_some() {
+    if base.is_empty() || !cfg.holder_rpc_checks || crate::signals::first_block(&base).is_some() || ctx.trader.credit_level() == crate::credits::Level::Minimum {
         return base;
     }
     let owners = top_owners(facts);
@@ -2567,7 +2683,7 @@ mod tests {
             None => crate::holder_checks::HolderChecks::new(rpc.clone(), db.clone()),
         };
         let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc, ShieldOpts { relax_egress: false }, rc);
-        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), inflight_tokens: AtomicU32::new(0), dropped_tokens: AtomicU32::new(0), life: Default::default(), life_inflight: Default::default(), x_scores: Default::default(), thesis: Default::default() })
+        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), inflight_tokens: AtomicU32::new(0), dropped_tokens: AtomicU32::new(0), dropped_watch: AtomicU32::new(0), life: Default::default(), life_inflight: Default::default(), x_scores: Default::default(), thesis: Default::default() })
     }
 
     fn create() -> FeedMsg {

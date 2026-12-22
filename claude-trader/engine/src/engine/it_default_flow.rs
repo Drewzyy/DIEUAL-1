@@ -163,7 +163,7 @@ pub async fn ctx_and_rpc_db(node: &FakeNode, kv_before: &[(&str, &str)], db: Arc
     let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc.clone(), ShieldOpts { relax_egress: false }, rc);
     let mon = Arc::new(MonitorState::default());
     mon.connected.store(true, Ordering::Relaxed);
-    (Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon, chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), inflight_tokens: AtomicU32::new(0), dropped_tokens: AtomicU32::new(0), life: Default::default(), life_inflight: Default::default(), x_scores: Default::default(), thesis: Default::default() }), rpc)
+    (Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon, chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), inflight_tokens: AtomicU32::new(0), dropped_tokens: AtomicU32::new(0), dropped_watch: AtomicU32::new(0), life: Default::default(), life_inflight: Default::default(), x_scores: Default::default(), thesis: Default::default() }), rpc)
 }
 
 /// A launch event for coin number `n` (a real create message with its own addresses).

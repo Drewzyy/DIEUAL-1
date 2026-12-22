@@ -61,11 +61,49 @@ pub struct ResourceUse {
     pub coins_tracked: usize,
     pub trades_stored: usize,
     pub life_coins: usize,
+    /// Estimated Helius credits used today and the daily budget (0 when the count is not available).
+    pub helius_credits: f64,
+    pub helius_budget: f64,
     pub line: String,
+}
+
+/// "Helius use today: 12,400 credits (est.) of 25,000."
+pub fn helius_line(credits: f64, budget: f64) -> String {
+    let n = group(credits.round() as i64);
+    if budget > 0.0 {
+        format!("Helius use today: {n} credits (est.) of {}.", group(budget.round() as i64))
+    } else {
+        format!("Helius use today: {n} credits (est.).")
+    }
+}
+
+fn group(n: i64) -> String {
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
 }
 
 /// The plain line shown in Settings: "Engine memory 142 MB, database 36 MB, 24 events a second."
 pub fn line(r: &ResourceUse) -> String {
     let ram = if r.ram_mb > 0.0 { format!("{:.0} MB", r.ram_mb) } else { "unknown".to_string() };
-    format!("Engine memory {ram}, database {:.0} MB, {:.0} events a second ({:.0} reach the screen).", r.db_mb, r.events_per_sec, r.sent_per_sec)
+    format!("Engine memory {ram}, database {:.0} MB, {:.0} events a second ({:.0} reach the screen). {}", r.db_mb, r.events_per_sec, r.sent_per_sec, helius_line(r.helius_credits, r.helius_budget))
+}
+
+#[cfg(test)]
+mod helius_line_tests {
+    use super::*;
+
+    #[test]
+    fn the_resource_line_ends_with_the_helius_estimate() {
+        assert_eq!(helius_line(12_400.4, 25_000.0), "Helius use today: 12,400 credits (est.) of 25,000.");
+        assert_eq!(helius_line(0.0, 0.0), "Helius use today: 0 credits (est.).");
+        let r = ResourceUse { ram_mb: 100.0, db_mb: 20.0, events_per_sec: 5.0, sent_per_sec: 2.0, helius_credits: 1234.0, helius_budget: 25_000.0, ..Default::default() };
+        assert!(line(&r).ends_with("Helius use today: 1,234 credits (est.) of 25,000."), "{}", line(&r));
+    }
 }

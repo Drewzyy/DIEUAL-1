@@ -65,6 +65,8 @@ pub struct Shield {
     /// At most 2 funder lookups at a time, and none while the RPC is rate limiting us.
     funder_sem: tokio::sync::Semaphore,
     funder_backoff_until_ms: std::sync::atomic::AtomicI64,
+    /// Holder lists read from the chain, by coin (90 s): one read of 2 node calls per coin, whichever lane asks.
+    holders_cache: std::sync::Mutex<std::collections::HashMap<String, (Vec<rules::Holder>, i64)>>,
 }
 
 /// What the RugCheck step decides for a coin that would otherwise be picked.
@@ -146,7 +148,7 @@ impl Shield {
 
     /// A Shield that shares an existing RugCheck client (the app makes one and hands it to every Shield).
     pub fn with_rugcheck(cfg: Config, db: Arc<Db>, rpc: Arc<Rpc>, opts: ShieldOpts, rugcheck: Arc<net::RugCheck>) -> Self {
-        Shield { cfg, db, rpc, rugcheck, http: crate::net::http_client(), opts, holders_stub: std::sync::Mutex::new(None), funder_sem: tokio::sync::Semaphore::new(2), funder_backoff_until_ms: Default::default() }
+        Shield { cfg, db, rpc, rugcheck, http: crate::net::http_client(), opts, holders_stub: std::sync::Mutex::new(None), funder_sem: tokio::sync::Semaphore::new(2), funder_backoff_until_ms: Default::default(), holders_cache: Default::default() }
     }
 
     /// Start the RugCheck request for a coin in the background and return a handle to watch. It retries after 3, 8 and 15 s
@@ -431,7 +433,24 @@ impl Shield {
         let stub = self.holders_stub.lock().unwrap().clone();
         let fetched = match stub {
             Some(r) => Ok(r),
-            None => timeout(Duration::from_secs(6), self.rpc.top_holders(mint, supply)).await,
+            // one holder read per coin for a while, whichever lane or fallback asks (2 node calls each)
+            None => {
+                let hit = self.holders_cache.lock().unwrap().get(mint).filter(|(_, at)| now_ms() - *at < 90_000).map(|(h, _)| h.clone());
+                match hit {
+                Some(h) => Ok(Ok(h)),
+                None => {
+                    let r = timeout(Duration::from_secs(6), self.rpc.top_holders(mint, supply)).await;
+                    if let Ok(Ok(h)) = &r {
+                        let mut g = self.holders_cache.lock().unwrap();
+                        if g.len() > 500 {
+                            g.clear();
+                        }
+                        g.insert(mint.to_string(), (h.clone(), now_ms()));
+                    }
+                    r
+                }
+                }
+            }
         };
         match fetched {
             Ok(Ok(h)) => {

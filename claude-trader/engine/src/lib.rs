@@ -3,6 +3,7 @@
 pub mod config;
 pub mod curve;
 pub mod credits;
+pub mod diagnostics;
 pub mod replay;
 pub mod trader;
 pub mod report;

@@ -1186,7 +1186,14 @@ export interface CurriculumView {
   demo: boolean;
 }
 
-export interface ResourceUse { ramMb: number; dbMb: number; eventsPerSec: number; sentPerSec: number; coinsTracked: number; tradesStored: number; lifeCoins: number; line: string }
+export interface ResourceUse { ramMb: number; dbMb: number; eventsPerSec: number; sentPerSec: number; coinsTracked: number; tradesStored: number; lifeCoins: number; heliusCredits?: number; heliusBudget?: number; line: string }
+
+/** Helius use today, counted on this computer (an estimate; the Helius dashboard has the real number). */
+export interface HeliusUsage {
+  estimate: boolean; totalCredits: number; rpcCredits: number; rpcCalls: number; streamMb: number; streamCredits: number; connections: number;
+  budget: number; level: number; levelText: string; freePerDay: number;
+  top: { method: string; calls: number; credits: number }[];
+}
 
 /** Strategy Lab, "Same trade, different exits" (paper only). Mirrors engine/src/twins.rs. */
 export interface TwinLine {

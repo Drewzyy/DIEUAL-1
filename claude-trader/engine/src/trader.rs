@@ -565,6 +565,11 @@ impl Trader {
     // ------------------------------------------------------------ the market mode and lane options (SPEC 6e)
 
     /// The SOL price in USD: the latest reading of the market mode loop, else the one read at start.
+    /// What the node did with our calls (None when no node is in use).
+    pub fn rpc_outcomes(&self) -> Option<Arc<crate::rpc::CallOutcomes>> {
+        self.rpc.as_ref().map(|r| r.outcomes.clone())
+    }
+
     /// The Helius daily-budget level (normal while no node is in use).
     pub fn credit_level(&self) -> crate::credits::Level {
         self.rpc.as_ref().map(|r| r.meter.level()).unwrap_or(crate::credits::Level::Normal)
