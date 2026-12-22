@@ -4,6 +4,7 @@ import { api } from "../source";
 import type { MoveCheck, StorageView } from "../source";
 import { openSection } from "../nav";
 import { ProgressBar } from "./UpdateUi";
+import BrainTransfer from "./BrainTransfer";
 
 const err = (e: unknown) => String(e instanceof Error ? e.message : e);
 
@@ -230,6 +231,7 @@ export function StorageSection({ openPositions, compact }: { openPositions: numb
       </div>
         </>
       )}
+      <BrainTransfer />
       {dialog && <MoveDialog view={v} openPositions={openPositions} onClose={() => { setDialog(false); load(); }} />}
     </div>
   );

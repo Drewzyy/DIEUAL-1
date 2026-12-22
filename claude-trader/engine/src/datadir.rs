@@ -80,7 +80,7 @@ impl DataLayout {
     }
     /// Names directly under the root that [`delete_old`] may remove (never anything else).
     fn known_items() -> &'static [&'static str] {
-        &["claude-trader.db", "pattern-memory.sqlite", "claude-trader.db-wal", "claude-trader.db-shm", "paper-logs", "recordings", "chrome-extension", "logs", "cache", "webview", "webview-boot"]
+        &["claude-trader.db", "pattern-memory.sqlite", "claude-trader.db-wal", "claude-trader.db-shm", "paper-logs", "recordings", "chrome-extension", "logs", "cache", "webview", "webview-boot", "backups", "imported-vault"]
     }
 }
 

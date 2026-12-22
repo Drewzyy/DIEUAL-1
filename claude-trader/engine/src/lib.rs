@@ -67,5 +67,6 @@ pub mod launch_boost;
 pub mod deployers;
 pub mod sweep;
 pub mod boost_lane;
+pub mod brain;
 pub mod block0;
 pub mod insights;

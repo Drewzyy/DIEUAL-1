@@ -262,6 +262,14 @@ async fn a_fresh_install_with_the_shipped_config_opens_explorer_and_momentum_pap
     let why: Vec<String> = coins.iter().flat_map(|c| why_not(&ctx, &c.mint)).collect();
     assert!(ex >= 1, "the explorer opened no paper position. Decisions:\n{}", why.join("\n"));
     assert!(mo >= 1, "the momentum lane opened no paper position. Decisions:\n{}", why.join("\n"));
+    // "Why no trades?" on the same database counts that hour and says it is working
+    let now = crate::rpc::now_ms();
+    let inputs = diagnostics_inputs(&ctx.trader, Some(ctx.as_ref()), &ctx.db, "https://mainnet.helius-rpc.com/?api-key=abcdef123456", now);
+    let d = crate::diagnostics::build(&ctx.db, now, &inputs);
+    let stage = |label: &str| d.stages.iter().find(|s| s.label == label).map(|s| s.count).unwrap_or(-1);
+    assert!(stage("Coins seen") >= 4 && stage("Coins whose chain checks ran") >= 1, "{:?}", d.stages);
+    assert!(d.fills >= 2 && d.lanes.iter().any(|l| l.lane == "explorer" && l.fills >= 1), "{:?} {:?}", d.fills, d.lanes);
+    assert!(!crate::diagnostics::report_text(&d, &inputs).contains("abcdef123456"));
 }
 
 #[tokio::test]
@@ -388,4 +396,24 @@ async fn a_database_made_by_the_fresh_install_of_v0_1_85_and_upgraded_still_trad
     // the learning rows the explorer writes landed in tables that exist on the upgraded database
     let n: i64 = ctx.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM lm_samples", [], |r| r.get(0)).unwrap());
     assert!(n >= 1);
+}
+
+#[tokio::test]
+async fn coins_that_never_got_going_are_let_go_and_busy_ones_stay_watched() {
+    let node = FakeNode::start().await;
+    let ctx = ctx_for(&node, &[]).await;
+    let busy = launch(1, &node);
+    let t0 = busy_stream(&ctx, &busy, 200);
+    life_register(&ctx, &busy, t0, ShieldVerdict::Unchecked, t0 + 1_800_000);
+    for n in 2..5 {
+        let quiet = launch(n, &node);
+        life_register(&ctx, &quiet, now_ms() - 200_000, ShieldVerdict::Unchecked, now_ms() + 1_600_000);
+    }
+    let fresh = launch(5, &node);
+    life_register(&ctx, &fresh, now_ms() - 10_000, ShieldVerdict::Unchecked, now_ms() + 1_790_000);
+    watch_tick(&ctx, now_ms());
+    let book = ctx.life.lock().unwrap();
+    assert!(book.contains_key(&busy.mint) && book.contains_key(&fresh.mint), "a coin people buy and a brand new coin are kept");
+    assert_eq!((book.len(), ctx.dropped_watch.load(Ordering::Relaxed)), (2, 3), "the three quiet coins are let go");
+    assert!(chain_check_min_trades(crate::credits::Level::Normal) < chain_check_min_trades(crate::credits::Level::Saving));
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 
+mod brain;
 mod startup;
 mod storage;
 mod uistate;
@@ -697,7 +698,10 @@ pub fn run() {
             storage::storage_move,
             storage::storage_first_run,
             storage::storage_delete_old,
-            storage::storage_keep_old
+            storage::storage_keep_old,
+            brain::brain_export,
+            brain::brain_check,
+            brain::brain_import
         ])
         .setup(|app| {
             let handle = app.handle().clone();

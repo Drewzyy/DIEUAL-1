@@ -143,7 +143,7 @@ impl Rpc {
     pub fn new(url: &str, per_sec: f64) -> Self {
         Rpc { url: std::sync::RwLock::new(url.to_string()), http: http_client(), limiter: Limiter::new(per_sec), meter: Arc::new(crate::credits::CreditMeter::default()), outcomes: Default::default() }
     }
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         self.url.read().unwrap().clone()
     }
     /// Hot swap: later calls go to the new endpoint (a saved Helius key takes effect without a restart).

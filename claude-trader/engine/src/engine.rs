@@ -572,6 +572,13 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 None => serde_json::json!({"enabled": false, "files": 0, "bytes": 0, "off": true}).to_string(),
             },
             // Settings > Advanced: the Resource use line
+            // Dashboard, "Why no trades?": the last hour stage by stage (`diagnostics`, JSON) and the same as text to copy (`diagnostics-report`)
+            c @ ("diagnostics" | "diagnostics-report") => {
+                let now = now_ms();
+                let inputs = diagnostics_inputs(&tr, slot.get().map(|c| c.as_ref()), &db2, &rpc2.url(), now);
+                let d = crate::diagnostics::build(&db2, now, &inputs);
+                if c == "diagnostics" { serde_json::to_string(&d).unwrap_or_default() } else { crate::diagnostics::report_text(&d, &inputs) }
+            }
             "resource-use" => {
                 let (ev, sent) = hub2.rates();
                 let mut r = crate::resource::ResourceUse { ram_mb: crate::resource::rss_bytes().map(|b| b as f64 / 1_048_576.0).unwrap_or(0.0), db_mb: db2.size_bytes() as f64 / 1_048_576.0, events_per_sec: ev, sent_per_sec: sent, coins_tracked: tr.feed.store.active(), trades_stored: tr.feed.store.total_trades(), life_coins: slot.get().map(|c| c.life.lock().unwrap().len()).unwrap_or(0), helius_credits: tr.feed.stats.meter.today(now_ms()).total, helius_budget: tr.feed.stats.meter.budget(), line: String::new() };
@@ -856,6 +863,45 @@ fn feed_mode_saved(db: &Db, cfg: &Config) -> bool {
         Some("all") => true,
         Some("curve") => false,
         _ => cfg.feed.all_trades,
+    }
+}
+
+/// The live state the "Why no trades?" report needs, next to what the database holds.
+fn diagnostics_inputs(tr: &Trader, ctx: Option<&Ctx>, db: &Db, node_url: &str, now: i64) -> crate::diagnostics::Inputs {
+    use std::sync::atomic::Ordering::Relaxed;
+    let feed = &tr.feed;
+    let st = &feed.stats;
+    let last = st.last_trade_ms.load(Relaxed);
+    let ago = |ms: i64| (ms > 0).then(|| (now - ms).max(0) / 1000);
+    let o = tr.rpc_outcomes();
+    let n = |f: fn(&crate::rpc::CallOutcomes) -> &std::sync::atomic::AtomicU64| o.as_deref().map(|x| f(x).load(Relaxed)).unwrap_or(0);
+    let trades_up = feed.connected.load(Relaxed);
+    crate::diagnostics::Inputs {
+        version: db.kv_get("app.last_version").unwrap_or_default(),
+        crypto_on: tr.crypto_enabled(),
+        paper: tr.cfg.mode == crate::config::Mode::Paper,
+        killed: tr.is_killed(),
+        updating: tr.is_updating(),
+        coins_feed: ctx.map(|c| c.mon.connected.load(Relaxed)).unwrap_or(false),
+        trades_feed: trades_up,
+        last_trade_ago_s: ago(last),
+        trades_last_hour: st.trades_last_minutes(now, 60) as u64,
+        watched: feed.store.held() as u32,
+        feed_warning: if trades_up { String::new() } else { crate::net::mask(&st.last_error()) },
+        node: node_url.to_string(),
+        helius_key: node_url.contains("helius") && node_url.contains("api-key="),
+        node_ok: n(|x| &x.ok),
+        node_shed: n(|x| &x.shed),
+        node_limited: n(|x| &x.limited),
+        node_failed: n(|x| &x.failed),
+        node_limited_ago_s: o.as_deref().and_then(|x| ago(x.last_limited_ms.load(Relaxed))),
+        node_shed_ago_s: o.as_deref().and_then(|x| ago(x.last_shed_ms.load(Relaxed))),
+        credits: st.meter.today(now).total,
+        budget: st.meter.budget(),
+        level: st.meter.refresh(now) as u8,
+        open_positions: tr.open_count(),
+        learning_on: tr.lane_enabled(&tr.cfg.learning_mode.explorer.style),
+        paper_unlimited: tr.cfg.paper.max_learning,
     }
 }
 

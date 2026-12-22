@@ -188,7 +188,7 @@ export function manualEntries(): SearchEntry[] {
     simple("extension", "Chrome extension", "Status and pairing of the Chrome extension.", "chrome browser pair pairing code unpair side panel install extension"),
     simple("followed", "Followed X accounts", "Accounts you trust to name coins early. Only a thesis signal, never a buy by itself.", "x twitter follow kol handle account thesis"),
     simple("connectors", "Obsidian, Discord and webhook", "Optional links that copy recorded facts to other apps. They cannot place a trade.", "obsidian vault notes discord webhook notify alert connector markdown"),
-    simple("datafolder", "Data folder", "Where the app keeps its database, logs and recordings. You can move it.", "storage disk drive path move folder files"),
+    simple("datafolder", "Data folder", "Where the app keeps its database, logs and recordings. You can move it.", "storage disk drive path move folder files export import brain backup transfer windows mac"),
     simple("tips", "Tips and help", "Plain explanations, a glossary and the walkthrough.", "help glossary walkthrough guide explain faq"),
     adv("strategies", "strategies", "Strategies table", "Every lane with an on or off switch, its status and its trades. Click a lane for its settings.", "lanes lane strategy on off switch resume pause"),
     adv("risk", "fillpreset", "Paper fill realism preset", "Optimistic, Realistic or Harsh: how often pretend trades fail and how late they fill.", "paper fill failure slippage delay preset harsh optimistic realistic"),

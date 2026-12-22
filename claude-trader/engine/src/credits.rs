@@ -107,7 +107,7 @@ impl CreditMeter {
         let ws_mb = g.ws_bytes as f64 / 1e6;
         let ws_credits = ws_mb * CREDITS_PER_MB + g.connects as f64 * CREDITS_PER_CONNECTION;
         let mut by: Vec<(String, u64, f64)> = g.by_method.iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect();
-        by.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        by.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         Today { calls: g.calls, rpc_credits: g.rpc_credits, ws_mb, ws_credits, connects: g.connects, total: g.rpc_credits + ws_credits, by_method: by }
     }
     pub fn budget(&self) -> f64 {
@@ -210,7 +210,7 @@ mod tests {
         assert!((t.rpc_credits - 20.0).abs() < 1e-9);
         assert!((t.ws_credits - 41.0).abs() < 1e-9, "{}", t.ws_credits);
         assert!((t.total - 61.0).abs() < 1e-9);
-        assert_eq!(t.by_method[0].0, "getProgramAccounts");
+        assert_eq!((t.by_method[0].0.as_str(), t.by_method[1].0.as_str()), ("getAccountInfo", "getProgramAccounts"), "equal cost: by name");
         // saved and restored the same day, forgotten the next day
         let s = m.save_json(now);
         let m2 = CreditMeter::default();

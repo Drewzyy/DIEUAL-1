@@ -1,4 +1,5 @@
 import type { Funnel, FeedHealth } from "../types";
+import DiagnosticsSection from "./Diagnostics";
 import type { EngineState } from "../useEngine";
 import { reasonLabel } from "../reasons";
 import { exploreText, lastTradeText, perDayText, quietText, sortLanes, topBlockerText } from "../flowText";
@@ -170,6 +171,7 @@ export function FunnelCard({ engine }: { engine: EngineState }) {
           <FlowSection flow={engine.flow} />
         </>
       )}
+      <DiagnosticsSection />
     </section>
   );
 }

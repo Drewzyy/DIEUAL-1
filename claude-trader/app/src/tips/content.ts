@@ -109,6 +109,7 @@ export function buildSteps(c: Config): Step[] {
         "This card counts today's real coins at each step: seen, blocked by Scam Shield (with the top reasons), watched and scored, best score, and picked or bought.",
         "It also shows which rule stopped the best-scoring coins, so you can see whether the app is too strict, the market is quiet, or something is broken.",
         "If it says coins were watched but not one buy or sell was seen, the buy/sell data is not arriving. Look at the red bar at the top and at Settings > Connections.",
+        "Last 60 minutes, below it, says in one sentence what most likely explains a quiet hour. Copy diagnostics report makes a text with no keys in it that you can paste or screenshot when you ask for help.",
       ],
       good: "Most coins stop at Scam Shield, a few reach scoring, and the best ones are stopped by a clear rule.",
       bad: "A red warning that no buy/sell data is arriving. Every coin scores 0 until that is fixed.",
@@ -224,6 +225,7 @@ export function buildTopics(c: Config): Topic[] {
     {
       id: "basics", title: "The basics", intro: "What is going on, in plain words.",
       entries: [
+        { q: "How do I move what the bot learned to another computer?", a: ["In Settings, open Data folder and press Export brain. Copy the file to the other computer and press Import brain there. It works from a Mac to Windows and back.", "Keys, passwords and the Chrome pairing are never in the file, so save your keys and pair Chrome again on the new computer."] },
         { q: "What is pump.fun?", a: ["A site where anyone can create a coin in seconds, with no code and almost no cost. Thousands launch every day. Nearly all are jokes or scams."] },
         { q: "What is a bonding curve?", a: ["A formula that sets the price. Early buyers pay little. Each buy pushes the price up, and each sell pushes it down.", "There is no order book. You trade against the curve itself."] },
         { q: "What is graduation or migration?", a: [`When about ${GRADUATION_SOL} SOL has been paid into a coin's curve, it graduates. Its liquidity moves to a normal exchange pool (PumpSwap).`, "Few coins get there. This app sells before that point, so it never holds through the move."] },

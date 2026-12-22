@@ -1,4 +1,5 @@
 import type { StockKeys, StockConnTest, TwinTable, ConnName, ConnStatus, NotifyEvents, BackfillResult, BuildInfo, Config, ConnTest, EngineEvent, KeyStatus, StartupView, ExtTest, FeedMode, XSettings, UpdateCheck, UpdaterInfo, VaultSettings, VaultStatus, VaultTest } from "./types";
+import type { BrainCheck, BrainImportReport, BrainMode, BrainSummary } from "./brainText";
 import { demoEvents, demoUpdate } from "./demo";
 import defaultConfig from "../../config.json";
 
@@ -221,6 +222,12 @@ export interface Api {
   storageKeepOld(): Promise<void>;
   storageShowFolder(): Promise<void>;
   storageAckExtension(): Promise<void>;
+  // ---- Export and import of everything learned (one file, no keys)
+  brainPickExport(): Promise<string | null>;
+  brainPickImport(): Promise<string | null>;
+  brainExport(dest: string, opts: { patternMemory: boolean; vault: boolean }): Promise<BrainSummary>;
+  brainCheck(path: string): Promise<BrainCheck>;
+  brainImport(path: string, mode: BrainMode): Promise<BrainImportReport>;
 }
 
 export interface StorageItem {
@@ -357,6 +364,18 @@ function tauriApi(): Api {
     storageKeepOld: () => call("storage_keep_old"),
     storageShowFolder: () => call("storage_show_folder"),
     storageAckExtension: () => call("storage_ack_extension"),
+    brainPickExport: async () => {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      return await save({ title: "Save the brain file", defaultPath: "claude-trader.ctbrain", filters: [{ name: "Claude Trader brain", extensions: ["ctbrain"] }] });
+    },
+    brainPickImport: async () => {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const r = await open({ multiple: false, title: "Choose the brain file", filters: [{ name: "Claude Trader brain", extensions: ["ctbrain"] }] });
+      return typeof r === "string" ? r : null;
+    },
+    brainExport: (dest, opts) => call("brain_export", { dest, opts }),
+    brainCheck: (path) => call("brain_check", { path }),
+    brainImport: (path, mode) => call("brain_import", { path, mode }),
     notifyStatus: () => call("notify_status"),
     notifySave: (conn, fields) => call("notify_save", { conn, fields }),
     notifyRemove: (conn) => call("notify_remove", { conn }),
@@ -528,6 +547,11 @@ function localApi(demo: boolean): Api {
     storageKeepOld: async () => {},
     storageShowFolder: async () => {},
     storageAckExtension: async () => {},
+    brainPickExport: async () => { needApp(); return "D:\\claude-trader.ctbrain"; },
+    brainPickImport: async () => { needApp(); return "D:\\claude-trader.ctbrain"; },
+    brainExport: async (dest) => { needApp(); return { ...demoBrain(dest) }; },
+    brainCheck: async (path) => { needApp(); return { summary: demoBrain(path), openPositions: 0 }; },
+    brainImport: async () => { needApp(); throw new Error("DEMO: nothing was imported."); },
     pickFolder: async () => (demo ? "C:\\Users\\You\\Documents\\My Vault" : null),
     notifyStatus: async () => demoConns,
     notifySave: async (conn, fields) => {
@@ -660,6 +684,10 @@ function localApi(demo: boolean): Api {
 
 const demoQ = (k: string) => new URLSearchParams(window.location.search).get(k);
 const DEMO_ROOT = "C:\\Users\\You\\AppData\\Roaming\\app.claudetrader.desktop";
+
+function demoBrain(file: string): BrainSummary {
+  return { file, format: 1, schema: 2, appVersion: "0.1.99", os: "macos", createdMs: Date.now(), items: [{ label: "Closed paper trades (crypto)", count: 412 }], patternMemory: false, vaultFiles: 0, bytes: 2_400_000 };
+}
 
 function demoStorage(): StorageView {
   const moved = demoQ("moved") === "1";
