@@ -264,7 +264,7 @@ export function buildTopics(c: Config): Topic[] {
     {
       id: "costs", title: "Costs and prices", intro: "Why small trades are hard.",
       entries: [
-        { q: "Fees", a: [`The app assumes about ${d.roundTrip.toFixed(1)}% round trip (pump.fun ${c.fees.modelPumpFunPctPerSide}% and PumpPortal ${c.fees.pumpPortalPctPerSide}% each way). The real rates may differ and are to be checked before live.`] },
+        { q: "Fees", a: [`The app assumes about ${d.roundTrip.toFixed(1)}% round trip (pump.fun ${c.fees.modelPumpFunPctPerSide}% and PumpPortal ${c.fees.pumpPortalPctPerSide}% (its Lightning rate) each way). The real rates may differ and are to be checked before live.`] },
         { q: "Priority fee", a: ["A small tip paid to get your transaction processed sooner. Too low and it may fail or arrive late. Too high and it eats the profit. The app caps it."] },
         { q: "Slippage", a: ["The gap between the price you expected and the price you got. On thin coins the price can move between your click and the fill."] },
         { q: "Why fees eat small trades", a: [`Fixed costs hit small trades hardest. The app buys ${c.risk.minTradeSol} to ${c.risk.maxTradeSol} SOL per trade and refuses a trade if the first profit target would not clear fees by a safe margin.`] },

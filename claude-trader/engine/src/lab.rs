@@ -81,7 +81,13 @@ pub struct LabLane {
     /// Newest 30% of trades, judged once with the promotion rule.
     pub holdout_ok: bool,
     pub holdout_note: String,
+    /// The fast fill again with PumpPortal's cheaper Local rate (`CHEAP_PORTAL_PCT`). None when the configured rate is already as low.
+    #[serde(default)]
+    pub cheap: Option<Board>,
 }
+
+/// PumpPortal's fee per side for trades you sign yourself (Local), percent. The configured default is the dearer Lightning rate.
+pub const CHEAP_PORTAL_PCT: f64 = 0.5;
 
 /// Why the picker's score sits low, from the same recording (the first thing the Lab shows when the main lane never trades).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -177,6 +183,7 @@ pub fn lab_lane(fast: &BtReport, slow: &BtReport, min_trades: u32, resamples: u3
         drift_25s_pct: fast.drift.mean_25s_pct,
         holdout_ok: fast.holdout_ok,
         holdout_note: fast.holdout_note.clone(),
+        cheap: None,
     }
 }
 
@@ -486,11 +493,17 @@ impl Lab {
         let delays = lab.delays_ms.clone();
         let fast_delay = delays[0];
         let slow_delay = *delays.last().unwrap_or(&fast_delay);
-        // headline delay and the slow one (the same run twice when only one delay is set)
-        let mut want: Vec<i64> = vec![fast_delay];
+        // headline delay and the slow one (the same run twice when only one delay is set), plus the fast one at the cheaper
+        // PumpPortal rate: (delay, cheap rate)
+        let mut want: Vec<(i64, bool)> = vec![(fast_delay, false)];
         if slow_delay != fast_delay {
-            want.push(slow_delay);
+            want.push((slow_delay, false));
         }
+        if cfg.fees.pump_portal_pct_per_side > CHEAP_PORTAL_PCT {
+            want.push((fast_delay, true));
+        }
+        let mut cheap_cfg = cfg.clone();
+        cheap_cfg.fees.pump_portal_pct_per_side = CHEAP_PORTAL_PCT;
         self.set(|v| {
             v.files = rec.files as u32;
             v.launches = rec.launches.len() as u32;
@@ -505,7 +518,7 @@ impl Lab {
             v.score_check = Some(score_check(&rec, cfg));
         });
         self.emit();
-        let jobs: Vec<(usize, i64)> = lanes.iter().enumerate().flat_map(|(i, _)| want.iter().map(move |d| (i, *d))).collect();
+        let jobs: Vec<(usize, i64, bool)> = lanes.iter().enumerate().flat_map(|(i, _)| want.iter().map(move |(d, c)| (i, *d, *c))).collect();
         let done: Vec<AtomicU32> = jobs.iter().map(|_| AtomicU32::new(0)).collect();
         let total_per_job = rec.launches.len().max(1) as u32;
         let results: Mutex<Vec<Option<BtReport>>> = Mutex::new(jobs.iter().map(|_| None).collect());
@@ -519,8 +532,8 @@ impl Lab {
                     if i >= jobs.len() || self.cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (li, delay) = jobs[i];
-                    let mut o = BtOpts::new(&lanes[li], cfg.clone());
+                    let (li, delay, cheap) = jobs[i];
+                    let mut o = BtOpts::new(&lanes[li], if cheap { cheap_cfg.clone() } else { cfg.clone() });
                     o.delay_ms = delay;
                     o.buy_fail_pct = lab.buy_fail_pct;
                     o.sell_fail_pct = lab.sell_fail_pct;
@@ -558,10 +571,12 @@ impl Lab {
         let rs = cfg.learning.bootstrap_resamples;
         let mut out = vec![];
         for (li, name) in lanes.iter().enumerate() {
-            let find = |d: i64| jobs.iter().position(|(l, dd)| *l == li && *dd == d).and_then(|i| res[i].as_ref());
-            let (Some(fast), Some(slow)) = (find(fast_delay), find(slow_delay)) else { continue };
+            let find = |d: i64, c: bool| jobs.iter().position(|j| *j == (li, d, c)).and_then(|i| res[i].as_ref());
+            let (Some(fast), Some(slow)) = (find(fast_delay, false), find(slow_delay, false)) else { continue };
             let _ = name;
-            out.push(lab_lane(fast, slow, lab.min_trades, rs));
+            let mut row = lab_lane(fast, slow, lab.min_trades, rs);
+            row.cheap = find(fast_delay, true).map(|r| lane_board(&r.trades, lab.min_trades, rs));
+            out.push(row);
         }
         // best first: promising lanes, then by mean return per trade
         out.sort_by(|a, b| {
@@ -664,6 +679,14 @@ pub fn lessons_text(v: &LabView) -> String {
         };
         s.push_str(&format!("| {} | {} | {:.1}% | {:+.4} | {:+.5} | {} | {:.4} | {ci} | {} | {:+.2}% per trade, {} |\n", l.name, b.trades, b.win_rate_pct, b.net_pnl_sol, b.avg_pnl_sol, b.profit_factor.map(|p| format!("{p:.2}")).unwrap_or_else(|| "n/a".into()), b.max_drawdown_sol, b.verdict_text, l.slow.mean_ret_pct, l.slow.verdict_text));
     }
+    if v.lanes.iter().any(|l| l.cheap.is_some()) {
+        s.push_str(&format!("\nThe table uses PumpPortal's Lightning rate. At the Local rate of {CHEAP_PORTAL_PCT}% per side (only if you sign trades yourself):\n"));
+        for l in &v.lanes {
+            if let Some(c) = l.cheap.as_ref().filter(|c| c.trades > 0) {
+                s.push_str(&format!("- {}: {:+.2}% per trade over {} trades, {}\n", l.name, c.mean_ret_pct, c.trades, c.verdict_text));
+            }
+        }
+    }
     s.push_str(&format!("\n{}\n", v.limits));
     if let Some(c) = &v.signal_card {
         s.push('\n');
@@ -746,6 +769,7 @@ mod tests {
         assert_eq!(row.slow.verdict, leaderboard::Verdict::Losing);
         assert_eq!((row.drift_signals, row.failed_buys), (7, 1));
         assert!((row.drift_25s_pct - 2.1).abs() < 1e-9);
+        assert_eq!(row.cheap, None, "filled in only by a run that replays the cheaper rate");
     }
 
     #[tokio::test]
@@ -865,7 +889,7 @@ mod tests {
 
     #[test]
     fn the_lessons_text_has_the_table_and_the_upper_bound_warning() {
-        let row = LabLane { lane: "grad-confirm".into(), name: "Graduation confirm".into(), delay_ms: 1000, board: leaderboard::board(&[], 30, 500), slow_delay_ms: 2500, slow: leaderboard::board(&[], 30, 500), coins: 10, rejected: 9, skipped_gap: 0, skipped_other: 0, failed_buys: 0, cost_rejected: 0, near_grad_skips: 0, drift_signals: 0, drift_1s_pct: 0.0, drift_25s_pct: 0.0, holdout_ok: false, holdout_note: String::new() };
+        let row = LabLane { lane: "grad-confirm".into(), name: "Graduation confirm".into(), delay_ms: 1000, board: leaderboard::board(&[], 30, 500), slow_delay_ms: 2500, slow: leaderboard::board(&[], 30, 500), coins: 10, rejected: 9, skipped_gap: 0, skipped_other: 0, failed_buys: 0, cost_rejected: 0, near_grad_skips: 0, drift_signals: 0, drift_1s_pct: 0.0, drift_25s_pct: 0.0, holdout_ok: false, holdout_note: String::new(), cheap: None };
         let t = lessons_text(&LabView { lanes: vec![row], limits: LIMITS.into(), range: "2026-11-27 to 2026-11-28".into(), ..Default::default() });
         assert!(t.contains("| Graduation confirm |") && t.contains("Not enough trades") && t.contains("upper bound"), "{t}");
     }

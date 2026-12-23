@@ -409,10 +409,10 @@ export const META: Record<string, Explain> = {
     "Leave at 0 unless trades keep missing. Typical tips are 0.001 to 0.01 SOL."
   ),
   "fees.pumpPortalPctPerSide": e(
-    "PumpPortal fee per side (%)",
+    "PumpPortal fee per side (%), Lightning rate",
     "The fee charged by the service that builds the trades, on each buy and each sell.",
-    "1.0 percent. This is the higher of the two published rates, so results are not too rosy.",
-    "Type a percentage. PumpPortal lists 0.5 percent for trades you sign yourself and 1 percent for its hosted wallet. We use 1 until checked."
+    "1.0 percent, PumpPortal's Lightning rate (their hosted wallet). It is the higher of the two published rates, so results are not too rosy.",
+    "Type a percentage. PumpPortal lists 0.5 percent for trades you sign yourself (Local) and 1 percent for its hosted wallet (Lightning). We use 1 until a live path is chosen; the Strategy Lab also shows each lane at 0.5."
   ),
   "fees.priorityMicroLamports": e(
     "Priority fee rate",

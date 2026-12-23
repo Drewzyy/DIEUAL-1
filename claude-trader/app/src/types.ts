@@ -815,6 +815,8 @@ export interface LabLane {
   drift25sPct: number;
   holdoutOk: boolean;
   holdoutNote: string;
+  /** The fast fill again at PumpPortal's 0.5% Local rate. */
+  cheap?: Board | null;
 }
 
 export interface ScoreCheck {

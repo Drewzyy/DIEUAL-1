@@ -2395,13 +2395,35 @@ pub struct PostGradBoost {
     pub poll_secs: u32,
     /// How long after a migration a coin is watched for the boost.
     pub detect_secs: u32,
-    /// PumpSwap fee per side (percent) in the paper fill.
+    /// A floor under the PumpSwap fee per side (percent) in the paper fill. 0 = the official market cap table alone
+    /// (`pumpswap_fee_pct`); a larger number is used when it is above the table's.
     pub pool_fee_pct_per_side: f64,
+}
+
+/// Total fee per side (creator + protocol + LP, percent) on a canonical PumpSwap pool by market cap in SOL, from the official
+/// table (pump-public-docs `docs/fees.png`, read 2026-12-23). Each row is (market cap from, percent).
+const PUMPSWAP_FEE_TIERS: [(f64, f64); 25] = [
+    (0.0, 1.25), (420.0, 1.20), (1470.0, 1.15), (2460.0, 1.10), (3440.0, 1.05), (4420.0, 1.00), (9820.0, 0.95), (14740.0, 0.90),
+    (19650.0, 0.85), (24560.0, 0.80), (29470.0, 0.75), (34380.0, 0.70), (39300.0, 0.65), (44210.0, 0.60), (49120.0, 0.55),
+    (54030.0, 0.53), (58940.0, 0.50), (63860.0, 0.48), (68770.0, 0.45), (73681.0, 0.43), (78590.0, 0.40), (83500.0, 0.38),
+    (88400.0, 0.35), (93330.0, 0.33), (98240.0, 0.30),
+];
+
+pub fn pumpswap_fee_pct(mcap_sol: f64) -> f64 {
+    PUMPSWAP_FEE_TIERS.iter().rev().find(|(from, _)| mcap_sol >= *from).map(|(_, pct)| *pct).unwrap_or(PUMPSWAP_FEE_TIERS[0].1)
+}
+
+impl PostGradBoost {
+    /// The pool fee per side for a coin priced at `spot` SOL per token (pump.fun supply is 1 billion). An unknown price pays
+    /// the dearest tier.
+    pub fn pool_fee_pct(&self, spot: f64) -> f64 {
+        pumpswap_fee_pct(spot * 1e9).max(self.pool_fee_pct_per_side)
+    }
 }
 
 impl Default for PostGradBoost {
     fn default() -> Self {
-        PostGradBoost { enabled: false, detect: true, style: "post-grad-boost".into(), size_sol: 0.1, entry_within_secs: 30, exit_after_secs: 300, stop_pct: 15.0, max_open: 2, min_observations: 3, poll_secs: 2, detect_secs: 300, pool_fee_pct_per_side: 0.25 }
+        PostGradBoost { enabled: false, detect: true, style: "post-grad-boost".into(), size_sol: 0.1, entry_within_secs: 30, exit_after_secs: 300, stop_pct: 15.0, max_open: 2, min_observations: 3, poll_secs: 2, detect_secs: 300, pool_fee_pct_per_side: 0.0 }
     }
 }
 

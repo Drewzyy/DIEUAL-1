@@ -313,9 +313,9 @@ impl BoostLane {
         self.observed().1 >= self.cfg.min_observations
     }
 
-    fn fixed_and_pct(&self) -> (f64, f64) {
+    fn fixed_and_pct(&self, spot: f64) -> (f64, f64) {
         let fm = FeeModel::from_fees(&self.fees);
-        (fm.priority_sol + fm.base_tx_sol + fm.jito_sol, self.cfg.pool_fee_pct_per_side + fm.portal_pct)
+        (fm.priority_sol + fm.base_tx_sol + fm.jito_sol, self.cfg.pool_fee_pct(spot) + fm.portal_pct)
     }
 
     /// One pass. `allow_new` is false while the kill switch or an update is on: no new entries, and open positions close.
@@ -388,7 +388,7 @@ impl BoostLane {
                 x.tried_entry = true;
             }
             let Some((x, y)) = pool.reserves() else { continue };
-            let (fixed, pct) = self.fixed_and_pct();
+            let (fixed, pct) = self.fixed_and_pct(pool.price);
             let Some((tokens, _avg, impact)) = amm_buy(x, y, self.cfg.size_sol, pct, fixed) else { continue };
             if impact > MAX_IMPACT_PCT {
                 continue;
@@ -423,7 +423,7 @@ impl BoostLane {
             // a pool we cannot read for a long time is closed at the last known value after twice the hold time
             let reason = reason.or(if pool.is_none() && now_ms - o.entry_ms >= self.cfg.exit_after_secs as i64 * 2000 { Some("no-price") } else { None });
             let Some(reason) = reason else { continue };
-            let (fixed, pct) = self.fixed_and_pct();
+            let (fixed, pct) = self.fixed_and_pct(spot);
             let out = match pool.as_ref().and_then(|p| p.reserves()) {
                 Some((x, y)) => amm_sell(x, y, o.tokens, pct, fixed),
                 None => 0.0,
@@ -482,6 +482,19 @@ mod tests {
             "meta": { "err": if err { json!({"InstructionError": [0, "Custom"]}) } else { Value::Null }, "innerInstructions": [ { "index": 0, "instructions": [ { "parsed": { "type": "burn", "info": { "mint": burn_mint, "amount": amount, "authority": "AUTH" } }, "program": "spl-token" } ] } ] },
             "transaction": { "signatures": [sig], "message": { "accountKeys": keys.iter().map(|k| json!({"pubkey": k})).collect::<Vec<_>>(), "instructions": [] } }
         })
+    }
+
+    #[test]
+    fn the_pool_fee_follows_the_official_market_cap_table() {
+        let c = PostGradBoost::default();
+        // a coin graduates near 411 SOL of market cap
+        assert_eq!(c.pool_fee_pct(411.0 / 1e9), 1.25);
+        assert_eq!(c.pool_fee_pct(420.0 / 1e9), 1.20);
+        assert_eq!(c.pool_fee_pct(1469.0 / 1e9), 1.20);
+        assert_eq!(c.pool_fee_pct(1470.0 / 1e9), 1.15);
+        assert_eq!(c.pool_fee_pct(200_000.0 / 1e9), 0.30);
+        assert_eq!(c.pool_fee_pct(0.0), 1.25, "an unknown price pays the dearest tier");
+        assert_eq!(PostGradBoost { pool_fee_pct_per_side: 2.0, ..c }.pool_fee_pct(411.0 / 1e9), 2.0);
     }
 
     #[test]
