@@ -1476,8 +1476,15 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         v
     };
     ctx.db.insert_score(now, &t.mint, &t.symbol, sc.score, picked, &gate_labels, trades.len() as u32, obs.unique_buyers);
+    let rejected_why = (!picked && !dip_eligible).then(|| if blocked_by.is_empty() { "not picked".to_string() } else { blocked_by.clone() });
     let mut features = EntryFeatures { score: sc.score, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
     launch_features(&lm, &mut features);
+    if let Some(why) = rejected_why {
+        // learning only: what this coin would have done with the standard exit. It is never bought.
+        let (_, x) = ctx.trader.lm_vector(&t.mint, &features, ctx.trader.market_mode().name(), now);
+        let coin = crate::labels::Coin { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve: t.bonding_curve_key.clone() };
+        ctx.trader.label_rejected(coin, &why, &x);
+    }
     thesis_features(thesis.as_ref(), &mut features, now);
     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: sc.score, features, size_factor };
     // A coin that scored high and was still not bought is a "missed coin": watch what it did for 5 minutes.

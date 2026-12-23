@@ -709,6 +709,52 @@ impl Curriculum {
         false
     }
 
+    /// The standard outcome of a sample arrived: the online model learns from it in O(1), and a refit starts when one is due.
+    /// Returns true when a background refit was started.
+    pub fn on_label(self: &Arc<Self>, sample_id: i64, ret: f64, now: i64) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let row = self.db.with_conn(|c| c.query_row("SELECT x FROM lm_samples WHERE position_id=? AND y IS NULL", params![sample_id], |r| r.get::<_, Vec<u8>>(0)).optional().ok().flatten());
+        let Some(x) = row.as_deref().and_then(blob_to_x) else { return false };
+        let win = ret > 0.0;
+        self.db.with_conn(|c| {
+            let _ = c.execute("UPDATE lm_samples SET y=?, ret=?, closed_ts=? WHERE position_id=?", params![win as i64, ret, now, sample_id]);
+        });
+        let due = {
+            let lm = self.cfg();
+            let mut due = false;
+            self.st(|s, m| {
+                m.update(&x, win, ret);
+                s.since_refit += 1;
+                if s.since_refit >= lm.refit_every && m.n >= lm.min_samples as u64 {
+                    due = true;
+                }
+            });
+            due
+        };
+        self.save_state();
+        if due && !self.refitting.swap(true, Ordering::AcqRel) {
+            let me = self.clone();
+            std::thread::Builder::new()
+                .name("lm-refit".into())
+                .spawn(move || {
+                    let _ = me.refit(now);
+                    me.refitting.store(false, Ordering::Release);
+                })
+                .ok();
+            return true;
+        }
+        false
+    }
+
+    /// A sample whose outcome could not be measured is dropped.
+    pub fn drop_sample(&self, sample_id: i64) {
+        self.db.with_conn(|c| {
+            let _ = c.execute("DELETE FROM lm_samples WHERE position_id=? AND y IS NULL", params![sample_id]);
+        });
+    }
+
     /// Stream rows `skip..skip+take` of the closed samples in time order, a chunk at a time (the database lock is released between
     /// chunks, and no more than one chunk is ever in memory).
     fn stream_rows(&self, skip: i64, take: i64, mut f: impl FnMut(&[f32; NF], bool, f64)) {

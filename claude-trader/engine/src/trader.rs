@@ -68,7 +68,7 @@ pub struct Trader {
     pub db: Arc<Db>,
     pub hub: Arc<Hub>,
     pub feed: TradeFeed,
-    rpc: Option<Arc<Rpc>>,
+    pub(crate) rpc: Option<Arc<Rpc>>,
     pub exec: Arc<dyn Executor>,
     pub learner: Arc<Learner>,
     fees: FeeModel,
@@ -80,7 +80,8 @@ pub struct Trader {
     pub replay: bool,
     /// Per lane: what the closed-trade part of its stats was computed from, and the result (recomputed only when a trade closed or the day changed).
     stats_cache: Mutex<HashMap<String, (StatsKey, LaneStats)>>,
-    feed_refs: Mutex<HashMap<String, u32>>,
+    pub(crate) labeller: crate::labels::Labeller,
+    pub(crate) feed_refs: Mutex<HashMap<String, u32>>,
     polled: Mutex<HashMap<String, (Curve, i64, bool)>>,
     /// When each coin's curve was last asked of the node, read or failed (one read per coin per gap, whatever the number of lanes and twins).
     polling: Mutex<HashMap<String, i64>>,
@@ -176,6 +177,7 @@ impl Trader {
         }
         let tuned0 = Tuned::from_config(&cfg);
         let unl = crate::risk::paper_unlimited(&cfg);
+        crate::labels::init(&db);
         let lanes = styles
             .iter()
             .map(|s| {
@@ -260,6 +262,7 @@ impl Trader {
             logs_dir,
             replay,
             stats_cache: Mutex::new(HashMap::new()),
+            labeller: Default::default(),
             feed_refs: Mutex::new(HashMap::new()),
             polled: Mutex::new(HashMap::new()),
             polling: Mutex::new(Default::default()),
@@ -873,6 +876,20 @@ impl Trader {
 
     // ------------------------------------------------------------ market data
 
+    /// The learning model's view of a coin at a decision. Every lane's vector carries the same curve-stage, flow and buyer numbers: a
+    /// lane that did not fill them in gets them from the coin's lifecycle here, so a missing value is never read as a zero.
+    pub fn lm_vector(&self, mint: &str, features: &EntryFeatures, mode: &str, now: i64) -> (EntryFeatures, [f32; crate::curriculum::NF]) {
+        let mut f = features.clone();
+        f.market_mode = mode.to_string();
+        if f.extra == crate::curriculum::ExtraFeatures::default() {
+            if let Some(ls) = self.feed.store.life_light(mint, now) {
+                f.extra = crate::curriculum::extras_from_life(&ls, ls.first_price, now - ls.first_ms);
+            }
+        }
+        let x = crate::curriculum::vectorize(&f);
+        (f, x)
+    }
+
     pub fn hold_feed(&self, mint: &str, curve: &str) {
         let mut g = self.feed_refs.lock().unwrap();
         let n = g.entry(mint.to_string()).or_insert(0);
@@ -1060,16 +1077,7 @@ impl Trader {
         // learning mode: the compact feature vector of this entry, and the learned score filter (once it proved itself on a holdout;
         // never for the explorer, never in live mode)
         let learning_lane = self.is_learning_lane(style);
-        let mut lm_feats = p.features.clone();
-        lm_feats.market_mode = mode.name().to_string();
-        // every lane's vector carries the same cheap curve-stage, flow and buyer numbers (the model is trained on all of them): a lane that
-        // did not fill them in gets them from the coin's lifecycle here, so a missing value is never read as a zero
-        if lm_feats.extra == crate::curriculum::ExtraFeatures::default() {
-            if let Some(ls) = self.feed.store.life_light(&p.mint, now) {
-                lm_feats.extra = crate::curriculum::extras_from_life(&ls, ls.first_price, now - ls.first_ms);
-            }
-        }
-        let lm_x = crate::curriculum::vectorize(&lm_feats);
+        let (lm_feats, lm_x) = self.lm_vector(&p.mint, &p.features, mode.name(), now);
         if !crate::learning::is_shadow(style) {
             if let Some(why) = self.learner.cur.gate(style, &lm_x) {
                 self.block(style, p, "LEARNED_SCORE", &why);

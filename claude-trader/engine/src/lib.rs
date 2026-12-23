@@ -58,6 +58,7 @@ pub mod recheck;
 pub mod allocator;
 pub mod twins;
 pub mod curriculum;
+pub mod labels;
 pub mod resource;
 pub mod stocks;
 

@@ -659,6 +659,14 @@ fn run_position_core(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<Result<Bt
     Some(Ok(BtTrade { mint: pos.mint.clone(), symbol: pos.symbol.clone(), entry_ms: fill_ms, exit_ms, size_sol: size, pnl_sol: pos.pnl_sol, ret: if size > 0.0 { pos.pnl_sol / size } else { 0.0 }, reason: pos.exit_reason.clone(), hold_secs: (exit_ms - fill_ms) as f64 / 1000.0, signal_ms: decision_ms, peak_pct: if pos.entry_price > 0.0 { (pos.peak_price / pos.entry_price - 1.0) * 100.0 } else { 0.0 }, reverted_sells }))
 }
 
+/// One buy at `decided_ms` judged by the standard exit (the random-control lane's), with the same fills as the replay.
+pub fn standard_trade(cfg: &Config, msg: &FeedMsg, trades: &[Trade], decided_ms: i64, delay_ms: i64) -> Option<BtTrade> {
+    let mut o = BtOpts::new(&cfg.strategies.random_control.style, cfg.clone());
+    o.delay_ms = delay_ms;
+    o.size_sol = cfg.strategies.random_control.size_sol;
+    run_position_core(&Coin { msg, t0: decided_ms, trades, launch_trades: &[], create_slot: None }, decided_ms, &o)?.ok()
+}
+
 /// Run one lane over a whole recording.
 pub fn run(rec: &Recording, o: &BtOpts) -> BtReport {
     run_with(rec, o, &|_, _| {}, &std::sync::atomic::AtomicBool::new(false))
