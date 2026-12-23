@@ -147,7 +147,7 @@ impl RiskState {
         self.unlimited
     }
 
-    fn no_stops(&self) -> bool {
+    pub(crate) fn no_stops(&self) -> bool {
         self.learning || self.unlimited
     }
 

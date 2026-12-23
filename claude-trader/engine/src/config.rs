@@ -632,6 +632,34 @@ impl Default for XBar {
     }
 }
 
+/// The one standard exit: the random-entry control lane trades it, and the recorded-coin labels are judged by it. Take all of it
+/// at +50%, stop at -30%, leave after 5 minutes. The insider exits (creator sell, whale, cabal dump, slow rug, migration) stay on.
+pub const STANDARD_TP_PCT: f64 = 50.0;
+pub const STANDARD_STOP_PCT: f64 = -30.0;
+pub const STANDARD_HOLD_SECS: u32 = 300;
+
+/// The random-entry control lane (paper only). It buys a random small share of the coins that pass the same checks as every
+/// other lane, at a random age, and sells by the standard exit. It is the baseline: a lane that does not beat it has shown
+/// nothing. It is not filtered by the learned score or the allocator, never paused for losing and not in the profit totals.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct RandomControl {
+    pub enabled: bool,
+    pub style: String,
+    /// Share of all coins that are picked, percent. Chosen from the coin's address, so live and replay pick the same ones.
+    pub sample_pct: f64,
+    pub min_age_secs: u32,
+    pub max_age_secs: u32,
+    pub size_sol: f64,
+    pub max_open: u32,
+}
+
+impl Default for RandomControl {
+    fn default() -> Self {
+        RandomControl { enabled: true, style: "random-control".into(), sample_pct: 2.0, min_age_secs: 60, max_age_secs: 600, size_sol: 0.1, max_open: 3 }
+    }
+}
+
 /// What the generic lane list needs to know about an added lane.
 #[derive(Debug, Clone)]
 pub struct ExtraLane {
@@ -729,6 +757,8 @@ pub struct Strategies {
     /// The existing momentum entry plus a trader preset, so the Lab can compare the presets.
     pub setuh_preset_momentum: PresetMomentum,
     pub tjr_preset_momentum: PresetMomentum,
+    /// The random-entry baseline every lane is compared with.
+    pub random_control: RandomControl,
     /// Meta detection (themes, active metas, the vamp guard).
     pub meta: MetaCfg,
     /// The Axiom preset numbers the traders state.
@@ -755,7 +785,7 @@ pub struct Strategies {
 
 impl Default for Strategies {
     fn default() -> Self {
-        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), meta_beta: MetaBeta::default(), meta_runner_dip: MetaRunnerDip::default(), x_thesis: XThesis::default(), setuh_preset_momentum: PresetMomentum::setuh(), tjr_preset_momentum: PresetMomentum::tjr(), meta: MetaCfg::default(), presets: PresetsCfg::default(), structure: StructureCfg::default(), recheck: RecheckCfg::default(), lane_options: Default::default(), momentum_ref: MomentumRef::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), allocator: AllocatorCfg::default(), lab: LabCfg::default() }
+        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), meta_beta: MetaBeta::default(), meta_runner_dip: MetaRunnerDip::default(), x_thesis: XThesis::default(), setuh_preset_momentum: PresetMomentum::setuh(), tjr_preset_momentum: PresetMomentum::tjr(), random_control: RandomControl::default(), meta: MetaCfg::default(), presets: PresetsCfg::default(), structure: StructureCfg::default(), recheck: RecheckCfg::default(), lane_options: Default::default(), momentum_ref: MomentumRef::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), allocator: AllocatorCfg::default(), lab: LabCfg::default() }
     }
 }
 
@@ -1222,7 +1252,13 @@ impl Strategies {
             x(&self.x_thesis.style, self.x_thesis.enabled, self.x_thesis.max_hold_seconds, self.x_thesis.max_open, self.x_thesis.size_sol),
             x(&self.setuh_preset_momentum.style, self.setuh_preset_momentum.enabled, self.setuh_preset_momentum.max_hold_seconds, self.setuh_preset_momentum.max_open, self.setuh_preset_momentum.size_sol),
             x(&self.tjr_preset_momentum.style, self.tjr_preset_momentum.enabled, self.tjr_preset_momentum.max_hold_seconds, self.tjr_preset_momentum.max_open, self.tjr_preset_momentum.size_sol),
+            x(&self.random_control.style, self.random_control.enabled, STANDARD_HOLD_SECS, self.random_control.max_open, self.random_control.size_sol),
         ]
+    }
+
+    /// Is this the random-entry control lane?
+    pub fn is_control(&self, style: &str) -> bool {
+        style == self.random_control.style
     }
 
     pub fn extra_lane(&self, style: &str) -> Option<ExtraLane> {
@@ -1243,7 +1279,7 @@ impl Strategies {
     /// Momentum-type lanes the "skip near graduation" experiment applies to: everything except graduation confirm and the deep sprint.
     pub fn near_graduation_applies(&self, style: &str, sprint_style: &str) -> bool {
         let base = style.strip_prefix("shadow-").unwrap_or(style);
-        base != self.grad_confirm.style && base != sprint_style
+        base != self.grad_confirm.style && base != sprint_style && !self.is_control(base)
     }
 
     /// Lanes switched on in the shipped config (the live switches in the app can still turn one off).
@@ -1304,7 +1340,11 @@ impl Strategies {
         e.momentum_death.min_buys_per_minute = 0.0;
         e.reserve_stops = None;
         e.ladder_trails = vec![];
-        if style == self.grad_confirm.style {
+        if self.is_control(style) {
+            e.max_hold_seconds = STANDARD_HOLD_SECS;
+            e.hard_stop_pct = STANDARD_STOP_PCT;
+            e.tranches = vec![Tranche { at_pct: STANDARD_TP_PCT, sell_pct: 100.0 }];
+        } else if style == self.grad_confirm.style {
             let g = &self.grad_confirm;
             e.max_hold_seconds = g.max_hold_seconds;
             // "progress" is real SOL / 85, so N points of progress are N * 0.85 SOL

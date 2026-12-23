@@ -46,6 +46,7 @@ pub fn lane_label(style: &str) -> String {
         "x-thesis" => "X thesis (followed accounts)".into(),
         "setuh-preset-momentum" => "Momentum, Setuh preset".into(),
         "tjr-preset-momentum" => "Momentum, TJR and Insentos preset".into(),
+        "random-control" => "Random entry (control)".into(),
         "shadow" => "Test lane".into(),
         other => other.into(),
     }
@@ -84,6 +85,9 @@ pub struct LabLane {
     /// The fast fill again with PumpPortal's cheaper Local rate (`CHEAP_PORTAL_PCT`). None when the configured rate is already as low.
     #[serde(default)]
     pub cheap: Option<Board>,
+    /// This lane minus the random-entry control over the same hours. None for the control itself or with too few trades.
+    #[serde(default)]
+    pub vs_control: Option<leaderboard::VsControl>,
 }
 
 /// PumpPortal's fee per side for trades you sign yourself (Local), percent. The configured default is the dearer Lightning rate.
@@ -157,9 +161,12 @@ pub struct LabView {
     pub limits: String,
 }
 
+fn bt_points(trades: &[backtest::BtTrade]) -> Vec<Point> {
+    trades.iter().map(|t| Point { ts: t.exit_ms, pnl_sol: t.pnl_sol, ret: t.ret }).collect()
+}
+
 fn lane_board(trades: &[backtest::BtTrade], min_trades: u32, resamples: u32) -> Board {
-    let pts: Vec<Point> = trades.iter().map(|t| Point { ts: t.exit_ms, pnl_sol: t.pnl_sol, ret: t.ret }).collect();
-    leaderboard::board(&pts, min_trades, resamples)
+    leaderboard::board(&bt_points(trades), min_trades, resamples)
 }
 
 /// Turn the headline and the slow-fill reports of one lane into a Lab row.
@@ -184,6 +191,7 @@ pub fn lab_lane(fast: &BtReport, slow: &BtReport, min_trades: u32, resamples: u3
         holdout_ok: fast.holdout_ok,
         holdout_note: fast.holdout_note.clone(),
         cheap: None,
+        vs_control: None,
     }
 }
 
@@ -573,9 +581,13 @@ impl Lab {
         for (li, name) in lanes.iter().enumerate() {
             let find = |d: i64, c: bool| jobs.iter().position(|j| *j == (li, d, c)).and_then(|i| res[i].as_ref());
             let (Some(fast), Some(slow)) = (find(fast_delay, false), find(slow_delay, false)) else { continue };
-            let _ = name;
             let mut row = lab_lane(fast, slow, lab.min_trades, rs);
             row.cheap = find(fast_delay, true).map(|r| lane_board(&r.trades, lab.min_trades, rs));
+            if !cfg.strategies.is_control(name) {
+                let control = lanes.iter().position(|l| cfg.strategies.is_control(l));
+                let control = control.and_then(|ci| jobs.iter().position(|j| *j == (ci, fast_delay, false))).and_then(|i| res[i].as_ref());
+                row.vs_control = control.and_then(|r| leaderboard::vs_control(&bt_points(&fast.trades), &bt_points(&r.trades)));
+            }
             out.push(row);
         }
         // best first: promising lanes, then by mean return per trade
@@ -622,6 +634,9 @@ pub struct LaneLive {
     /// The structure filter, the re-check and the trader preset this lane runs with (SPEC 6e). None for lanes that have no such options.
     #[serde(default)]
     pub opts: Option<crate::config::ResolvedOpts>,
+    /// This lane minus the random-entry control over the same hours.
+    #[serde(default)]
+    pub vs_control: Option<leaderboard::VsControl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -633,6 +648,16 @@ pub struct LanesView {
     /// The Strategy allocator: the best strategy right now and the weight of every lane.
     #[serde(default)]
     pub allocator: crate::allocator::AllocView,
+    /// Lanes and exit variants compared side by side (the control not counted), and what that means.
+    #[serde(default)]
+    pub variants_tried: u32,
+    #[serde(default)]
+    pub variants_note: String,
+}
+
+/// The more things are compared, the more likely one of them looks good by luck.
+pub fn variants_note(lanes: u32, exits: u32) -> String {
+    format!("{} variants tried ({lanes} lanes and {exits} other exits on the same trades). With this many, some will look good by luck, so judge a lane by how it does against the random control and by trades made after you picked it.", lanes + exits)
 }
 
 /// Live paper results of every lane, side by side, from the closed paper trades in SQLite.
@@ -641,12 +666,15 @@ pub fn lanes_view(trader: &crate::trader::Trader, now_ms: i64) -> LanesView {
     let min = cfg.strategies.lab.min_trades;
     let rs = cfg.learning.bootstrap_resamples;
     let mut lanes = vec![];
+    let points = |style: &str| -> Vec<Point> { trader.db.load_closed(style, false).into_iter().filter(|p| p.size_sol > 0.0).map(|p| Point { ts: p.exit_ms.unwrap_or(p.entry_ms), pnl_sol: p.pnl_sol, ret: p.pnl_sol / p.size_sol }).collect() };
+    let control = points(&cfg.strategies.random_control.style);
     for l in &trader.lanes {
         // the learning lane has its own card (hundreds of trades: a leaderboard with a bootstrap over all of them every 10 s would cost CPU)
-        if l.style == crate::learning::SHADOW_LANE || trader.is_learning_lane(&l.style) {
+        let is_control = cfg.strategies.is_control(&l.style);
+        if l.style == crate::learning::SHADOW_LANE || (trader.is_learning_lane(&l.style) && !is_control) {
             continue;
         }
-        let pts: Vec<Point> = trader.db.load_closed(&l.style, false).into_iter().filter(|p| p.size_sol > 0.0).map(|p| Point { ts: p.exit_ms.unwrap_or(p.entry_ms), pnl_sol: p.pnl_sol, ret: p.pnl_sol / p.size_sol }).collect();
+        let pts = points(&l.style);
         let (n, d1, d25) = trader.db.fill_drift_summary(&l.style);
         lanes.push(LaneLive {
             lane: l.style.clone(),
@@ -659,11 +687,15 @@ pub fn lanes_view(trader: &crate::trader::Trader, now_ms: i64) -> LanesView {
             drift_1s_pct: d1,
             drift_25s_pct: d25,
             switchable: true,
-            opts: if cfg.strategies.styles().iter().any(|s| *s == l.style) { Some(trader.lane_opts(&l.style)) } else { None },
+            opts: if !is_control && cfg.strategies.styles().iter().any(|s| *s == l.style) { Some(trader.lane_opts(&l.style)) } else { None },
+            vs_control: if is_control { None } else { leaderboard::vs_control(&pts, &control) },
         });
     }
     let allocator = trader.alloc_view(&lanes);
-    LanesView { ts: now_ms, min_trades: min, lanes, allocator }
+    let compared = lanes.iter().filter(|l| !cfg.strategies.is_control(&l.lane) && !crate::learning::is_shadow(&l.lane)).count() as u32;
+    // the real exit of a trade is the lane itself, so it is not counted again
+    let exits = crate::twins::Variant::all(cfg.learning.lab_extra_exit_sets).len().saturating_sub(1) as u32;
+    LanesView { ts: now_ms, min_trades: min, lanes, allocator, variants_tried: compared + exits, variants_note: variants_note(compared, exits) }
 }
 
 // ------------------------------------------------------------------ text for Obsidian
@@ -684,6 +716,14 @@ pub fn lessons_text(v: &LabView) -> String {
         for l in &v.lanes {
             if let Some(c) = l.cheap.as_ref().filter(|c| c.trades > 0) {
                 s.push_str(&format!("- {}: {:+.2}% per trade over {} trades, {}\n", l.name, c.mean_ret_pct, c.trades, c.verdict_text));
+            }
+        }
+    }
+    if v.lanes.iter().any(|l| l.vs_control.is_some()) {
+        s.push_str("\nAgainst the random-entry control over the same hours (percentage points per trade):\n");
+        for l in &v.lanes {
+            if let Some(c) = l.vs_control {
+                s.push_str(&format!("- {}: {:+.2} ({} lane and {} control trades)\n", l.name, c.diff_pct, c.lane_trades, c.control_trades));
             }
         }
     }
@@ -807,7 +847,7 @@ mod tests {
         let v = last.expect("the Lab sent events");
         assert!(saw_running && v.error.is_empty(), "{v:?}");
         assert_eq!(v.stage, "Done");
-        assert_eq!(v.lanes.len(), 22, "every lane is replayed: {:?}", v.lanes.iter().map(|l| &l.lane).collect::<Vec<_>>());
+        assert_eq!(v.lanes.len(), 23, "every lane is replayed: {:?}", v.lanes.iter().map(|l| &l.lane).collect::<Vec<_>>());
         for l in &v.lanes {
             assert_eq!((l.delay_ms, l.slow_delay_ms), (1000, 2500), "{}", l.lane);
         }
@@ -815,7 +855,7 @@ mod tests {
         assert_eq!(v.launches, 1);
         // the result is saved and survives a restart
         let again = Lab::new(db, hub, cfg(), Some(dir.clone()));
-        assert_eq!(again.view().lanes.len(), 22);
+        assert_eq!(again.view().lanes.len(), 23);
         for l in ["sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp"] {
             assert!(v.lanes.iter().any(|x| x.lane == l), "{l} is in the Lab leaderboard");
         }
@@ -889,7 +929,7 @@ mod tests {
 
     #[test]
     fn the_lessons_text_has_the_table_and_the_upper_bound_warning() {
-        let row = LabLane { lane: "grad-confirm".into(), name: "Graduation confirm".into(), delay_ms: 1000, board: leaderboard::board(&[], 30, 500), slow_delay_ms: 2500, slow: leaderboard::board(&[], 30, 500), coins: 10, rejected: 9, skipped_gap: 0, skipped_other: 0, failed_buys: 0, cost_rejected: 0, near_grad_skips: 0, drift_signals: 0, drift_1s_pct: 0.0, drift_25s_pct: 0.0, holdout_ok: false, holdout_note: String::new(), cheap: None };
+        let row = LabLane { lane: "grad-confirm".into(), name: "Graduation confirm".into(), delay_ms: 1000, board: leaderboard::board(&[], 30, 500), slow_delay_ms: 2500, slow: leaderboard::board(&[], 30, 500), coins: 10, rejected: 9, skipped_gap: 0, skipped_other: 0, failed_buys: 0, cost_rejected: 0, near_grad_skips: 0, drift_signals: 0, drift_1s_pct: 0.0, drift_25s_pct: 0.0, holdout_ok: false, holdout_note: String::new(), cheap: None, vs_control: None };
         let t = lessons_text(&LabView { lanes: vec![row], limits: LIMITS.into(), range: "2026-11-27 to 2026-11-28".into(), ..Default::default() });
         assert!(t.contains("| Graduation confirm |") && t.contains("Not enough trades") && t.contains("upper bound"), "{t}");
     }

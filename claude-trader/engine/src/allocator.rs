@@ -398,11 +398,11 @@ impl Trader {
     /// and the learning test lanes are not touched.
     pub fn alloc_applies(&self, style: &str) -> bool {
         let st = &self.cfg.strategies;
-        self.alloc.lock().unwrap().cfg.enabled && style != crate::learning::MAIN_LANE && !crate::learning::is_shadow(style) && (st.styles().iter().any(|s| s == style) || style == self.cfg.sprint.style)
+        self.alloc.lock().unwrap().cfg.enabled && style != crate::learning::MAIN_LANE && !crate::learning::is_shadow(style) && !st.is_control(style) && (st.styles().iter().any(|s| s == style) || style == self.cfg.sprint.style)
     }
 
     pub fn alloc_lanes(&self) -> Vec<String> {
-        self.lanes.iter().map(|l| l.style.clone()).filter(|s| s != crate::learning::MAIN_LANE && !crate::learning::is_shadow(s) && (self.cfg.strategies.styles().iter().any(|x| x == s) || *s == self.cfg.sprint.style)).collect()
+        self.lanes.iter().map(|l| l.style.clone()).filter(|s| s != crate::learning::MAIN_LANE && !crate::learning::is_shadow(s) && !self.cfg.strategies.is_control(s) && (self.cfg.strategies.styles().iter().any(|x| x == s) || *s == self.cfg.sprint.style)).collect()
     }
 
     pub fn alloc_cfg(&self) -> AllocatorCfg {
@@ -651,7 +651,7 @@ impl Trader {
         self.lanes
             .iter()
             .map(|l| l.style.clone())
-            .filter(|s| !crate::learning::is_shadow(s) && s != crate::learning::SHADOW_LANE)
+            .filter(|s| !crate::learning::is_shadow(s) && s != crate::learning::SHADOW_LANE && !self.cfg.strategies.is_control(s))
             .filter(|s| self.lane_enabled(s) && self.lane_pause_note(s).is_none() && !self.mode_pauses(s) && (!self.alloc_applies(s) || self.alloc_weight(s) > 0.0))
             .collect()
     }

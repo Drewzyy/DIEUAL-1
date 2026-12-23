@@ -378,7 +378,8 @@ pub fn real_lanes(cfg: &Config) -> Vec<String> {
     if cfg.sprint.enabled {
         v.push(cfg.sprint.style.clone());
     }
-    v.extend(cfg.strategies.styles());
+    // the random control is a fixed baseline: the learning loop never tunes it
+    v.extend(cfg.strategies.styles().into_iter().filter(|s| !cfg.strategies.is_control(s)));
     v
 }
 

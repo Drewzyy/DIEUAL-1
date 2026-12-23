@@ -96,16 +96,23 @@ export function LabCard({ engine, openSettings }: { engine: EngineState; openSet
       {!live || live.lanes.length === 0 ? (
         <div className="empty">No paper trades closed yet. Each lane fills this table as it trades.</div>
       ) : (
-        <BoardRows rows={live.lanes.map((l) => ({ key: l.lane, name: l.name, b: l.board, extra: laneTag(l) }))} />
+        <>
+          <BoardRows rows={live.lanes.map((l) => ({ key: l.lane, name: l.name, b: l.board, extra: laneTag(l) }))} />
+          {live.variantsNote ? <p className="lab-note">{live.variantsNote}</p> : null}
+        </>
       )}
     </section>
   );
 }
 
+function vsText(v: LaneLive["vsControl"]) {
+  if (!v) return null;
+  return <span className="chip lab-tag" title={`${v.laneTrades} lane trades and ${v.controlTrades} random control trades in the same hours`}>{pct(v.diffPct)} vs random</span>;
+}
+
 function laneTag(l: LaneLive) {
-  if (!l.on) return <span className="chip checking lab-tag">off</span>;
-  if (l.paused) return <span className="chip blocked lab-tag" title={l.paused}>paused</span>;
-  return null;
+  const state = !l.on ? <span className="chip checking lab-tag">off</span> : l.paused ? <span className="chip blocked lab-tag" title={l.paused}>paused</span> : null;
+  return <>{state}{vsText(l.vsControl)}</>;
 }
 
 /** Settings page section: run options, the full result, the score check, and the lane switches. */
@@ -143,7 +150,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
               <div className="row" key={l.lane}>
                 <span className="l">{l.name}</span>
                 <span className="r">
-                  {l.coins} coins looked at, {l.rejected} rejected by its rules, {l.failedBuys} failed buys{l.costRejected ? `, ${l.costRejected} setups turned away because the round-trip cost was too high` : ""}{l.nearGradSkips ? `, ${l.nearGradSkips} skipped near graduation` : ""}. Price moved {pct(l.drift1sPct)} after 1 s and {pct(l.drift25sPct)} after 2.5 s ({l.driftSignals} signals). Newest 30%: {l.holdoutNote}{l.cheap && l.cheap.trades > 0 ? ` At PumpPortal's 0.5% Local rate: ${pct(l.cheap.meanRetPct)} per trade (${l.cheap.verdictText}).` : ""}
+                  {l.coins} coins looked at, {l.rejected} rejected by its rules, {l.failedBuys} failed buys{l.costRejected ? `, ${l.costRejected} setups turned away because the round-trip cost was too high` : ""}{l.nearGradSkips ? `, ${l.nearGradSkips} skipped near graduation` : ""}. Price moved {pct(l.drift1sPct)} after 1 s and {pct(l.drift25sPct)} after 2.5 s ({l.driftSignals} signals). Newest 30%: {l.holdoutNote}{l.vsControl ? ` Against the random control over the same hours: ${pct(l.vsControl.diffPct)} per trade.` : ""}{l.cheap && l.cheap.trades > 0 ? ` At PumpPortal's 0.5% Local rate: ${pct(l.cheap.meanRetPct)} per trade (${l.cheap.verdictText}).` : ""}
                 </span>
               </div>
             ))}
@@ -172,6 +179,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           <h4>Live leaderboard</h4>
           <p className="acc-blurb">How every paper lane is doing after fees. Switch lanes on or off in Strategies.</p>
           <BoardRows rows={live.lanes.map((l) => ({ key: l.lane, name: l.name, b: l.board, extra: laneTag(l) }))} />
+          {live.variantsNote ? <p className="lab-note">{live.variantsNote}</p> : null}
         </>
       )}
     </div>

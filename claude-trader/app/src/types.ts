@@ -817,6 +817,14 @@ export interface LabLane {
   holdoutNote: string;
   /** The fast fill again at PumpPortal's 0.5% Local rate. */
   cheap?: Board | null;
+  vsControl?: VsControl | null;
+}
+
+/** A lane minus the random-entry control over the same hours. */
+export interface VsControl {
+  diffPct: number;
+  laneTrades: number;
+  controlTrades: number;
 }
 
 export interface ScoreCheck {
@@ -978,6 +986,7 @@ export interface LaneLive {
   drift1sPct: number;
   drift25sPct: number;
   switchable: boolean;
+  vsControl?: VsControl | null;
 }
 
 export interface ModeWeight { mode: string; weight: number; status: string; reason: string; trades: number }
@@ -1028,6 +1037,8 @@ export interface LanesView {
   minTrades: number;
   lanes: LaneLive[];
   allocator?: AllocView;
+  variantsTried?: number;
+  variantsNote?: string;
 }
 
 // ---- SPEC 6g: launch metadata boost, deployer reputation, block-0 fee impact, post-grad-boost, exit sweep

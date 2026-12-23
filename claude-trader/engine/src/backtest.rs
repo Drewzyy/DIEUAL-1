@@ -28,7 +28,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 /// The lanes with their shipped names. `all_lanes` gives the names of a given config.
-pub const LANES: [&str; 22] = ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp", "setuh-dip", "monty-dip-entry", "monty-dip-entry-3x", "meta-beta", "meta-runner-dip", "x-thesis", "setuh-preset-momentum", "tjr-preset-momentum"];
+pub const LANES: [&str; 23] = ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp", "setuh-dip", "monty-dip-entry", "monty-dip-entry-3x", "meta-beta", "meta-runner-dip", "x-thesis", "setuh-preset-momentum", "tjr-preset-momentum", "random-control"];
 
 pub fn all_lanes(cfg: &Config) -> Vec<String> {
     let mut v = vec!["momentum".to_string(), cfg.entry.paper_variant.style.clone(), cfg.sprint.style.clone()];

@@ -122,6 +122,30 @@ pub fn board(points: &[Point], min_trades: u32, resamples: u32) -> Board {
     }
 }
 
+/// A lane beside the random-entry control over the hours in which both closed trades.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VsControl {
+    /// The lane's mean return per trade minus the control's, in percentage points.
+    pub diff_pct: f64,
+    pub lane_trades: u32,
+    pub control_trades: u32,
+}
+
+/// Fewest trades on each side, in the shared hours, before a difference is shown.
+pub const VS_MIN_TRADES: usize = 10;
+
+pub fn vs_control(lane: &[Point], control: &[Point]) -> Option<VsControl> {
+    let hours = |p: &[Point]| p.iter().map(|x| x.ts.div_euclid(3_600_000)).collect::<std::collections::HashSet<i64>>();
+    let (a, b) = (hours(lane), hours(control));
+    let rets = |p: &[Point], other: &std::collections::HashSet<i64>| p.iter().filter(|x| other.contains(&x.ts.div_euclid(3_600_000))).map(|x| x.ret).collect::<Vec<f64>>();
+    let (l, c) = (rets(lane, &b), rets(control, &a));
+    if l.len() < VS_MIN_TRADES || c.len() < VS_MIN_TRADES {
+        return None;
+    }
+    Some(VsControl { diff_pct: (crate::stats::mean(&l) - crate::stats::mean(&c)) * 100.0, lane_trades: l.len() as u32, control_trades: c.len() as u32 })
+}
+
 /// Auto-pause rule for a live paper lane: at least `min_trades` closed trades and the UPPER end of the 95% bootstrap range of the
 /// mean return is below 0. Returns the plain note to store with the pause. A lane that merely loses on average, with a range that still
 /// reaches above 0, is not paused: that could be bad luck.
@@ -215,6 +239,19 @@ mod tests {
         let (lo, hi) = (t.ci_low_pct.unwrap(), t.ci_high_pct.unwrap());
         // standard error of the mean is 0.1/sqrt(40) = 1.58%, so the 95% range is about +-3.1%
         assert!((lo + 3.1).abs() < 0.6 && (hi - 3.1).abs() < 0.6, "{lo} {hi}");
+    }
+
+    #[test]
+    fn a_lane_is_compared_with_the_control_over_the_shared_hours_only() {
+        let at = |hour: i64, n: usize, ret: f64| (0..n).map(move |i| Point { ts: hour * 3_600_000 + i as i64, pnl_sol: ret * 0.1, ret });
+        // the lane made +10% in an hour the control also traded (+4%), and -50% in an hour it did not
+        let lane: Vec<Point> = at(1, 12, 0.10).chain(at(5, 12, -0.50)).collect();
+        let control: Vec<Point> = at(1, 12, 0.04).chain(at(9, 12, 0.90)).collect();
+        let v = vs_control(&lane, &control).unwrap();
+        assert_eq!((v.lane_trades, v.control_trades), (12, 12));
+        assert!((v.diff_pct - 6.0).abs() < 1e-9, "{}", v.diff_pct);
+        assert_eq!(vs_control(&lane, &control[..5]), None, "too few control trades");
+        assert_eq!(vs_control(&lane, &[]), None);
     }
 
     #[test]

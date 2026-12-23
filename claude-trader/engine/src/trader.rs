@@ -180,7 +180,8 @@ impl Trader {
             .iter()
             .map(|s| {
                 let learning_lane = *s == cfg.learning_mode.explorer.style;
-                let mut r = if learning_lane { RiskState::new_learning(&cfg.risk, cfg.paper.bankroll_sol, now, cfg.learning_mode.explorer.max_open) } else { RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, now) };
+                // no daily halts for the control either: a baseline that stops on a bad day is not a baseline
+                let mut r = if learning_lane { RiskState::new_learning(&cfg.risk, cfg.paper.bankroll_sol, now, cfg.learning_mode.explorer.max_open) } else if cfg.strategies.is_control(s) { RiskState::new_learning(&cfg.risk, cfg.paper.bankroll_sol, now, cfg.strategies.random_control.max_open) } else { RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, now) };
                 if unl {
                     r.set_unlimited(true, crate::risk::PAPER_MAX_OPEN_PER_LANE as u32);
                 }
@@ -620,9 +621,9 @@ impl Trader {
         want.max(viable)
     }
 
-    /// Is this the paper learning lane (the explorer)?
+    /// Is this a lane outside the profit and loss: the paper learning lane (the explorer) or the random-entry control?
     pub fn is_learning_lane(&self, style: &str) -> bool {
-        style == self.cfg.learning_mode.explorer.style
+        style == self.cfg.learning_mode.explorer.style || self.cfg.strategies.is_control(style)
     }
 
     /// The normal open-position limit of a lane (before the Cold halving).
@@ -929,7 +930,7 @@ impl Trader {
         if self.feed.store.last_trade_ms(mint).is_some_and(|t| now - t < crate::credits::FRESH_TRADE_MS) {
             return;
         }
-        let critical = !self.is_learning_lane(style) && !style.starts_with("shadow-");
+        let critical = style != self.cfg.learning_mode.explorer.style && !style.starts_with("shadow-");
         let gap = crate::credits::poll_gap_ms(rpc.meter.level(), critical);
         {
             let mut g = self.polling.lock().unwrap();
@@ -3036,6 +3037,33 @@ mod tests {
             let sc = db.position_by_id(third.unwrap()).unwrap().size_sol;
             assert!(held + sc <= 0.12 + 1e-9, "{held} + {sc}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_random_control_is_a_baseline_outside_the_profit_the_allocator_and_the_pauses() {
+        let dir = std::env::temp_dir().join(format!("ct-control-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(alloc_cfg_on(), db.clone(), &dir);
+        let c = "random-control";
+        assert!(t.is_learning_lane(c), "not in the profit and loss");
+        assert!(!t.alloc_applies(c) && !t.alloc_lanes().iter().any(|l| l == c) && !t.active_lanes().iter().any(|l| l == c));
+        // the standard exit, and nothing else can stop it out
+        let e = t.lane_cfg(c).exits;
+        assert_eq!((e.hard_stop_pct, e.max_hold_seconds, e.tranches.len(), e.tranches[0].at_pct, e.tranches[0].sell_pct), (-30.0, 300, 1, 50.0, 100.0));
+        assert!(t.lane(c).unwrap().risk.lock().unwrap().no_stops(), "no daily halts");
+        // 40 losses pause any other lane, not this one; the learning loop never lists it
+        db.with_conn(|x| {
+            for i in 0..40 {
+                let _ = x.execute("INSERT INTO positions(lane,mint,symbol,state,kind,entry_ms,exit_ms,size_sol,pnl_sol,pnl_pct) VALUES('random-control',?,'S','CLOSED','trade',?,?,0.1,-0.02,-20)", rusqlite::params![format!("R{i}"), 1_000 + i, 2_000 + i]);
+            }
+        });
+        assert!(!t.auto_pause_check().iter().any(|l| l == c));
+        assert!(!crate::learning::real_lanes(&t.cfg).iter().any(|l| l == c));
+        let view = crate::lab::lanes_view(&t, now_ms());
+        let row = view.lanes.iter().find(|l| l.lane == c).expect("shown in the leaderboard");
+        assert_eq!((row.board.trades, row.vs_control), (40, None));
+        assert!(view.variants_tried > 20 && view.variants_note.contains("by luck"), "{}", view.variants_note);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

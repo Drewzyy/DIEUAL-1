@@ -315,11 +315,44 @@ fn verdict_core(style: &str, st: &crate::config::Strategies, trades: &[Trade], c
         breakout(&st.breakout, trades, c, now_ms)
     } else if style == st.second_wave.style {
         second_wave(&st.second_wave, trades, c, now_ms)
+    } else if st.is_control(style) {
+        random_control(&st.random_control, trades, c, now_ms)
     } else if let Some(v) = crate::setups::verdict(style, st, trades, c, now_ms) {
         v
     } else {
         Verdict::Reject("not a strategy lane".into())
     }
+}
+
+// ------------------------------------------------------------------ the random-entry control
+
+/// Two repeatable draws in [0, 1) from a coin's address.
+pub(crate) fn mint_draws(mint: &str) -> (f64, f64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in mint.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    let mut r = crate::curve::Rng::new(h);
+    (r.f64(), r.f64())
+}
+
+/// No rule at all: a fixed share of coins, each at its own random age. The shared safety checks still apply to it.
+pub fn random_control(x: &crate::config::RandomControl, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Verdict {
+    let Some(first) = trades.first() else { return Verdict::Wait("no trades".into()) };
+    let (pick, when) = mint_draws(&first.mint);
+    if pick * 100.0 >= x.sample_pct {
+        return Verdict::Reject("not drawn for the random control".into());
+    }
+    let target = x.min_age_secs as f64 + when * x.max_age_secs.saturating_sub(x.min_age_secs) as f64;
+    let age = (now_ms - c.t0) as f64 / 1000.0;
+    if age < target {
+        return Verdict::Wait(format!("random entry at {target:.0} s"));
+    }
+    if latest(trades).map(|t| progress_pct(t.real_sol) >= 100.0).unwrap_or(false) {
+        return Verdict::Reject("the curve is complete".into());
+    }
+    Verdict::Enter(format!("random control entry at {age:.0} s"))
 }
 
 /// Why watching this coin for this lane should stop now (plain words), or None to keep watching. A coin is dropped after
@@ -499,6 +532,23 @@ mod tests {
 
     fn at(sec: f64) -> i64 {
         T0 + (sec * 1000.0) as i64
+    }
+
+    #[test]
+    fn the_random_control_picks_a_fixed_small_share_of_coins_each_at_its_own_age() {
+        let x = crate::config::RandomControl::default();
+        let picked: Vec<(String, f64)> = (0..20_000).map(|i| format!("coin{i}")).filter_map(|m| { let (p, w) = mint_draws(&m); (p * 100.0 < x.sample_pct).then_some((m, w)) }).collect();
+        assert!((300..500).contains(&picked.len()), "about 2%: {}", picked.len());
+        let (mint, when) = picked[0].clone();
+        let target = 60.0 + when * 540.0;
+        let mut t = tr("a", true, 1.0, 5.0, 1.0, 1.0);
+        t.mint = mint;
+        let info = info(&[]);
+        assert!(matches!(random_control(&x, std::slice::from_ref(&t), &info, at(target - 1.0)), Verdict::Wait(_)));
+        assert!(random_control(&x, std::slice::from_ref(&t), &info, at(target + 1.0)).is_enter());
+        let out = (0..).map(|i| format!("other{i}")).find(|m| mint_draws(m).0 * 100.0 >= x.sample_pct).unwrap();
+        t.mint = out;
+        assert!(matches!(random_control(&x, std::slice::from_ref(&t), &info, at(700.0)), Verdict::Reject(_)));
     }
 
     #[test]

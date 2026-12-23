@@ -2123,8 +2123,11 @@ async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         }
         let lst = ctx.trader.lane_strategies(style); // the lane's own settings, learned changes included
         if let Some(why) = crate::strategies::watch_over(style, &lst, &trades, t0, now) {
-            note_near_miss(ctx, style, &t, &trades, &info, now);
             c.done.insert(style.clone());
+            if st.is_control(style) {
+                continue; // the control turns most coins away by design: no near miss and no decision row for each
+            }
+            note_near_miss(ctx, style, &t, &trades, &info, now);
             lane_decision(ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: {}. Closest: {}", why, c.closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
             continue;
         }
@@ -2136,8 +2139,11 @@ async fn life_eval_main(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                 c.closest.insert(style.clone(), w);
             }
             crate::strategies::Verdict::Reject(r) => {
-                note_near_miss(ctx, style, &t, &trades, &info, now);
                 c.done.insert(style.clone());
+                if st.is_control(style) {
+                    continue;
+                }
+                note_near_miss(ctx, style, &t, &trades, &info, now);
                 lane_decision(ctx, &t, style, "block", "LANE_RULE", &format!("Not entered: {r}"));
             }
             crate::strategies::Verdict::Enter(detail) => {
