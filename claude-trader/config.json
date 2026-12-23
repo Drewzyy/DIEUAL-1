@@ -136,7 +136,7 @@
     "xBar": { "minSamples": 20, "sdMult": 1, "window": 200 },
     "watchMaxMinutes": 30, "idleDropMinutes": 4,
     "autoPause": { "enabled": true, "minTrades": 30, "includeMomentum": false },
-    "allocator": { "enabled": true, "explorationFloorPct": 5, "minTrades": 30 },
+    "allocator": { "enabled": true, "explorationFloorPct": 5, "minTrades": 30, "halfLifeTrades": 0 },
     "lab": { "delaysMs": [1000, 2500], "minTrades": 30, "defaultDays": 0, "buyFailPct": 10, "sellFailPct": 15 }
   },
   "marketMode": { "enabled": true, "intervalSecs": 600, "coldSizeMult": 0.5, "coldOpenMult": 0.5, "coldPausedLanes": ["early-crowd", "attention-early", "attention-early-clean", "quick-scalp", "sweep-reclaim", "bos-fvg", "meta-beta"], "hotPoints": 2, "coldPoints": 2, "sol24hDownPct": -5, "sol24hUpPct": 5, "sol7dDownPct": -10, "sol7dUpPct": 10, "launchesColdRatio": 0.7, "launchesHotRatio": 1.3, "reachColdRatio": 0.6, "reachHotRatio": 1.4, "mcapColdRatio": 0.8, "mcapHotRatio": 1.25, "winRateColdPct": 30, "winRateHotPct": 45, "winRateMinTrades": 20, "winRateHours": 24, "recentHours": 6, "baselineDays": 7, "minBaselineCoins": 200 },

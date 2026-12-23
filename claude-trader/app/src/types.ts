@@ -1026,6 +1026,7 @@ export interface AllocView {
   enabled: boolean;
   floorPct: number;
   minTrades: number;
+  halfLifeTrades?: number;
   mode: string;
   champion: Champion | null;
   rows: AllocRow[];

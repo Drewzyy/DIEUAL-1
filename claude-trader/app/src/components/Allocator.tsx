@@ -127,6 +127,14 @@ export function AllocatorSettings({ engine }: { engine: EngineState }) {
             <button className="btn small" onClick={() => send(`alloc-set:min:${min ?? a?.minTrades ?? 30}`)}>Save</button>
           </span>
         </div>
+        <div className="row">
+          <span className="l">Count recent trades more<Tip label="Count recent trades more">
+            <p>Off: every trade a lane ever made counts the same. On: a trade counts half as much after 150 newer ones, so a lane that stops working is cut back sooner, but verdicts are less certain. Default: off, because it has only been tried on made up trades so far.</p>
+          </Tip></span>
+          <span className="r">
+            <button className="btn ghost small" aria-pressed={!!a?.halfLifeTrades} onClick={() => send(`alloc-set:halfLife:${a?.halfLifeTrades ? 0 : 150}`)}>{a?.halfLifeTrades ? "On" : "Off"}</button>
+          </span>
+        </div>
       </div>
       {note && <p className="hint-saved">{note}</p>}
     </div>

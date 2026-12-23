@@ -41,6 +41,7 @@ const RESETS: Record<string, (c: Ctx) => Promise<string>> = {
     await api.learning("alloc-set:enabled:on");
     await api.learning("alloc-set:floor:5");
     await api.learning("alloc-set:min:30");
+    await api.learning("alloc-set:halfLife:0");
     await api.learning("explore-set:on");
     return "The allocator and the exploration budget are back on their recommended values (on, 5% floor, 30 trades).";
   },

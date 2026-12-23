@@ -679,16 +679,21 @@ pub struct AllocatorCfg {
     pub exploration_floor_pct: f64,
     /// Closed trades a lane (or a lane in one market mode) needs before it is judged winning or losing.
     pub min_trades: u32,
+    /// Forgetting: a trade counts half as much after this many newer ones. 0 (default) weighs every trade the same.
+    pub half_life_trades: u32,
 }
 
 impl Default for AllocatorCfg {
     fn default() -> Self {
-        AllocatorCfg { enabled: true, exploration_floor_pct: 5.0, min_trades: 30 }
+        AllocatorCfg { enabled: true, exploration_floor_pct: 5.0, min_trades: 30, half_life_trades: 0 }
     }
 }
 
 impl AllocatorCfg {
     pub fn check(&self) -> Result<(), String> {
+        if self.half_life_trades != 0 && !(20..=1000).contains(&self.half_life_trades) {
+            return Err("strategies.allocator: the half life is 0 (off) or between 20 and 1000 trades".into());
+        }
         if !self.exploration_floor_pct.is_finite() || !(1.0..=50.0).contains(&self.exploration_floor_pct) || !(10..=500).contains(&self.min_trades) {
             return Err("strategies.allocator: the exploration floor is between 1 and 50 percent and the minimum trades between 10 and 500".into());
         }
@@ -2298,7 +2303,7 @@ mod tests {
         assert_eq!((st.meta.clone(), st.presets.clone(), st.structure.clone(), st.recheck.clone()), (MetaCfg::default(), PresetsCfg::default(), StructureCfg::default(), RecheckCfg::default()));
         assert_eq!(c.strategies.allocator, AllocatorCfg::default());
         assert!(c.strategies.allocator.enabled && c.strategies.allocator.exploration_floor_pct == 5.0 && c.strategies.allocator.min_trades == 30);
-        for (from, to) in [("\"explorationFloorPct\": 5", "\"explorationFloorPct\": 80"), ("\"explorationFloorPct\": 5", "\"explorationFloorPct\": 0"), ("\"allocator\": { \"enabled\": true, \"explorationFloorPct\": 5, \"minTrades\": 30 }", "\"allocator\": { \"enabled\": true, \"explorationFloorPct\": 5, \"minTrades\": 3 }")] {
+        for (from, to) in [("\"explorationFloorPct\": 5", "\"explorationFloorPct\": 80"), ("\"explorationFloorPct\": 5", "\"explorationFloorPct\": 0"), ("\"minTrades\": 30, \"halfLifeTrades\": 0", "\"minTrades\": 3, \"halfLifeTrades\": 0"), ("\"halfLifeTrades\": 0", "\"halfLifeTrades\": 5")] {
             assert!(Config::from_json(&CONFIG.replace(from, to)).is_err(), "{to}");
         }
         assert_eq!(c.market_mode, MarketModeCfg::default());

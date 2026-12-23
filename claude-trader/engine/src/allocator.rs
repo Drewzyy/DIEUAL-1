@@ -67,6 +67,29 @@ pub struct Weight {
     pub sampled: f64,
 }
 
+/// Complementary error function (Numerical Recipes), for one sided normal p values.
+fn erfc(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = -z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))));
+    let r = t * poly.exp();
+    if x >= 0.0 { r } else { 2.0 - r }
+}
+
+/// Replay stored returns of one lane in time order: before each trade the allocator sees only the earlier ones and picks a weight,
+/// and the trade's return counts at that weight. Returns (sum of weight x return, sum of weights). The measure for comparing
+/// settings: more return on the same trades.
+pub fn replay(points: &[Point], cfg: &AllocatorCfg, seed: u64) -> (f64, f64) {
+    let (mut got, mut used) = (0.0, 0.0);
+    for t in 0..points.len() {
+        let past = &points[..t];
+        let w = weigh(&Input { mode: ALL, points: past, prior_mean: 0.0, prior_trades: 0, cfg, resamples: 200, now: points[t].ts, paused: None, seed: seed ^ t as u64 });
+        got += w.weight * points[t].ret;
+        used += w.weight;
+    }
+    (got, used)
+}
+
 /// A lane is only "winning" if it still stands out when every lane and market mode is judged together (Benjamini-Hochberg):
 /// with about a hundred rows, a few always look good by luck. Losing and paused rows are left as they are.
 pub fn family_check(rows: &mut BTreeMap<String, Vec<Weight>>) {
@@ -115,6 +138,30 @@ pub fn posterior(rets: &[f64], prior_mean: f64) -> (f64, f64) {
     let k = PRIOR_TRADES + n;
     let mean = (PRIOR_TRADES * prior_mean + n * xbar) / k;
     let pooled = ((PRIOR_TRADES * PRIOR_SD * PRIOR_SD + (n - 1.0).max(0.0) * var) / (PRIOR_TRADES + (n - 1.0).max(0.0))).sqrt();
+    (mean, pooled / k.sqrt())
+}
+
+/// Trades weighted so that one `half_life` trades older counts half: (mean, spread, sum of weights, effective number of trades).
+/// `rets` are in time order, oldest first.
+pub fn discounted(rets: &[f64], half_life: u32) -> (f64, f64, f64, f64) {
+    let n = rets.len();
+    let w: Vec<f64> = (0..n).map(|i| 0.5f64.powf((n - 1 - i) as f64 / half_life.max(1) as f64)).collect();
+    let sum: f64 = w.iter().sum();
+    if sum <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let kish = sum * sum / w.iter().map(|x| x * x).sum::<f64>();
+    let mean = w.iter().zip(rets).map(|(w, r)| w * r).sum::<f64>() / sum;
+    let var = w.iter().zip(rets).map(|(w, r)| w * (r - mean).powi(2)).sum::<f64>() / sum * if kish > 1.0 { kish / (kish - 1.0) } else { 0.0 };
+    (mean, var.sqrt(), sum, kish)
+}
+
+/// The same posterior with older trades forgotten: the lane's evidence is the discounted sum of weights, not the trade count.
+pub fn posterior_discounted(rets: &[f64], prior_mean: f64, half_life: u32) -> (f64, f64) {
+    let (xbar, sd, n, _) = discounted(rets, half_life);
+    let k = PRIOR_TRADES + n;
+    let mean = (PRIOR_TRADES * prior_mean + n * xbar) / k;
+    let pooled = ((PRIOR_TRADES * PRIOR_SD * PRIOR_SD + (n - 1.0).max(0.0) * sd * sd) / (PRIOR_TRADES + (n - 1.0).max(0.0))).sqrt();
     (mean, pooled / k.sqrt())
 }
 
@@ -178,19 +225,42 @@ pub fn weigh(i: &Input) -> Weight {
     let min = i.cfg.min_trades;
     let n = i.points.len() as u32;
     let last_ts = i.points.iter().map(|p| p.ts).max().unwrap_or(0);
-    let b = leaderboard::board(i.points, min, i.resamples);
+    let mut b = leaderboard::board(i.points, min, i.resamples);
+    let half = i.cfg.half_life_trades;
+    let mut rets: Vec<f64> = i.points.iter().map(|p| p.ret).collect();
+    let mut p = None;
+    let mut draw = thompson_draw(&rets, i.prior_mean, i.seed);
+    if half > 0 && n >= 2 {
+        // forgetting: the order matters, and both the sampling and the winning or losing range use the discounted evidence
+        let mut by_time: Vec<&Point> = i.points.iter().collect();
+        by_time.sort_by_key(|p| p.ts);
+        rets = by_time.iter().map(|p| p.ret).collect();
+        let (m, sd) = posterior_discounted(&rets, i.prior_mean, half);
+        draw = m + sd * normal_draw(i.seed);
+        let (mean, sd, _, kish) = discounted(&rets, half);
+        if b.ci_low_pct.is_some() && kish > 1.0 {
+            let se = sd / kish.sqrt();
+            b.mean_ret_pct = mean * 100.0;
+            b.ci_low_pct = Some((mean - 1.96 * se) * 100.0);
+            b.ci_high_pct = Some((mean + 1.96 * se) * 100.0);
+            // normal approximation: the effective number of trades is at least the trades a verdict needs
+            if se > 1e-12 {
+                p = Some(0.5 * erfc(mean / se / std::f64::consts::SQRT_2));
+            }
+        }
+    } else {
+        p = crate::stats::t_p(&rets);
+    }
     let mk = |weight: f64, status: &str, reason: String| Weight { mode: i.mode.to_string(), weight, status: status.into(), reason, trades: n, mean_ret_pct: b.mean_ret_pct, ci_low_pct: b.ci_low_pct, ci_high_pct: b.ci_high_pct, last_ts, p: None, ahead: false, sampled: 0.0 };
     if let Some(note) = i.paused {
         let short = note.split(':').next().unwrap_or("").trim();
         return mk(0.0, "paused", format!("Paused: losing ({short})"));
     }
-    let rets: Vec<f64> = i.points.iter().map(|p| p.ret).collect();
     if n < min {
-        let w = if n < WARMUP_TRADES && i.prior_trades < WARMUP_TRADES { floor } else { draw_to_weight(thompson_draw(&rets, i.prior_mean, i.seed), floor) };
+        let w = if n < WARMUP_TRADES && i.prior_trades < WARMUP_TRADES { floor } else { draw_to_weight(draw, floor) };
         return mk(w, "exploring", format!("Exploring{}: {n} of {min} trades", mode_words(i.mode)));
     }
-    let p = crate::stats::t_p(&rets);
-    let sampled = draw_to_weight(thompson_draw(&rets, i.prior_mean, i.seed), floor);
+    let sampled = draw_to_weight(draw, floor);
     let mut w = match (b.ci_low_pct, b.ci_high_pct) {
         (Some(lo), _) if lo > 0.0 => mk(1.0, "winning", format!("Winning{}: CI above 0 ({lo:+.1}% or better per trade)", mode_words(i.mode))),
         (_, Some(hi)) if hi < 0.0 => {
@@ -345,6 +415,9 @@ pub struct AllocView {
     pub enabled: bool,
     pub floor_pct: f64,
     pub min_trades: u32,
+    /// 0 = every trade weighed the same.
+    #[serde(default)]
+    pub half_life_trades: u32,
     /// The market mode the weights shown are for.
     pub mode: String,
     pub champion: Option<Champion>,
@@ -418,6 +491,9 @@ pub fn load_cfg(db: &crate::db::Db, base: &AllocatorCfg) -> AllocatorCfg {
         }
         if let Some(m) = v["min"].as_u64() {
             c.min_trades = m as u32;
+        }
+        if let Some(h) = v["halfLife"].as_u64() {
+            c.half_life_trades = h as u32;
         }
         if c.check().is_err() {
             return base.clone();
@@ -600,7 +676,8 @@ impl Trader {
             "enabled" => c.enabled = val == "on",
             "floor" => c.exploration_floor_pct = val.parse::<f64>().map_err(|_| "the floor is a number of percent".to_string())?,
             "min" => c.min_trades = val.parse::<u32>().map_err(|_| "the minimum trades is a whole number".to_string())?,
-            _ => return Err("the setting is enabled, floor or min".into()),
+            "halfLife" => c.half_life_trades = val.parse::<u32>().map_err(|_| "the half life is a whole number of trades".to_string())?,
+            _ => return Err("the setting is enabled, floor, min or halfLife".into()),
         }
         c.check()?;
         // only what the user changed is saved, so the other values keep following config.json
@@ -608,6 +685,7 @@ impl Trader {
         match key {
             "enabled" => saved["enabled"] = serde_json::json!(c.enabled),
             "floor" => saved["floor"] = serde_json::json!(c.exploration_floor_pct),
+            "halfLife" => saved["halfLife"] = serde_json::json!(c.half_life_trades),
             _ => saved["min"] = serde_json::json!(c.min_trades),
         }
         self.db.kv_set("alloc.settings", &saved.to_string());
@@ -834,7 +912,7 @@ impl Trader {
             }
         }
         rows.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal).then(b.ci_low_pct.partial_cmp(&a.ci_low_pct).unwrap_or(std::cmp::Ordering::Equal)).then(a.name.cmp(&b.name)));
-        AllocView { enabled: cfg.enabled, floor_pct: cfg.exploration_floor_pct, min_trades: cfg.min_trades, mode: mode.to_string(), champion: pick_champion(&cands, cfg.min_trades), rows }
+        AllocView { enabled: cfg.enabled, floor_pct: cfg.exploration_floor_pct, min_trades: cfg.min_trades, half_life_trades: cfg.half_life_trades, mode: mode.to_string(), champion: pick_champion(&cands, cfg.min_trades), rows }
     }
 
     // ------------------------------------------------------------ the weekly note
@@ -1129,5 +1207,63 @@ mod tests {
         rows.retain(|k, _| k == "lucky");
         family_check(&mut rows);
         assert_eq!(rows["lucky"][0].status, "winning");
+    }
+
+    /// A lane whose mean return per trade is `before` for the first `split` trades and `after` from then on, with memecoin sized noise.
+    fn series(n: usize, split: usize, before: f64, after: f64, seed: u64) -> Vec<Point> {
+        (0..n).map(|i| {
+            let r = if i < split { before } else { after } + 0.12 * normal_draw(seed.wrapping_mul(7919) ^ i as u64);
+            Point { ts: i as i64, pnl_sol: r * 0.1, ret: r }
+        }).collect()
+    }
+
+    /// (old, discounted): weight x return summed over several replayed lanes of one shape.
+    fn replayed(before: f64, after: f64) -> (f64, f64) {
+        let c = AllocatorCfg::default();
+        let d = AllocatorCfg { half_life_trades: 150, ..c.clone() };
+        (0..6u64).fold((0.0, 0.0), |a, seed| {
+            let p = series(500, 250, before, after, seed + 1);
+            (a.0 + replay(&p, &c, seed).0, a.1 + replay(&p, &d, seed).0)
+        })
+    }
+
+    #[test]
+    fn forgetting_reacts_sooner_when_a_lane_stops_working() {
+        let (old, new) = replayed(0.04, -0.04);
+        println!("turns bad: keep all {old:.3}, forget {new:.3}");
+        assert!(new > old, "{new} {old}");
+        let (old, new) = replayed(0.04, 0.04);
+        println!("steady good: keep all {old:.3}, forget {new:.3}");
+        assert!(new > 0.9 * old, "not much worse on a steady lane: {new} {old}");
+        let (old, new) = replayed(-0.04, -0.04);
+        println!("steady bad: keep all {old:.3}, forget {new:.3}");
+        assert!(new > old - 0.1 * old.abs(), "{new} {old}");
+        // off by default: the replay here is on made up trades, so it only shows the mechanics work
+        assert_eq!(AllocatorCfg::default().half_life_trades, 0);
+    }
+
+    /// Run on a real database before switching forgetting on:
+    /// `CT_REPLAY_DB=path/to/claude-trader.db cargo test -p claude-trader-engine replay_stored_trades -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn replay_stored_trades() {
+        let path = std::env::var("CT_REPLAY_DB").expect("set CT_REPLAY_DB to a copy of the app's database");
+        let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut st = conn.prepare("SELECT lane,ts,pnl_sol,ret FROM alloc_trades ORDER BY lane,ts,pos_id").unwrap();
+        let mut lanes: BTreeMap<String, Vec<Point>> = BTreeMap::new();
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, Point { ts: r.get(1)?, pnl_sol: r.get(2)?, ret: r.get(3)? }))).unwrap().flatten() {
+            lanes.entry(r.0).or_default().push(r.1);
+        }
+        let c = AllocatorCfg::default();
+        for half in [100, 150, 200] {
+            let d = AllocatorCfg { half_life_trades: half, ..c.clone() };
+            let (mut old, mut new) = (0.0, 0.0);
+            for (lane, p) in &lanes {
+                let seed = seed_of(lane, ALL, p);
+                old += replay(p, &c, seed).0;
+                new += replay(p, &d, seed).0;
+            }
+            println!("half life {half}: keep all {old:.4}, forget {new:.4} (sum of weight x return over {} lanes)", lanes.len());
+        }
     }
 }
