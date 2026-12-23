@@ -753,6 +753,17 @@ impl TradeStore {
     }
 }
 
+/// What the feed knows about the coins it has a confirmed per-coin subscription for. The exit loop reads this to decide whether
+/// silence can be trusted (it can only when the subscription is confirmed) and to read at once when a notification about a held
+/// curve carried no trade we could decode.
+#[derive(Default)]
+struct HeldSubs {
+    /// subscription id -> mint
+    by_sub: HashMap<u64, String>,
+    /// mint -> (subscription id, when confirmed, when last marked dirty; 0 = never)
+    coins: HashMap<String, (u64, i64, i64)>,
+}
+
 /// What the trade feed has been doing, for the health line (Memecoin Monitor node and Settings > Connections).
 #[derive(Default)]
 pub struct FeedStats {
@@ -773,6 +784,9 @@ pub struct FeedStats {
     pub skipped_cheap: std::sync::atomic::AtomicU64,
     /// Program-wide subscription confirmed on the current connection.
     pub program_sub: std::sync::atomic::AtomicBool,
+    held: Mutex<HeldSubs>,
+    /// When the last notification (a log or a slot update) arrived.
+    pub last_data_ms: std::sync::atomic::AtomicI64,
     recent: Mutex<std::collections::VecDeque<i64>>,
     last_error: Mutex<String>,
     /// Today's estimated Helius credits (shared with the `Rpc` that made the feed, so stream data and calls add up in one place).
@@ -784,6 +798,41 @@ pub struct FeedStats {
 }
 
 impl FeedStats {
+    /// The node confirmed the subscription `sub` for a coin's curve.
+    pub fn sub_confirmed(&self, mint: &str, sub: u64, now: i64) {
+        let mut g = self.held.lock().unwrap();
+        if let Some((old, _, _)) = g.coins.insert(mint.to_string(), (sub, now, 0)) {
+            g.by_sub.remove(&old);
+        }
+        g.by_sub.insert(sub, mint.to_string());
+    }
+    /// The coin is not subscribed any more.
+    pub fn sub_dropped(&self, mint: &str) {
+        let mut g = self.held.lock().unwrap();
+        if let Some((sub, _, _)) = g.coins.remove(mint) {
+            g.by_sub.remove(&sub);
+        }
+    }
+    /// The connection is gone (or new, or in another mode): nothing is confirmed any more.
+    pub fn subs_reset(&self) {
+        let mut g = self.held.lock().unwrap();
+        g.by_sub.clear();
+        g.coins.clear();
+    }
+    /// (confirmed at, last marked dirty at) of a coin's confirmed subscription.
+    pub fn sub_state(&self, mint: &str) -> Option<(i64, i64)> {
+        self.held.lock().unwrap().coins.get(mint).map(|c| (c.1, c.2))
+    }
+    /// The coin a subscription id belongs to.
+    fn mint_of_sub(&self, sub: u64) -> Option<String> {
+        self.held.lock().unwrap().by_sub.get(&sub).cloned()
+    }
+    /// Something happened on this coin's curve that we could not read as a trade: the price may have changed unseen.
+    pub fn mark_dirty(&self, mint: &str, now: i64) {
+        if let Some(c) = self.held.lock().unwrap().coins.get_mut(mint) {
+            c.2 = now;
+        }
+    }
     /// Bytes a second the WebSocket carries now (smoothed over about a minute; read at most every 5 seconds).
     pub fn bytes_per_sec(&self, now: i64) -> f64 {
         use std::sync::atomic::Ordering::Relaxed;
@@ -957,6 +1006,14 @@ pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &
     if !text.contains(TRADE_B64_PREFIX) && text.contains("\"logsNotification\"") {
         stats.notifications.fetch_add(1, Relaxed);
         stats.skipped_cheap.fetch_add(1, Relaxed);
+        stats.last_data_ms.store(now, Relaxed);
+        // a held curve was touched and no trade line arrived (a truncated or dropped log looks like this): read the price now.
+        // A failed transaction changes nothing on chain, so it is not a reason to read.
+        if !text.contains("\"err\":{") && !text.contains("\"err\":\"") {
+            if let Some(mint) = sub_id_of(text).and_then(|s| stats.mint_of_sub(s)) {
+                stats.mark_dirty(&mint, now);
+            }
+        }
         return;
     }
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
@@ -973,6 +1030,7 @@ pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &
         return;
     }
     if v["method"] == "slotNotification" {
+        stats.last_data_ms.store(now, Relaxed);
         sess.slots.on_slot(now);
         return;
     }
@@ -986,7 +1044,16 @@ pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &
     }
     if v["method"] == "logsNotification" {
         stats.notifications.fetch_add(1, Relaxed);
-        for tr in trades_from_logs_notification(&v, now) {
+        stats.last_data_ms.store(now, Relaxed);
+        let trades = trades_from_logs_notification(&v, now);
+        if let Some(mint) = v["params"]["subscription"].as_u64().and_then(|s| stats.mint_of_sub(s)) {
+            let result = &v["params"]["result"]["value"];
+            let truncated = result["logs"].as_array().is_some_and(|a| a.iter().any(|l| l.as_str().is_some_and(|l| l.contains("Log truncated"))));
+            if result["err"].is_null() && (truncated || !trades.iter().any(|t| t.mint == mint)) {
+                stats.mark_dirty(&mint, now);
+            }
+        }
+        for tr in trades {
             stats.record_trade(now);
             store.add(tr);
         }
@@ -994,6 +1061,7 @@ pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &
         if let Some((mint, _, _)) = sess.pending.remove(&id) {
             stats.sub_acks.fetch_add(1, Relaxed);
             if want.contains_key(&mint) {
+                stats.sub_confirmed(&mint, sub, now);
                 sess.subs.insert(mint, sub);
             }
             stats.subs_active.store(sess.subs.len(), Relaxed);
@@ -1055,6 +1123,7 @@ async fn feed_task(
         let mut sess = FeedSession { next_id: 100, slots: SlotWatch::started(now_ms()), ..Default::default() };
         stats.subs_active.store(0, Ordering::Relaxed);
         stats.program_sub.store(false, Ordering::Relaxed);
+        stats.subs_reset();
         let _ = ws.send(Message::Text(json!({"jsonrpc":"2.0","id":SLOT_SUB_ID,"method":"slotSubscribe"}).to_string())).await;
         // what we missed while the socket was down: record the gap and read the missed trades of every watched coin
         if last_msg_ms > 0 && !want.is_empty() {
@@ -1095,6 +1164,7 @@ async fn feed_task(
                         }
                         FeedCmd::Unsub { mint } => {
                             want.remove(&mint);
+                            stats.sub_dropped(&mint);
                             if let Some(id) = sess.subs.remove(&mint) {
                                 stats.subs_active.store(sess.subs.len(), Ordering::Relaxed);
                                 sess.next_id += 1;
@@ -1140,6 +1210,7 @@ async fn feed_task(
         since.store(0, Ordering::Relaxed);
         stats.subs_active.store(0, Ordering::Relaxed);
         stats.program_sub.store(false, Ordering::Relaxed);
+        stats.subs_reset();
         if swapped {
             log(format!("trade feed: {end}, reconnecting now"));
             continue;
@@ -1208,6 +1279,13 @@ fn apply_cmd(want: &mut HashMap<String, String>, c: FeedCmd) {
             want.remove(&mint);
         }
     }
+}
+
+/// The subscription id of a notification, read from the text so a message that is dropped unparsed can still be attributed.
+fn sub_id_of(text: &str) -> Option<u64> {
+    let at = text.rfind("\"subscription\":")? + "\"subscription\":".len();
+    let digits: String = text[at..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 fn sub_msg(id: u64, curve: &str) -> String {
@@ -1653,6 +1731,28 @@ mod tests {
         on_ws_text(r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}"#, 5_000, &want, &store, &stats, &mut sess2, &|_| {});
         assert_eq!(sess2.slots.check(1_000_000), None, "refused: watchdog off");
         assert_eq!(stats.sub_errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_held_curve_notification_without_a_trade_marks_the_coin_dirty() {
+        let store = TradeStore::default();
+        let stats = FeedStats::default();
+        let mut sess = FeedSession { next_id: 100, ..Default::default() };
+        let mut want = HashMap::new();
+        want.insert("M".to_string(), "C".to_string());
+        sess.pending.insert(101, ("M".into(), Instant::now(), 0));
+        on_ws_text(r#"{"jsonrpc":"2.0","result":42,"id":101}"#, 10, &want, &store, &stats, &mut sess, &|_| {});
+        assert_eq!(stats.sub_state("M"), Some((10, 0)));
+        let note = |err: &str, logs: &str| format!(r#"{{"jsonrpc":"2.0","method":"logsNotification","params":{{"result":{{"context":{{"slot":1}},"value":{{"signature":"s","err":{err},"logs":[{logs}]}}}},"subscription":42}}}}"#);
+        on_ws_text(&note(r#"{"InstructionError":[0,"x"]}"#, r#""Program log: a""#), 20, &want, &store, &stats, &mut sess, &|_| {});
+        assert_eq!(stats.sub_state("M"), Some((10, 0)), "a failed transaction changed nothing");
+        on_ws_text(&note("null", r#""Program log: a","Log truncated""#), 30, &want, &store, &stats, &mut sess, &|_| {});
+        assert_eq!(stats.sub_state("M"), Some((10, 30)), "no trade line: dropped unparsed, but the coin is marked");
+        let broken = format!(r#""{TRADE_B64_PREFIX}notbase64""#);
+        on_ws_text(&note("null", &broken), 40, &want, &store, &stats, &mut sess, &|_| {});
+        assert_eq!(stats.sub_state("M"), Some((10, 40)), "a trade line that does not decode");
+        stats.subs_reset();
+        assert_eq!(stats.sub_state("M"), None, "a reconnect confirms nothing");
     }
 
     #[test]

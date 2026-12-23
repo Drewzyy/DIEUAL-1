@@ -63,6 +63,19 @@ pub struct Lane {
     reserves: Mutex<HashMap<i64, (f64, f64)>>,
 }
 
+/// The shortest time between forced reads of one coin, so a burst of unreadable notifications cannot turn into a burst of reads.
+const DIRTY_FLOOR_MS: i64 = 1_000;
+
+#[derive(Debug, Default)]
+struct QuietReads {
+    /// Silent reads in a row that found nothing new.
+    clean: u32,
+    reads: u64,
+    missed: u64,
+    /// Differences waiting two seconds for the trade that explains them: (mint, when read).
+    pending: Vec<(String, i64)>,
+}
+
 pub struct Trader {
     pub cfg: Config,
     pub db: Arc<Db>,
@@ -82,7 +95,10 @@ pub struct Trader {
     stats_cache: Mutex<HashMap<String, (StatsKey, LaneStats)>>,
     pub(crate) labeller: crate::labels::Labeller,
     pub(crate) feed_refs: Mutex<HashMap<String, u32>>,
-    polled: Mutex<HashMap<String, (Curve, i64, bool)>>,
+    /// mint -> (curve, when it arrived, complete, when the read started)
+    polled: Mutex<HashMap<String, (Curve, i64, bool, i64)>>,
+    /// How far silence can be trusted: clean silent reads in a row, and reads that found a price the feed had missed.
+    quiet: Mutex<QuietReads>,
     /// When each coin's curve was last asked of the node, read or failed (one read per coin per gap, whatever the number of lanes and twins).
     polling: Mutex<HashMap<String, i64>>,
     migrated: Mutex<HashSet<String>>,
@@ -265,6 +281,7 @@ impl Trader {
             labeller: Default::default(),
             feed_refs: Mutex::new(HashMap::new()),
             polled: Mutex::new(HashMap::new()),
+            quiet: Mutex::new(QuietReads::default()),
             polling: Mutex::new(Default::default()),
             migrated: Mutex::new(HashSet::new()),
             poll_checks: std::sync::atomic::AtomicU32::new(0),
@@ -930,10 +947,12 @@ impl Trader {
         let t = self.feed.store.last(mint);
         let p = self.polled.lock().unwrap().get(mint).cloned();
         let from_trade = t.as_ref().map(|t| (Curve { v_sol: t.v_sol, v_tokens: t.v_tokens, real_sol: t.real_sol }, t.recv_ms));
+        let dirty = self.feed.stats.sub_state(mint).map(|s| s.1).unwrap_or(0);
         let best = match (from_trade, p) {
-            (Some(a), Some((c, ts, _))) => if ts > a.1 + 1500 { Some(c) } else { Some(a.0) },
+            // a read made after an unreadable notification that is newer than the last trade wins at once
+            (Some(a), Some((c, ts, _, started))) => if ts > a.1 + 1500 || (dirty > 0 && dirty >= a.1 && started > dirty) { Some(c) } else { Some(a.0) },
             (Some(a), None) => Some(a.0),
-            (None, Some((c, _, _))) => Some(c),
+            (None, Some((c, _, _, _))) => Some(c),
             (None, None) => None,
         };
         best.filter(|c| c.valid())
@@ -941,15 +960,30 @@ impl Trader {
 
     /// Read a position's curve from the node, but only when that is needed: a trade event newer than `FRESH_TRADE_MS` already gives the
     /// price, a read made for any lane in the last few seconds is shared, and the gap between reads follows the daily Helius budget
-    /// (slower for the learning and shadow lanes than for the lanes that matter). One read at a time per coin.
+    /// (slower for the learning and shadow lanes than for the lanes that matter). A notification about the curve that carried no
+    /// readable trade forces a read at once. A coin whose silence has proved trustworthy is read less often (`quiet_gap_ms`).
     async fn poll_curve_if_needed(&self, style: &str, mint: &str, curve_addr: &str) {
         let Some(rpc) = &self.rpc else { return };
         let now = now_ms();
-        if self.feed.store.last_trade_ms(mint).is_some_and(|t| now - t < crate::credits::FRESH_TRADE_MS) {
+        self.settle_missed(now);
+        let last_trade = self.feed.store.last_trade_ms(mint).unwrap_or(0);
+        let sub = self.feed.stats.sub_state(mint);
+        let read_started = self.polled.lock().unwrap().get(mint).map(|p| p.3).unwrap_or(0);
+        let dirty = sub.is_some_and(|(_, d)| d > 0 && d >= last_trade && read_started <= d);
+        if !dirty && last_trade > 0 && now - last_trade < crate::credits::FRESH_TRADE_MS {
             return;
         }
         let critical = style != self.cfg.learning_mode.explorer.style && !style.starts_with("shadow-");
-        let gap = crate::credits::poll_gap_ms(rpc.meter.level(), critical);
+        let level = rpc.meter.level();
+        let eligible = !dirty && self.quiet_eligible(mint, now, last_trade.max(read_started));
+        let gap = if dirty {
+            DIRTY_FLOOR_MS
+        } else if eligible {
+            let q = self.quiet.lock().unwrap();
+            crate::credits::quiet_gap_ms(level, critical, if q.pending.is_empty() { q.clean } else { 0 })
+        } else {
+            crate::credits::poll_gap_ms(level, critical)
+        };
         {
             let mut g = self.polling.lock().unwrap();
             if g.get(mint).is_some_and(|at| now - *at < gap) {
@@ -960,11 +994,69 @@ impl Trader {
             }
             g.insert(mint.to_string(), now);
         }
-        self.poll_curve(mint, curve_addr).await;
+        // a silent read: compare what the node says with what we believed. Only when what we believed was seen on this subscription.
+        let before = if eligible { self.current_curve(mint) } else { None };
+        let got = self.poll_curve(mint, curve_addr, dirty).await;
+        if let (Some(a), Some(b)) = (before, got) {
+            let moved = self.feed.store.last_trade_ms(mint).unwrap_or(0) != last_trade || self.feed.stats.sub_state(mint).is_none_or(|(_, d)| d >= now);
+            if !moved {
+                let mut q = self.quiet.lock().unwrap();
+                let same = (a.v_sol / b.v_sol - 1.0).abs() < 1e-6 && (a.v_tokens / b.v_tokens - 1.0).abs() < 1e-6;
+                if same {
+                    q.clean = q.clean.saturating_add(1);
+                    q.reads += 1;
+                } else {
+                    // the trade may simply still be on its way: judged two seconds from now
+                    q.pending.push((mint.to_string(), now));
+                }
+            }
+        }
     }
 
-    async fn poll_curve(&self, mint: &str, curve_addr: &str) {
-        let Some(rpc) = &self.rpc else { return };
+    /// Whether silence on this coin can be trusted: its own subscription is confirmed on the current connection, a price has been
+    /// seen since then, the socket is delivering, and it is not the program-wide feed (where a dropped log cannot be matched to a coin).
+    fn quiet_eligible(&self, mint: &str, now: i64, last_known_ms: i64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.feed.all_trades() || !self.feed.connected.load(Relaxed) || now - self.feed.stats.last_data_ms.load(Relaxed) > crate::rpc::SLOT_STALL_MS {
+            return false;
+        }
+        self.feed.stats.sub_state(mint).is_some_and(|(confirmed, _)| last_known_ms >= confirmed)
+    }
+
+    /// Price differences found by silent reads: not a miss if the trade (or notification) arrived right after, else a miss, which
+    /// sends every coin back to the normal gap.
+    fn settle_missed(&self, now: i64) {
+        let mut q = self.quiet.lock().unwrap();
+        if q.pending.is_empty() {
+            return;
+        }
+        let due: Vec<(String, i64)> = q.pending.iter().filter(|(_, at)| now - at >= 2_000).cloned().collect();
+        q.pending.retain(|(_, at)| now - at < 2_000);
+        for (mint, at) in due {
+            q.reads += 1;
+            let explained = self.feed.store.last_trade_ms(&mint).is_some_and(|t| t >= at) || self.feed.stats.sub_state(&mint).is_some_and(|(_, d)| d >= at);
+            if explained {
+                continue;
+            }
+            q.missed += 1;
+            q.clean = 0;
+            if q.missed <= 20 {
+                self.hub.log(format!("curve poll {mint}: the price changed with nothing on the feed ({} of {} silent reads); reading at the normal pace again", q.missed, q.reads));
+            }
+        }
+    }
+
+    /// (silent reads judged, of which the feed had missed a change)
+    pub fn quiet_read_counts(&self) -> (u64, u64) {
+        let q = self.quiet.lock().unwrap();
+        (q.reads, q.missed)
+    }
+
+    /// Returns the curve when the read was accepted. `forced` reads (after an unreadable notification) skip the drift self-check,
+    /// because a large move is exactly what they are looking for.
+    async fn poll_curve(&self, mint: &str, curve_addr: &str, forced: bool) -> Option<Curve> {
+        let rpc = self.rpc.as_ref()?;
+        let started = now_ms();
         // a half-open connection must not freeze the stop-loss loop of the position that asked
         let res = match tokio::time::timeout(Duration::from_secs(3), rpc.curve_state(curve_addr)).await {
             Ok(r) => r,
@@ -979,8 +1071,8 @@ impl Trader {
                     if n < 6 || drift > 0.25 {
                         self.hub.log(format!("curve poll check {mint}: polled price {:.4e} vs last trade {:.4e} (drift {:.1}%, trade {} ms old)", c.price(), t.price(), drift * 100.0, now_ms() - t.recv_ms));
                     }
-                    if drift > 0.25 && now_ms() - t.recv_ms < 5_000 {
-                        return;
+                    if !forced && drift > 0.25 && now_ms() - t.recv_ms < 5_000 {
+                        return None;
                     }
                 }
                 {
@@ -992,11 +1084,12 @@ impl Trader {
                             g.clear();
                         }
                     }
-                    g.insert(mint.to_string(), (c, now_ms(), complete));
+                    g.insert(mint.to_string(), (c, now_ms(), complete, started));
                 }
                 if complete {
                     self.on_migration(mint);
                 }
+                return Some(c);
             }
             Ok(_) => {}
             Err(e) => {
@@ -1006,6 +1099,7 @@ impl Trader {
                 }
             }
         }
+        None
     }
 
     // ------------------------------------------------------------ entry
@@ -1991,6 +2085,127 @@ mod tests {
         let hub = Hub::new();
         let t = Trader::new(cfg, db, hub.clone(), TradeFeed::offline(), None, 150.0, dir.to_path_buf(), true);
         (t, hub)
+    }
+
+    /// A tiny node that answers every getAccountInfo with the curve in `reply` and counts the reads.
+    async fn node(reply: Arc<Mutex<Curve>>, reads: Arc<std::sync::atomic::AtomicU32>) -> Arc<crate::rpc::Rpc> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (reply, reads) = (reply.clone(), reads.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    while s.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let c = *reply.lock().unwrap();
+                        let mut d = vec![0u8; 125];
+                        d[8..16].copy_from_slice(&((c.v_tokens * 1e6) as u64).to_le_bytes());
+                        d[16..24].copy_from_slice(&((c.v_sol * 1e9) as u64).to_le_bytes());
+                        d[32..40].copy_from_slice(&((c.real_sol * 1e9) as u64).to_le_bytes());
+                        use base64::Engine;
+                        let body = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"value":{"data":[base64::engine::general_purpose::STANDARD.encode(&d),"base64"]}}}).to_string();
+                        let r = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                        if s.write_all(r.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Arc::new(crate::rpc::Rpc::new(&url, 100.0))
+    }
+
+    /// An open position whose coin has a confirmed, silent subscription and a learned long quiet gap.
+    async fn quiet_position(dir: &std::path::Path) -> (Arc<Trader>, Arc<Db>, i64, Arc<Mutex<Curve>>, Arc<std::sync::atomic::AtomicU32>) {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut sim = Sim::new("TESTMINT");
+        let reply = Arc::new(Mutex::new(Curve { v_sol: 30.0, v_tokens: 1.0e9, real_sol: 0.0 }));
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let rpc = node(reply.clone(), reads.clone()).await;
+        let t = Trader::new(test_cfg(), db.clone(), Hub::new(), TradeFeed::offline(), Some(rpc), 150.0, dir.to_path_buf(), false);
+        t.hold_feed("TESTMINT", "CURVE");
+        for i in 0..14 {
+            sim.trade(i as f64, &format!("b{i}"), true, 1.0);
+        }
+        // the trades are 6 s old, so the price is no longer fresh
+        let at = now_ms() - 6_000;
+        for (_, tr) in sim.out.drain(..) {
+            *reply.lock().unwrap() = Curve { v_sol: tr.v_sol, v_tokens: tr.v_tokens, real_sol: tr.real_sol };
+            t.feed.store.add(Trade { recv_ms: at, ..tr });
+        }
+        t.feed.stats.sub_confirmed("TESTMINT", 5, at - 1_000);
+        t.feed.stats.last_data_ms.store(now_ms() + 60_000, std::sync::atomic::Ordering::SeqCst);
+        t.quiet.lock().unwrap().clean = crate::credits::QUIET_STEP2_AFTER;
+        // a read just happened: under the long gap the next one is 20 s away
+        t.polling.lock().unwrap().insert("TESTMINT".into(), now_ms());
+        let id = t.try_enter("momentum", &pick()).await.unwrap();
+        (t, db, id, reply, reads)
+    }
+
+    fn crash(reply: &Mutex<Curve>) {
+        let mut c = reply.lock().unwrap();
+        let k = c.v_sol * c.v_tokens;
+        c.v_sol *= 0.6;
+        c.v_tokens = k / c.v_sol;
+    }
+
+    async fn closed_within(db: &Db, id: i64, ms: u64) -> bool {
+        for _ in 0..ms / 20 {
+            if db.position_by_id(id).is_some_and(|p| p.state == PosState::Closed) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_stop_still_fires_when_the_stream_drops_during_a_long_quiet_gap() {
+        let dir = std::env::temp_dir().join(format!("ct-drop-{}", now_ms()));
+        let (t, db, id, reply, reads) = quiet_position(&dir).await;
+        crash(&reply);
+        // the price fell and nothing reached the feed: under the learned gap the loop does not read
+        assert!(!closed_within(&db, id, 2_300).await);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // the stream drops: silence is no longer trusted, so the normal 2 s gap applies and the stop sells
+        t.feed.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+        t.feed.stats.subs_reset();
+        assert!(closed_within(&db, id, 3_000).await, "the stop must fire");
+        assert!(db.position_by_id(id).unwrap().exit_reason.contains("stop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_notification_forces_a_read_at_once_even_just_after_a_trade() {
+        let dir = std::env::temp_dir().join(format!("ct-dirty-{}", now_ms()));
+        let (t, db, id, reply, reads) = quiet_position(&dir).await;
+        // a trade has just arrived, so without the mark there would be no read for five seconds
+        let last = t.feed.store.last("TESTMINT").unwrap();
+        t.feed.store.add(Trade { recv_ms: now_ms(), signature: "newest".into(), slot: last.slot + 1, ..last });
+        crash(&reply);
+        t.feed.stats.mark_dirty("TESTMINT", now_ms());
+        assert!(closed_within(&db, id, 2_000).await, "read and sold well inside the 5 s freshness window");
+        assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_silent_read_that_finds_a_missed_change_goes_back_to_the_normal_gap() {
+        let dir = std::env::temp_dir().join(format!("ct-miss-{}", now_ms()));
+        let (t, _db, _id, _reply, _reads) = quiet_position(&dir).await;
+        t.quiet.lock().unwrap().pending.push(("TESTMINT".into(), now_ms() - 3_000));
+        t.settle_missed(now_ms());
+        let clean = t.quiet.lock().unwrap().clean;
+        assert_eq!((clean, t.quiet_read_counts()), (0, (1, 1)));
+        // a difference explained by a trade that arrived right after the read is not a miss
+        t.quiet.lock().unwrap().clean = 50;
+        t.quiet.lock().unwrap().pending.push(("TESTMINT".into(), now_ms() - 20_000));
+        t.settle_missed(now_ms());
+        let clean = t.quiet.lock().unwrap().clean;
+        assert_eq!((clean, t.quiet_read_counts().1), (50, 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn pick() -> Pick {

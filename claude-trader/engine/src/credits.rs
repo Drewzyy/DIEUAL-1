@@ -9,7 +9,9 @@
 //!   0 normal   - on track to stay under the daily budget
 //!   1 saving   - on pace to pass the budget (or 80% of it is spent): slower polling, fewer lookups, quiet coins dropped sooner
 //!   2 minimum  - the budget is spent: only exit reads for open positions and the cheapest feed; no new coin lookups
-//! Exit reads for open positions are never switched off at any level; they only get slower (never slower than every 10 s).
+//! Exit reads for open positions are never switched off at any level. They get slower with the level (never slower than every 10 s),
+//! with one exception: a coin whose own feed subscription is confirmed and silent may be read every 10 s, then every 20 s, once a long
+//! run of such silent reads has never found a price the feed missed (`quiet_gap_ms`; any miss goes back to the normal gap).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -179,6 +181,20 @@ pub fn poll_gap_ms(level: Level, critical: bool) -> i64 {
         (Level::Saving, false) => 6_000,
         (Level::Minimum, true) => 5_000,
         (Level::Minimum, false) => 10_000,
+    }
+}
+
+/// Silent reads in a row with no price the feed had missed, before the quiet gap becomes 10 s and then 20 s.
+pub const QUIET_STEP1_AFTER: u32 = 30;
+pub const QUIET_STEP2_AFTER: u32 = 100;
+
+/// The gap for a coin whose silence can be trusted (see `Trader::quiet_eligible`): the normal gap until enough clean silent reads.
+pub fn quiet_gap_ms(level: Level, critical: bool, clean_reads: u32) -> i64 {
+    let base = poll_gap_ms(level, critical);
+    match clean_reads {
+        n if n >= QUIET_STEP2_AFTER => base.max(20_000),
+        n if n >= QUIET_STEP1_AFTER => base.max(10_000),
+        _ => base,
     }
 }
 
