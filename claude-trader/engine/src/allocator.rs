@@ -83,7 +83,7 @@ pub fn replay(points: &[Point], cfg: &AllocatorCfg, seed: u64) -> (f64, f64) {
     let (mut got, mut used) = (0.0, 0.0);
     for t in 0..points.len() {
         let past = &points[..t];
-        let w = weigh(&Input { mode: ALL, points: past, prior_mean: 0.0, prior_trades: 0, cfg, resamples: 200, now: points[t].ts, paused: None, seed: seed ^ t as u64 });
+        let w = weigh(&Input { mode: ALL, points: past, coins: &[], prior_mean: 0.0, prior_trades: 0, cfg, resamples: 200, now: points[t].ts, paused: None, seed: seed ^ t as u64 });
         got += w.weight * points[t].ret;
         used += w.weight;
     }
@@ -98,7 +98,7 @@ pub fn family_check(rows: &mut BTreeMap<String, Vec<Weight>>) {
     let cut = ps.iter().zip(&pass).filter(|(_, ok)| **ok).map(|(p, _)| *p).fold(f64::MIN, f64::max);
     for w in rows.values_mut().flatten().filter(|w| w.ahead) {
         let mode = mode_words(&w.mode);
-        if w.p.is_none_or(|p| p <= cut) {
+        if w.p.is_some_and(|p| p <= cut) {
             w.status = "winning".into();
             w.weight = 1.0;
             w.reason = format!("Winning{mode}: CI above 0 ({:+.1}% or better per trade)", w.ci_low_pct.unwrap_or(0.0));
@@ -204,6 +204,8 @@ pub fn seed_of(lane: &str, mode: &str, pts: &[Point]) -> u64 {
 pub struct Input<'a> {
     pub mode: &'a str,
     pub points: &'a [Point],
+    /// The coin of each point, in the same order: trades on one coin count as one piece of evidence. Empty = each its own.
+    pub coins: &'a [&'a str],
     /// The lane's overall mean return and trade count (what a mode row leans on while it has few trades of its own).
     pub prior_mean: f64,
     pub prior_trades: u32,
@@ -228,7 +230,15 @@ pub fn weigh(i: &Input) -> Weight {
     let mut b = leaderboard::board(i.points, min, i.resamples);
     let half = i.cfg.half_life_trades;
     let mut rets: Vec<f64> = i.points.iter().map(|p| p.ret).collect();
-    let mut p = None;
+    let by_coin: Vec<(&str, f64)> = if i.coins.len() == rets.len() { i.coins.iter().copied().zip(rets.iter().copied()).collect() } else { vec![] };
+    // None means "not proven", never a pass: too few trades or coins, or no variation to judge by
+    let mut p = if by_coin.is_empty() { crate::stats::t_p(&rets) } else { crate::stats::cluster_t_p(&by_coin) };
+    if !by_coin.is_empty() && b.ci_low_pct.is_some() {
+        // the range draws whole coins
+        let range = crate::stats::cluster_bootstrap_mean_ci(&by_coin, i.resamples.max(100), i.seed);
+        b.ci_low_pct = range.map(|r| r.1 * 100.0);
+        b.ci_high_pct = range.map(|r| r.2 * 100.0);
+    }
     let mut draw = thompson_draw(&rets, i.prior_mean, i.seed);
     if half > 0 && n >= 2 {
         // forgetting: the order matters, and both the sampling and the winning or losing range use the discounted evidence
@@ -238,21 +248,22 @@ pub fn weigh(i: &Input) -> Weight {
         let (m, sd) = posterior_discounted(&rets, i.prior_mean, half);
         draw = m + sd * normal_draw(i.seed);
         let (mean, sd, _, kish) = discounted(&rets, half);
+        let coins = if by_coin.is_empty() { rets.len() } else { i.coins.iter().collect::<BTreeSet<_>>().len() };
+        p = None;
         if b.ci_low_pct.is_some() && kish > 1.0 {
-            let se = sd / kish.sqrt();
+            let se = sd / kish.min(coins as f64).max(1.0).sqrt();
             b.mean_ret_pct = mean * 100.0;
             b.ci_low_pct = Some((mean - 1.96 * se) * 100.0);
             b.ci_high_pct = Some((mean + 1.96 * se) * 100.0);
-            // normal approximation: the effective number of trades is at least the trades a verdict needs
-            if se > 1e-12 {
+            // normal approximation: a verdict needs `min` trades, and at least `MIN_CLUSTERS` coins
+            if se > 1e-12 && coins >= crate::stats::MIN_CLUSTERS {
                 p = Some(0.5 * erfc(mean / se / std::f64::consts::SQRT_2));
             }
         }
-    } else {
-        p = crate::stats::t_p(&rets);
     }
-    let mk = |weight: f64, status: &str, reason: String| Weight { mode: i.mode.to_string(), weight, status: status.into(), reason, trades: n, mean_ret_pct: b.mean_ret_pct, ci_low_pct: b.ci_low_pct, ci_high_pct: b.ci_high_pct, last_ts, p: None, ahead: false, sampled: 0.0 };
+    let mk = |weight: f64, status: &str, reason: String| Weight { mode: i.mode.to_string(), weight, status: status.into(), reason, trades: n, mean_ret_pct: b.mean_ret_pct, ci_low_pct: b.ci_low_pct, ci_high_pct: b.ci_high_pct, last_ts, p, ahead: false, sampled: 0.0 };
     if let Some(note) = i.paused {
+        // a paused lane stays in the family: dropping the known losers would make the others pass more easily
         let short = note.split(':').next().unwrap_or("").trim();
         return mk(0.0, "paused", format!("Paused: losing ({short})"));
     }
@@ -274,7 +285,7 @@ pub fn weigh(i: &Input) -> Weight {
         }
         _ => mk(sampled, "unclear", format!("Unclear{}: CI includes 0, sized by sampling", mode_words(i.mode))),
     };
-    (w.p, w.ahead, w.sampled) = (p, w.status == "winning", sampled);
+    (w.ahead, w.sampled) = (w.status == "winning", sampled);
     w
 }
 
@@ -523,13 +534,13 @@ impl Trader {
         min_viable_size(self.fee_gate_sol())
     }
 
-    fn alloc_load_points(&self, lane: &str) -> Vec<(Point, String)> {
+    fn alloc_load_points(&self, lane: &str) -> Vec<(Point, String, String)> {
         self.db.with_conn(|c| {
-            let mut st = match c.prepare("SELECT ts,pnl_sol,ret,mode FROM alloc_trades WHERE lane=? ORDER BY ts,pos_id") {
+            let mut st = match c.prepare("SELECT ts,pnl_sol,ret,mode,mint FROM alloc_trades WHERE lane=? ORDER BY ts,pos_id") {
                 Ok(s) => s,
                 Err(_) => return vec![],
             };
-            st.query_map([lane], |r| Ok((Point { ts: r.get(0)?, pnl_sol: r.get(1)?, ret: r.get(2)? }, r.get::<_, String>(3)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            st.query_map([lane], |r| Ok((Point { ts: r.get(0)?, pnl_sol: r.get(1)?, ret: r.get(2)? }, r.get::<_, String>(3)?, r.get::<_, String>(4)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         })
     }
 
@@ -538,12 +549,14 @@ impl Trader {
         let all = self.alloc_load_points(lane);
         let rs = self.cfg.learning.bootstrap_resamples.min(1500);
         let paused = self.lane_pause_note(lane);
-        let pts_all: Vec<Point> = all.iter().map(|(p, _)| *p).collect();
+        let pts_all: Vec<Point> = all.iter().map(|(p, _, _)| *p).collect();
+        let coins_all: Vec<&str> = all.iter().map(|(_, _, c)| c.as_str()).collect();
         let overall_mean = crate::stats::mean(&pts_all.iter().map(|p| p.ret).collect::<Vec<_>>());
-        let mut out = vec![weigh(&Input { mode: ALL, points: &pts_all, prior_mean: 0.0, prior_trades: 0, cfg, resamples: rs, now, paused: paused.as_deref(), seed: seed_of(lane, ALL, &pts_all) })];
+        let mut out = vec![weigh(&Input { mode: ALL, points: &pts_all, coins: &coins_all, prior_mean: 0.0, prior_trades: 0, cfg, resamples: rs, now, paused: paused.as_deref(), seed: seed_of(lane, ALL, &pts_all) })];
         for m in MODES {
-            let pts: Vec<Point> = all.iter().filter(|(_, md)| md == m).map(|(p, _)| *p).collect();
-            out.push(weigh(&Input { mode: m, points: &pts, prior_mean: overall_mean, prior_trades: pts_all.len() as u32, cfg, resamples: rs, now, paused: paused.as_deref(), seed: seed_of(lane, m, &pts) }));
+            let pts: Vec<Point> = all.iter().filter(|(_, md, _)| md == m).map(|(p, _, _)| *p).collect();
+            let coins: Vec<&str> = all.iter().filter(|(_, md, _)| md == m).map(|(_, _, c)| c.as_str()).collect();
+            out.push(weigh(&Input { mode: m, points: &pts, coins: &coins, prior_mean: overall_mean, prior_trades: pts_all.len() as u32, cfg, resamples: rs, now, paused: paused.as_deref(), seed: seed_of(lane, m, &pts) }));
         }
         out
     }
@@ -995,7 +1008,7 @@ mod tests {
 
     fn weigh_mode(mode: &str, p: &[Point], prior_mean: f64, prior_trades: u32, now: i64, paused: Option<&str>) -> Weight {
         let c = cfg();
-        weigh(&Input { mode, points: p, prior_mean, prior_trades, cfg: &c, resamples: 3000, now, paused, seed: seed_of("lane", mode, p) })
+        weigh(&Input { mode, points: p, coins: &[], prior_mean, prior_trades, cfg: &c, resamples: 3000, now, paused, seed: seed_of("lane", mode, p) })
     }
 
     fn winners(n: usize) -> Vec<f64> {
@@ -1045,7 +1058,7 @@ mod tests {
         // a bigger floor in the settings is respected
         let mut c = cfg();
         c.exploration_floor_pct = 20.0;
-        let w = weigh(&Input { mode: ALL, points: &[], prior_mean: 0.0, prior_trades: 0, cfg: &c, resamples: 100, now: 0, paused: None, seed: 1 });
+        let w = weigh(&Input { mode: ALL, points: &[], coins: &[], prior_mean: 0.0, prior_trades: 0, cfg: &c, resamples: 100, now: 0, paused: None, seed: 1 });
         assert_eq!(w.weight, 0.2);
     }
 
@@ -1207,6 +1220,22 @@ mod tests {
         rows.retain(|k, _| k == "lucky");
         family_check(&mut rows);
         assert_eq!(rows["lucky"][0].status, "winning");
+    }
+
+    #[test]
+    fn many_winning_trades_on_a_handful_of_coins_are_not_a_winner() {
+        let c = AllocatorCfg::default();
+        let p: Vec<Point> = (0..40).map(|i| Point { ts: i, pnl_sol: 0.01, ret: 0.05 + (i % 7) as f64 * 0.005 }).collect();
+        let names: Vec<String> = (0..40).map(|i| format!("m{}", i % 9)).collect();
+        let coins: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let w = weigh(&Input { mode: ALL, points: &p, coins: &coins, prior_mean: 0.0, prior_trades: 0, cfg: &c, resamples: 1000, now: 100, paused: None, seed: 1 });
+        assert_eq!(w.p, None, "nine coins prove nothing");
+        let mut rows = BTreeMap::from([("l".to_string(), vec![w])]);
+        family_check(&mut rows);
+        assert_eq!(rows["l"][0].status, "unclear");
+        // paused lanes keep their p value, so they still count among the things looked at
+        let w = weigh(&Input { mode: ALL, points: &p, coins: &[], prior_mean: 0.0, prior_trades: 0, cfg: &c, resamples: 1000, now: 100, paused: Some("x: y"), seed: 1 });
+        assert!(w.status == "paused" && w.p.is_some());
     }
 
     /// A lane whose mean return per trade is `before` for the first `split` trades and `after` from then on, with memecoin sized noise.

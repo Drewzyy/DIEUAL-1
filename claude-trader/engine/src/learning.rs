@@ -1018,6 +1018,12 @@ pub fn promotion_verdict(main_returns: &[f64], shadow_returns: &[f64], min_trade
 pub const TESTS_KEY: &str = "learn.tests";
 const TESTS_WINDOW_MS: i64 = 30 * 86_400_000;
 
+/// The p value of a test's trades with trades on one coin counted together. Too few coins to judge is "not proven" (1.0).
+fn coin_p(trades: &[(String, f64)]) -> f64 {
+    let v: Vec<(&str, f64)> = trades.iter().map(|(c, r)| (c.as_str(), *r)).collect();
+    crate::stats::cluster_t_p(&v).unwrap_or(1.0)
+}
+
 /// Add this test's p value to the ledger and say whether it still stands out among all tests of the last 30 days
 /// (Benjamini-Hochberg). Returns (passes, how many tests were counted).
 fn count_the_try(db: &crate::db::Db, now: i64, p: f64) -> (bool, usize) {
@@ -1630,8 +1636,9 @@ impl Learner {
     }
 
     /// Per-trade returns (net P/L divided by the trade size) of the lane and its test lane since the test started.
-    fn returns_since(&self, lane: &str, ch: &ChangeRow) -> (Vec<f64>, Vec<f64>) {
-        let rt = |l: &str| -> Vec<f64> { self.db.load_closed(l, false).into_iter().filter(|p| p.exit_ms.unwrap_or(0) >= ch.start_ms && p.entry_ms >= ch.start_ms && p.size_sol > 0.0).map(|p| p.pnl_sol / p.size_sol).collect() };
+    /// (coin, return) of each closed trade since the test started, main lane and test lane.
+    fn returns_since(&self, lane: &str, ch: &ChangeRow) -> (Vec<(String, f64)>, Vec<(String, f64)>) {
+        let rt = |l: &str| -> Vec<(String, f64)> { self.db.load_closed(l, false).into_iter().filter(|p| p.exit_ms.unwrap_or(0) >= ch.start_ms && p.entry_ms >= ch.start_ms && p.size_sol > 0.0).map(|p| (p.mint.clone(), p.pnl_sol / p.size_sol)).collect() };
         (rt(lane), rt(&shadow_of(lane)))
     }
 
@@ -1645,11 +1652,11 @@ impl Learner {
         if !ready {
             return vec![];
         }
-        let (main_r, shadow_r) = self.returns_since(lane, &ch);
+        let (main_c, shadow_c) = self.returns_since(lane, &ch);
+        let (main_r, shadow_r): (Vec<f64>, Vec<f64>) = (main_c.iter().map(|x| x.1).collect(), shadow_c.iter().map(|x| x.1).collect());
         let (won, mut text) = promotion_verdict(&main_r, &shadow_r, self.promotion_min_trades, self.resamples);
         // a test without enough trades to measure still counts as a try
-        let p = crate::stats::t_p(&shadow_r).unwrap_or(if won { 0.0 } else { 1.0 });
-        let (stands, tries) = count_the_try(&self.db, now, p);
+        let (stands, tries) = count_the_try(&self.db, now, coin_p(&shadow_c));
         let beats = won && stands;
         if won && !stands {
             text.push_str(&format!(" With {tries} tests run in the last 30 days, a result this good can easily be luck, so it is not applied."));
@@ -3081,6 +3088,9 @@ mod tests {
 
     #[test]
     fn every_finished_test_counts_and_old_ones_expire() {
+        let trades = |coins: usize| -> Vec<(String, f64)> { (0..40).map(|i| (format!("m{}", i % coins), 0.04 + (i % 7) as f64 * 0.005)).collect() };
+        assert!(coin_p(&trades(40)) < 0.001);
+        assert_eq!(coin_p(&trades(9)), 1.0, "forty winners on nine coins are not promoted");
         let db = Db::open(":memory:").unwrap();
         let day = 86_400_000i64;
         assert_eq!(count_the_try(&db, day, 0.02), (true, 1), "a single test at 0.02 stands");
