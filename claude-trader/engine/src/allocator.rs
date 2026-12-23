@@ -56,6 +56,35 @@ pub struct Weight {
     pub ci_low_pct: Option<f64>,
     pub ci_high_pct: Option<f64>,
     pub last_ts: i64,
+    /// One sided p value of "the mean return is above 0", for judging all lanes together.
+    #[serde(default)]
+    pub p: Option<f64>,
+    /// The range of this lane alone is above 0 (before the all lanes check).
+    #[serde(default)]
+    pub ahead: bool,
+    /// The sampled weight, used when the lane is ahead but so many lanes were looked at that it could be luck.
+    #[serde(default)]
+    pub sampled: f64,
+}
+
+/// A lane is only "winning" if it still stands out when every lane and market mode is judged together (Benjamini-Hochberg):
+/// with about a hundred rows, a few always look good by luck. Losing and paused rows are left as they are.
+pub fn family_check(rows: &mut BTreeMap<String, Vec<Weight>>) {
+    let ps: Vec<f64> = rows.values().flatten().filter_map(|w| w.p).collect();
+    let pass = crate::stats::benjamini_hochberg(&ps, 0.05);
+    let cut = ps.iter().zip(&pass).filter(|(_, ok)| **ok).map(|(p, _)| *p).fold(f64::MIN, f64::max);
+    for w in rows.values_mut().flatten().filter(|w| w.ahead) {
+        let mode = mode_words(&w.mode);
+        if w.p.is_none_or(|p| p <= cut) {
+            w.status = "winning".into();
+            w.weight = 1.0;
+            w.reason = format!("Winning{mode}: CI above 0 ({:+.1}% or better per trade)", w.ci_low_pct.unwrap_or(0.0));
+        } else {
+            w.status = "unclear".into();
+            w.weight = w.sampled;
+            w.reason = format!("Unclear{mode}: ahead so far, but with this many lanes compared it could be luck");
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Thompson sampling (pure)
@@ -150,7 +179,7 @@ pub fn weigh(i: &Input) -> Weight {
     let n = i.points.len() as u32;
     let last_ts = i.points.iter().map(|p| p.ts).max().unwrap_or(0);
     let b = leaderboard::board(i.points, min, i.resamples);
-    let mk = |weight: f64, status: &str, reason: String| Weight { mode: i.mode.to_string(), weight, status: status.into(), reason, trades: n, mean_ret_pct: b.mean_ret_pct, ci_low_pct: b.ci_low_pct, ci_high_pct: b.ci_high_pct, last_ts };
+    let mk = |weight: f64, status: &str, reason: String| Weight { mode: i.mode.to_string(), weight, status: status.into(), reason, trades: n, mean_ret_pct: b.mean_ret_pct, ci_low_pct: b.ci_low_pct, ci_high_pct: b.ci_high_pct, last_ts, p: None, ahead: false, sampled: 0.0 };
     if let Some(note) = i.paused {
         let short = note.split(':').next().unwrap_or("").trim();
         return mk(0.0, "paused", format!("Paused: losing ({short})"));
@@ -160,7 +189,9 @@ pub fn weigh(i: &Input) -> Weight {
         let w = if n < WARMUP_TRADES && i.prior_trades < WARMUP_TRADES { floor } else { draw_to_weight(thompson_draw(&rets, i.prior_mean, i.seed), floor) };
         return mk(w, "exploring", format!("Exploring{}: {n} of {min} trades", mode_words(i.mode)));
     }
-    match (b.ci_low_pct, b.ci_high_pct) {
+    let p = crate::stats::t_p(&rets);
+    let sampled = draw_to_weight(thompson_draw(&rets, i.prior_mean, i.seed), floor);
+    let mut w = match (b.ci_low_pct, b.ci_high_pct) {
         (Some(lo), _) if lo > 0.0 => mk(1.0, "winning", format!("Winning{}: CI above 0 ({lo:+.1}% or better per trade)", mode_words(i.mode))),
         (_, Some(hi)) if hi < 0.0 => {
             if i.mode != ALL && i.now - last_ts < RETEST_MS {
@@ -171,8 +202,10 @@ pub fn weigh(i: &Input) -> Weight {
                 mk(floor, "losing", format!("Losing: CI below 0 after {n} trades, held at the floor"))
             }
         }
-        _ => mk(draw_to_weight(thompson_draw(&rets, i.prior_mean, i.seed), floor), "unclear", format!("Unclear{}: CI includes 0, sized by sampling", mode_words(i.mode))),
-    }
+        _ => mk(sampled, "unclear", format!("Unclear{}: CI includes 0, sized by sampling", mode_words(i.mode))),
+    };
+    (w.p, w.ahead, w.sampled) = (p, w.status == "winning", sampled);
+    w
 }
 
 // ------------------------------------------------------------------ size and open positions (pure)
@@ -443,12 +476,22 @@ impl Trader {
     pub fn alloc_update_lane(&self, lane: &str, now: i64) {
         let cfg = self.alloc_cfg();
         let rows = self.alloc_rows_for(lane, &cfg, now);
-        let old = self.alloc.lock().unwrap().rows.insert(lane.to_string(), rows.clone());
-        if let Some(old) = old {
+        let (old, new) = {
+            let mut g = self.alloc.lock().unwrap();
+            let old = g.rows.clone();
+            g.rows.insert(lane.to_string(), rows);
+            family_check(&mut g.rows);
+            (old, g.rows.clone())
+        };
+        // one lane's result can change the verdict on another, so every lane that had rows is compared
+        {
             let mut notes = vec![];
-            for (o, n) in old.iter().zip(rows.iter()) {
-                if let Some(t) = change_text(&if o.mode == ALL { lane.to_string() } else { format!("{lane} ({})", o.mode) }, o, n) {
-                    notes.push(t);
+            for (lane, rows) in &new {
+                let Some(before) = old.get(lane) else { continue };
+                for (o, n) in before.iter().zip(rows.iter()) {
+                    if let Some(t) = change_text(&if o.mode == ALL { lane.to_string() } else { format!("{lane} ({})", o.mode) }, o, n) {
+                        notes.push(t);
+                    }
                 }
             }
             if !notes.is_empty() {
@@ -506,6 +549,7 @@ impl Trader {
             let rows = self.alloc_rows_for(&lane, &cfg, now);
             self.alloc.lock().unwrap().rows.insert(lane, rows);
         }
+        family_check(&mut self.alloc.lock().unwrap().rows);
         self.alloc_refresh_groups(now);
     }
 
@@ -1050,7 +1094,7 @@ mod tests {
 
     #[test]
     fn a_weight_change_is_worded_plainly() {
-        let w = |status: &str, weight: f64| Weight { mode: ALL.into(), weight, status: status.into(), reason: "r".into(), trades: 1, mean_ret_pct: 0.0, ci_low_pct: None, ci_high_pct: None, last_ts: 0 };
+        let w = |status: &str, weight: f64| Weight { mode: ALL.into(), weight, status: status.into(), reason: "r".into(), trades: 1, mean_ret_pct: 0.0, ci_low_pct: None, ci_high_pct: None, last_ts: 0, p: None, ahead: false, sampled: 0.0 };
         assert!(change_text("a", &w("exploring", 0.05), &w("winning", 1.0)).unwrap().contains("exploring to winning"));
         assert!(change_text("a", &w("unclear", 0.3), &w("unclear", 0.5)).is_none());
         assert!(change_text("a", &w("unclear", 0.3), &w("unclear", 0.7)).unwrap().contains("30% to 70%"));
@@ -1070,5 +1114,20 @@ mod tests {
         assert_eq!(catch_up_floor(0.40, 1.0), 0.40, "a bigger shipped floor is kept");
         assert_eq!(catch_up_floor(0.05, f64::NAN), 0.05);
         assert_eq!(catch_up_floor(0.05, 9.0), 0.20);
+    }
+
+    #[test]
+    fn a_lane_that_only_looks_good_among_many_is_not_called_winning() {
+        let w = |p: f64, ahead: bool| Weight { mode: ALL.into(), weight: if ahead { 1.0 } else { 0.3 }, status: if ahead { "winning" } else { "unclear" }.into(), reason: String::new(), trades: 40, mean_ret_pct: 1.0, ci_low_pct: Some(0.1), ci_high_pct: Some(2.0), last_ts: 0, p: Some(p), ahead, sampled: 0.4 };
+        let mut rows: BTreeMap<String, Vec<Weight>> = (0..30).map(|i| (format!("l{i}"), vec![w(0.6, false)])).collect();
+        rows.insert("lucky".into(), vec![w(0.02, true)]);
+        rows.insert("strong".into(), vec![w(0.00001, true)]);
+        family_check(&mut rows);
+        assert_eq!((rows["lucky"][0].status.as_str(), rows["lucky"][0].weight), ("unclear", 0.4));
+        assert_eq!((rows["strong"][0].status.as_str(), rows["strong"][0].weight), ("winning", 1.0));
+        // alone, the same lane passes: the check is about how many were looked at, and it can be undone
+        rows.retain(|k, _| k == "lucky");
+        family_check(&mut rows);
+        assert_eq!(rows["lucky"][0].status, "winning");
     }
 }

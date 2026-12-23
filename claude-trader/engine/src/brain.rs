@@ -21,7 +21,7 @@ pub const EXTENSION: &str = "ctbrain";
 /// Settings and learned values that travel, by exact key.
 const KV_KEYS: &[&str] = &[
     "alloc.backfilled", "alloc.changes", "alloc.groups", "alloc.last_league", "alloc.memory_lines", "alloc.note_ts", "alloc.rows", "alloc.settings",
-    "boost.enabled", "explore.off", "explore.target", "feed_mode", "helius.dailyBudget", "lab.last", "lane.opts", "lanes.switch", "learn.memory",
+    "boost.enabled", "explore.off", "explore.target", "feed_mode", "helius.dailyBudget", "lab.last", "lane.opts", "lanes.switch", "learn.memory", "learn.tests",
     "lm.memory_lines", "lm.model", "lm.refit", "lm.settings", "lm.state", "market.cryptoEnabled", "market.mode", "notify.settings",
     "notify.updatePingOff.v1", "paper.maxLearning", "paperfill", "recorder.settings", "risk.dailyLossLimitEnabled", "rules.applied",
     "rules.dismissed", "rules.pending", "slice-saved-sol", "stocks.cash", "stocks.reviewedTrades", "stocks.settings", "twins.sets",

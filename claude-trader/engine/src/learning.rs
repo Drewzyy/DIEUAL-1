@@ -1014,6 +1014,21 @@ pub fn promotion_verdict(main_returns: &[f64], shadow_returns: &[f64], min_trade
     (ok && !worse, text)
 }
 
+/// Every finished test is remembered here (won or lost), so a win is judged against how many tries it took.
+pub const TESTS_KEY: &str = "learn.tests";
+const TESTS_WINDOW_MS: i64 = 30 * 86_400_000;
+
+/// Add this test's p value to the ledger and say whether it still stands out among all tests of the last 30 days
+/// (Benjamini-Hochberg). Returns (passes, how many tests were counted).
+fn count_the_try(db: &crate::db::Db, now: i64, p: f64) -> (bool, usize) {
+    let mut l: Vec<(i64, f64)> = db.kv_get(TESTS_KEY).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    l.retain(|(ts, _)| now - ts < TESTS_WINDOW_MS);
+    l.push((now, p));
+    db.kv_set(TESTS_KEY, &serde_json::to_string(&l).unwrap_or_default());
+    let pass = crate::stats::benjamini_hochberg(&l.iter().map(|x| x.1).collect::<Vec<_>>(), 0.05);
+    (pass.last() == Some(&true), l.len())
+}
+
 // ============================================================================ the stateful part
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1631,7 +1646,14 @@ impl Learner {
             return vec![];
         }
         let (main_r, shadow_r) = self.returns_since(lane, &ch);
-        let (beats, text) = promotion_verdict(&main_r, &shadow_r, self.promotion_min_trades, self.resamples);
+        let (won, mut text) = promotion_verdict(&main_r, &shadow_r, self.promotion_min_trades, self.resamples);
+        // a test without enough trades to measure still counts as a try
+        let p = crate::stats::t_p(&shadow_r).unwrap_or(if won { 0.0 } else { 1.0 });
+        let (stands, tries) = count_the_try(&self.db, now, p);
+        let beats = won && stands;
+        if won && !stands {
+            text.push_str(&format!(" With {tries} tests run in the last 30 days, a result this good can easily be luck, so it is not applied."));
+        }
         ch.result = text;
         ch.done_ms = now;
         let mut fx = vec![Self::stop_shadow_fx(lane)];
@@ -3055,6 +3077,18 @@ mod tests {
         // both without losses: not strictly better
         let a = arm_stat(&[0.01; 10]);
         assert!(!shadow_beats(&a, &arm_stat(&[0.02; 10]), 10).0);
+    }
+
+    #[test]
+    fn every_finished_test_counts_and_old_ones_expire() {
+        let db = Db::open(":memory:").unwrap();
+        let day = 86_400_000i64;
+        assert_eq!(count_the_try(&db, day, 0.02), (true, 1), "a single test at 0.02 stands");
+        for i in 0..8 {
+            assert!(!count_the_try(&db, day + i, 0.9).0);
+        }
+        assert_eq!(count_the_try(&db, 2 * day, 0.02), (false, 10), "the same result after many tries could be luck");
+        assert_eq!(count_the_try(&db, 40 * day, 0.02), (true, 1), "a month later only the new test counts");
     }
 
     #[test]
