@@ -639,6 +639,7 @@ impl Core {
         let bp = self.cash.buying_power().min(self.symbol_room(&sig.symbol, eq));
         let want = ledger::size_shares(eq, bp, q.ask, sig.stop, self.settings.size_pct * mult, self.settings.risk_pct * mult);
         let Some(fill) = extended::ext_buy_fill(&q, want, self.settings.slip.bps_for(&sig.symbol), now, &e) else { return false };
+        let Some(fill) = self.afford(fill) else { return false };
         if !self.cash.debit(fill.price * fill.shares) {
             return false;
         }
@@ -660,6 +661,15 @@ impl Core {
     fn symbol_room(&self, sym: &str, equity: f64) -> f64 {
         let held: f64 = self.positions.iter().filter(|p| p.symbol == sym).map(|p| p.shares * p.last_px.max(p.entry_px)).sum();
         (equity * self.settings.max_symbol_pct / 100.0 - held).max(0.0)
+    }
+
+    /// Sizing used the ask, but the fill pays slippage on top: shrink an order that the cash no longer covers.
+    fn afford(&self, mut f: Fill) -> Option<Fill> {
+        let bp = self.cash.buying_power();
+        if f.shares * f.price > bp {
+            f.shares = ledger::round_shares(bp / f.price);
+        }
+        if f.shares * f.price < ledger::MIN_ORDER_USD { None } else { Some(f) }
     }
 
     fn lane_open(&self, lane: &str) -> usize {
@@ -709,14 +719,16 @@ impl Core {
         let vote = self.votes.get(&sig.symbol).copied();
         if self.vote_active {
             if let Some(v) = vote {
-                want = (want * v.size_mult()).floor();
-                if want < 1.0 {
+                // a boost may not push past the cash or the room left in this symbol
+                want = ledger::round_shares((want * v.size_mult()).min(bp / q.ask));
+                if want <= 0.0 {
                     return false;
                 }
             }
         }
         let recent_vol = self.syms.get(&sig.symbol).and_then(|s| s.bars.back().map(|b| b.v)).unwrap_or(0.0);
         let Some(fill) = ledger::buy_fill(&q, want, self.settings.slip.bps_for(&sig.symbol), recent_vol, &self.settings.slip, now) else { return false };
+        let Some(fill) = self.afford(fill) else { return false };
         if !self.cash.debit(fill.price * fill.shares) {
             return false;
         }
@@ -1529,6 +1541,84 @@ mod tests {
         c.on_quote("AAPL", q(100.0, 100.02, next), next);
         assert!(c.syms["AAPL"].bars.is_empty() && c.entered.is_empty());
         assert_eq!(c.syms["AAPL"].daily.len(), 30);
+    }
+
+    // ------------------------------------------------------------------ fractional shares at real index prices
+
+    /// SPY rising slowly near 700 dollars, from the open to `to`.
+    fn feed_700(c: &mut Core, to: u16) -> usize {
+        let mut opened = 0;
+        for m in 570..=to {
+            let px = 700.0 + 0.2 * (m - 570) as f64;
+            let bar = Bar { t: utc_ms_for(DAY, m), o: px - 0.07, h: px + 0.07, l: px - 0.35, c: px, v: 600.0 };
+            let now = bar.t + 61_000;
+            c.on_quote("SPY", q(px + 0.28, px + 0.30, now), now);
+            opened += c.on_bar("SPY", bar, now);
+            c.tick(now);
+        }
+        opened
+    }
+
+    fn core_700() -> Core {
+        let mut c = core_for(None, &["SPY"], FocusMode::Focus);
+        c.load_daily("SPY", daily(30, 700.0));
+        c
+    }
+
+    fn orb5_shares(c: &Core) -> Option<f64> {
+        c.positions.iter().find(|p| p.lane == "orb5").map(|p| p.shares)
+    }
+
+    fn voted(expected: Option<Vote>) -> Core {
+        let mut c = core_700();
+        c.set_vote_active(true);
+        if let Some(v) = expected {
+            c.set_vote("SPY", v);
+        }
+        feed_700(&mut c, 600);
+        c
+    }
+
+    #[test]
+    fn a_700_dollar_index_is_bought_in_fractions_and_the_vote_changes_the_size() {
+        let plain = orb5_shares(&voted(None)).expect("orb5 entry");
+        assert!(plain > 1.0 && plain < 1.5 && plain.fract() > 0.0, "{plain}");
+        let reduced = orb5_shares(&voted(Some(Vote::Reduce))).unwrap();
+        let boosted = orb5_shares(&voted(Some(Vote::Boost))).unwrap();
+        assert!((reduced - plain * 0.5).abs() < 0.01, "{reduced} vs {plain}");
+        assert!((boosted - plain * 1.25).abs() < 0.01, "{boosted} vs {plain}");
+        assert!(voted(Some(Vote::Skip)).positions.is_empty());
+    }
+
+    #[test]
+    fn an_order_limited_by_cash_still_fills_after_slippage() {
+        let mut c = core_700();
+        c.cash = Cash::new(10_000.0, AccountKind::Margin);
+        c.settings.size_pct = 100.0;
+        c.settings.risk_pct = 100.0;
+        c.settings.max_symbol_pct = 100.0;
+        assert!(feed_700(&mut c, 600) >= 1);
+        assert!(c.cash.buying_power() >= -1e-6 && c.cash.buying_power() < 50.0, "{}", c.cash.buying_power());
+    }
+
+    #[test]
+    fn extended_hours_half_size_makes_a_real_position_in_a_700_dollar_index_and_closes_it() {
+        let mut c = core_700();
+        let mut opened = 0;
+        for k in 0..30u16 {
+            let (px, v) = if k < 20 { (700.0 + 0.07 * (k % 3) as f64, 100.0) } else { (700.0 + 0.7 * (k - 19) as f64, 800.0) };
+            let bar = Bar { t: utc_ms_for(DAY, 16 * 60 + k), o: px - 0.07, h: px + 0.14, l: px - 0.2, c: px, v };
+            let now = bar.t + 61_000;
+            c.on_quote("SPY", Quote { bid: px, ask: px + 0.02, bid_size: 400.0, ask_size: 400.0, ts: now }, now);
+            opened += c.on_bar("SPY", bar, now);
+        }
+        assert!(opened >= 1);
+        let p = c.positions[0].clone();
+        assert!(p.shares > 0.5 && p.shares < 1.0, "{}", p.shares);
+        let at = t(19, 55);
+        c.on_quote("SPY", Quote { bid: p.last_px, ask: p.last_px + 0.02, bid_size: 400.0, ask_size: 400.0, ts: at }, at);
+        c.tick(at);
+        assert_eq!(c.open_intraday(), 0);
     }
 
     // ------------------------------------------------------------------ extended hours

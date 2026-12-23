@@ -8,7 +8,7 @@
 use super::calendar::{self, Calendar, Session};
 use super::indicators::Bar;
 use super::lanes::Signal;
-use super::ledger::{Fill, Position, Quote, SlipModel};
+use super::ledger::{round_shares, Fill, Position, Quote, SlipModel, MIN_ORDER_USD, SHARE_STEP};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -121,7 +121,7 @@ pub fn entry_block(q: &Quote, now: i64, e: &ExtendedHours) -> Option<&'static st
 /// `slip_mult`), rounded up to the cent. It happens only when that price is at or under the limit and the quote is fresh. The size is a
 /// share of the quoted ask size only: no minute volume boost. None when nothing fills.
 pub fn ext_buy_fill(q: &Quote, want: f64, bps: f64, now: i64, e: &ExtendedHours) -> Option<Fill> {
-    if !q.ok() || q.ts <= 0 || now - q.ts > e.quote_stale_secs * 1000 || want < 1.0 {
+    if !q.ok() || q.ts <= 0 || now - q.ts > e.quote_stale_secs * 1000 {
         return None;
     }
     let limit = round_down_cent(q.ask * (1.0 + e.limit_buffer_bps / 1e4));
@@ -130,8 +130,8 @@ pub fn ext_buy_fill(q: &Quote, want: f64, bps: f64, now: i64, e: &ExtendedHours)
         return None; // the limit is not marketable at the price this book would really give
     }
     let visible = (q.ask_size * e.participation_mult).floor();
-    let shares = want.floor().min(visible);
-    if shares < 1.0 {
+    let shares = round_shares(want.min(visible));
+    if shares * price < MIN_ORDER_USD {
         return None;
     }
     Some(Fill { shares, price })
@@ -140,7 +140,7 @@ pub fn ext_buy_fill(q: &Quote, want: f64, bps: f64, now: i64, e: &ExtendedHours)
 /// Limit sell: the limit sits `limit_buffer_bps` under the bid. All or nothing: the position sells whole when the quoted bid size (times
 /// the participation share) can take it, otherwise it waits for the next quote. The fill price is the bid minus slippage, rounded down.
 pub fn ext_sell_fill(q: &Quote, shares: f64, bps: f64, now: i64, e: &ExtendedHours) -> Option<Fill> {
-    if !q.ok() || q.ts <= 0 || now - q.ts > e.quote_stale_secs * 1000 || shares < 1.0 {
+    if !q.ok() || q.ts <= 0 || now - q.ts > e.quote_stale_secs * 1000 || shares < SHARE_STEP / 2.0 {
         return None;
     }
     let limit = round_up_cent(q.bid * (1.0 - e.limit_buffer_bps / 1e4));

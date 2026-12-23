@@ -108,24 +108,34 @@ pub struct Fill {
     pub price: f64,
 }
 
-/// Buy at the ask plus slippage, rounded up to the cent. Whole shares. Takes at most `participation` of what is visible
+/// Shares are counted in thousandths (Alpaca allows fractional shares of SPY and QQQ, also with extended hours limit orders).
+pub const SHARE_STEP: f64 = 0.001;
+/// No order smaller than this in dollars: the cent minimum on each regulatory fee would weigh too much.
+pub const MIN_ORDER_USD: f64 = 50.0;
+
+/// Round a share count down to the step.
+pub fn round_shares(x: f64) -> f64 {
+    if x.is_finite() && x > 0.0 { (x / SHARE_STEP + 1e-6).floor() / (1.0 / SHARE_STEP) } else { 0.0 }
+}
+
+/// Buy at the ask plus slippage, rounded up to the cent. Fractional shares. Takes at most `participation` of what is visible
 /// (the quoted ask size, or a share of the last minute's volume if that is more). None when nothing can fill.
 pub fn buy_fill(q: &Quote, want: f64, bps: f64, recent_minute_volume: f64, m: &SlipModel, now: i64) -> Option<Fill> {
-    if !q.ok() || q.stale(now, m) || want < 1.0 {
-        return None;
-    }
-    let visible = q.ask_size.max(recent_minute_volume * m.participation);
-    let shares = want.floor().min(visible.floor().max(0.0));
-    if shares < 1.0 {
+    if !q.ok() || q.stale(now, m) {
         return None;
     }
     let price = (q.ask * (1.0 + bps / 1e4) * 100.0 - 1e-9).ceil() / 100.0;
+    let visible = q.ask_size.max(recent_minute_volume * m.participation);
+    let shares = round_shares(want.min(visible));
+    if shares * price < MIN_ORDER_USD {
+        return None;
+    }
     Some(Fill { shares, price })
 }
 
 /// Sell at the bid minus slippage, rounded down to the cent. A sell takes the whole position unless the bid size is tiny.
 pub fn sell_fill(q: &Quote, shares: f64, bps: f64, m: &SlipModel, now: i64) -> Option<Fill> {
-    if !q.ok() || q.stale(now, m) || shares < 1.0 {
+    if !q.ok() || q.stale(now, m) || shares < SHARE_STEP / 2.0 {
         return None;
     }
     let price = (q.bid * (1.0 - bps / 1e4) * 100.0 + 1e-9).floor() / 100.0;
@@ -197,7 +207,7 @@ impl Cash {
     }
 }
 
-/// How many whole shares: the smaller of the size share of equity, the risk budget and what can be paid for.
+/// How many shares (to a thousandth): the smaller of the size share of equity, the risk budget and what can be paid for.
 pub fn size_shares(equity: f64, buying_power: f64, price: f64, stop: f64, size_pct: f64, risk_pct: f64) -> f64 {
     if price <= 0.0 {
         return 0.0;
@@ -206,7 +216,7 @@ pub fn size_shares(equity: f64, buying_power: f64, price: f64, stop: f64, size_p
     let risk_per_share = (price - stop).max(price * 0.001);
     let by_risk = equity * risk_pct / 100.0 / risk_per_share;
     let by_cash = buying_power / price;
-    by_size.min(by_risk).min(by_cash).floor().max(0.0)
+    round_shares(by_size.min(by_risk).min(by_cash))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,8 +445,25 @@ mod tests {
         // a wide stop of $5: risk allows only 10 shares
         assert_eq!(size_shares(10_000.0, 10_000.0, 50.0, 45.0, 10.0, 0.5), 10.0);
         // little cash
-        assert_eq!(size_shares(10_000.0, 120.0, 50.0, 49.0, 10.0, 0.5), 2.0);
+        assert_eq!(size_shares(10_000.0, 120.0, 50.0, 49.0, 10.0, 0.5), 2.4);
         assert_eq!(size_shares(10_000.0, 120.0, 0.0, 49.0, 10.0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn fractional_shares_round_down_and_tiny_orders_are_refused() {
+        let m = SlipModel::default();
+        let now = t(10, 0);
+        assert_eq!(round_shares(1.36999999), 1.369);
+        assert_eq!(round_shares(0.3), 0.3);
+        assert_eq!(round_shares(-1.0), 0.0);
+        let want = size_shares(10_000.0, 10_000.0, 700.0, 695.0, 10.0, 0.5);
+        assert_eq!(want, 1.428);
+        let b = buy_fill(&q(699.98, 700.02, now), want, 2.0, 0.0, &m, now).unwrap();
+        assert_eq!(b.shares, 1.428);
+        // half a share can be sold again
+        assert_eq!(sell_fill(&q(699.98, 700.02, now), 0.5, 2.0, &m, now).unwrap().shares, 0.5);
+        assert!(buy_fill(&q(699.98, 700.02, now), 0.05, 2.0, 0.0, &m, now).is_none(), "35 dollars is under the minimum order");
+        assert!(buy_fill(&q(699.98, 700.02, now), 0.0, 2.0, 0.0, &m, now).is_none());
     }
 
     fn pos() -> Position {
