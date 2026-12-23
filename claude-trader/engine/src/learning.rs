@@ -1519,7 +1519,6 @@ impl Learner {
     pub fn on_close(&self, pos: &Position) -> Vec<Effect> {
         let mut fx = vec![];
         // learning mode: every closed trade of every lane teaches the online model (O(1)); a refit may start in the background
-        self.cur.on_close(pos);
         if pos.lane == self.cur.explorer_style() {
             return fx; // learning trades have no journal row, review or test lane: they feed the model and the dial only
         }

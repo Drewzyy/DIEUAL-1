@@ -4,7 +4,8 @@
 //!
 //! 1. A strictness dial (0 to 1, starts at 0.3). Every SOFT entry gate of every lane is moved between a per-gate loose bound and its
 //!    shipped value (`apply_dial`). Scam Shield, size, fees and loss limits are not entry gates and are never touched.
-//! 2. Every closed trade of every lane updates an online logistic regression (L2, SGD, standardised features with running mean and
+//! 2. Every entry of every lane, judged by one standard exit (see `labels`, so results of different exits are never mixed), and a
+//!    sample of rejected coins judged the same way, update an online logistic regression (L2, SGD, standardised features with running mean and
 //!    variance) plus per-feature bucket win-rate counters. Memory is O(features): the model is a few kilobytes.
 //! 3. After every `refitEvery` closed trades the stored feature rows are STREAMED from SQLite in time order (never loaded all at once):
 //!    the first part trains a fresh model, the newest part is the holdout. The holdout gives the AUC and, with a paired bootstrap, the
@@ -22,9 +23,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const NF: usize = 32;
+pub const NF: usize = 35;
 pub const NB: usize = 8;
-pub const FEATURE_VERSION: u32 = 1;
+pub const FEATURE_VERSION: u32 = 2;
 const HIST_BINS: usize = 200;
 /// Most rows one refit looks at (the newest ones).
 pub const REFIT_WINDOW: i64 = 20_000;
@@ -32,12 +33,14 @@ pub const REFIT_WINDOW: i64 = 20_000;
 pub const NAMES: [&str; NF] = [
     "score", "buyers", "buys", "sells", "ratio", "curve_sol", "age_secs", "mcap_sol", "progress_pct", "trades_per_min", "flow_60", "flow_300", "price_over_launch", "drop_from_peak", "top_holder_pct", "holder_known",
     "insiders_pct", "sig_blocks", "sig_warns", "x_score", "x_known", "mode_hot", "mode_cold", "launch_boost", "telegram", "socials", "init_mcap", "deployer_tier", "creator_launches_1h", "thesis_boost", "buyers_life", "holder_sampled",
+    "launch_group_pct", "launch_known", "volume_growth",
 ];
 
 pub const LABELS: [&str; NF] = [
     "overall score", "buyers while watched", "buy trades", "sell trades", "buy to sell ratio", "SOL in the curve", "coin age", "market cap", "curve progress", "trading speed", "net buying in the last minute", "net buying in the last 5 minutes",
     "price against the launch price", "drop from the peak", "biggest holder share", "holder data being known", "insider share", "blocking warning signals", "warning signals", "X community score", "X data being known", "a hot market",
     "a cold market", "launch metadata boost", "a Telegram link", "number of social links", "starting market cap", "creator track record", "creator other launches", "a followed account naming the coin", "buyers over its life", "the heavy holder check",
+    "supply held by the launch-block buyers", "launch data being known", "buying picking up over the last minute",
 ];
 
 /// Extra numbers kept with a trade's entry features (the shared part of the compact feature vector). All cheap to measure.
@@ -59,6 +62,26 @@ pub struct ExtraFeatures {
     pub holder_sampled: bool,
     /// The soft rule that would have kept the main lanes out (explorer entries only).
     pub soft_block: String,
+    /// Supply still held by the wallets that bought in the launch block, percent. None when the coin was not seen from its start.
+    pub launch_group_pct: Option<f64>,
+    /// ln of the SOL bought in the last minute over the minute before (0 = flat, above 0 = picking up).
+    pub volume_growth: f64,
+}
+
+/// The two numbers that need the coin's trades: the launch group and whether buying is picking up. Filled in one place for every
+/// entry and every rejected coin, so the model sees them the same way.
+pub fn trade_features(e: &mut ExtraFeatures, trades: &[crate::pump::Trade], creator: &str, now_ms: i64) {
+    let bought = |from: i64, to: i64| trades.iter().filter(|t| t.is_buy && t.recv_ms > from && t.recv_ms <= to).map(|t| t.sol).sum::<f64>();
+    e.volume_growth = ((bought(now_ms - 60_000, now_ms) + 0.5) / (bought(now_ms - 120_000, now_ms - 60_000) + 0.5)).ln();
+    e.launch_group_pct = None;
+    let Some(first) = trades.iter().min_by_key(|t| (t.slot, t.recv_ms)) else { return };
+    // seen from about its start: the curve held next to nothing before the first trade we have
+    if first.real_sol - if first.is_buy { first.sol } else { -first.sol } > 3.0 {
+        return;
+    }
+    let curve = trades.iter().max_by_key(|t| (t.slot, t.recv_ms)).map(|t| crate::curve::Curve { v_sol: t.v_sol, v_tokens: t.v_tokens, real_sol: t.real_sol });
+    let x = crate::shield::launch::launch_exposure(trades, creator, Some(first.slot), curve);
+    e.launch_group_pct = x.known.then_some(x.supply_pct);
 }
 
 /// The cheap curve-stage, flow and buyer numbers of a coin from its lifecycle (the part of the feature vector every lane can have).
@@ -130,6 +153,9 @@ pub fn vectorize(f: &crate::learning::EntryFeatures) -> [f32; NF] {
         f.thesis_boost,
         (e.buyers_life as f64).ln_1p(),
         b(e.holder_sampled),
+        e.launch_group_pct.unwrap_or(0.0).clamp(0.0, 100.0),
+        b(e.launch_group_pct.is_some()),
+        e.volume_growth.clamp(-5.0, 5.0),
     ];
     let mut out = [0f32; NF];
     for (o, x) in out.iter_mut().zip(v.iter()) {
@@ -372,6 +398,8 @@ pub fn init(db: &Db) {
              CREATE INDEX IF NOT EXISTS lm_samples_ts ON lm_samples(ts);
              CREATE TABLE IF NOT EXISTS lm_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, kind TEXT NOT NULL, before REAL, after REAL, why TEXT, evidence TEXT, status TEXT NOT NULL DEFAULT 'applied');",
         );
+        // rows with an older feature list carry labels from mixed lane exits: they are not used again
+        let _ = c.execute("DELETE FROM lm_samples WHERE length(x) != ?", params![(NF * 4) as i64]);
     });
 }
 
@@ -535,7 +563,11 @@ impl Curriculum {
         }
         let now = crate::rpc::now_ms();
         let model = db.kv_get("lm.model").and_then(|j| serde_json::from_str::<OnlineModel>(&j).ok()).filter(|m| m.v == FEATURE_VERSION).unwrap_or_default();
-        let state = db.kv_get("lm.state").and_then(|j| serde_json::from_str::<State>(&j).ok()).filter(|s| s.hist.len() == HIST_BINS).unwrap_or_else(|| State::fresh(&lm, now));
+        let mut state = db.kv_get("lm.state").and_then(|j| serde_json::from_str::<State>(&j).ok()).filter(|s| s.hist.len() == HIST_BINS).unwrap_or_else(|| State::fresh(&lm, now));
+        if model.n == 0 {
+            // no usable model (first run, or the feature list changed): the filter has to prove itself again
+            (state.filter_on, state.tau, state.hist, state.since_refit) = (false, 0.0, vec![0; HIST_BINS], 0);
+        }
         Curriculum { db, live: base.mode == crate::config::Mode::Live, cfg: Mutex::new(lm), inner: Mutex::new(Inner { model, state: Some(state) }), dirty: AtomicBool::new(false), refitting: AtomicBool::new(false), market_cold: AtomicBool::new(false), seed: AtomicU64::new(now as u64 ^ 0x9E37_79B9) }
     }
 
@@ -667,48 +699,6 @@ impl Curriculum {
         });
     }
 
-    /// A closed trade of any lane: the online model learns from it in O(1), and a refit starts when one is due.
-    /// Returns true when a background refit was started.
-    pub fn on_close(self: &Arc<Self>, pos: &crate::position::Position) -> bool {
-        if !self.active() || pos.kind != "trade" || crate::learning::is_shadow(&pos.lane) {
-            return false;
-        }
-        let row = self.db.with_conn(|c| c.query_row("SELECT x FROM lm_samples WHERE position_id=?", params![pos.id], |r| r.get::<_, Vec<u8>>(0)).optional().ok().flatten());
-        let Some(x) = row.as_deref().and_then(blob_to_x) else { return false };
-        let ret = if pos.size_sol > 0.0 { pos.pnl_sol / pos.size_sol } else { 0.0 };
-        let win = pos.pnl_sol > 0.0;
-        let now = pos.exit_ms.unwrap_or(pos.entry_ms);
-        self.db.with_conn(|c| {
-            let _ = c.execute("UPDATE lm_samples SET y=?, ret=?, closed_ts=? WHERE position_id=?", params![win as i64, ret, now, pos.id]);
-        });
-        let (due, min_samples) = {
-            let lm = self.cfg();
-            let mut due = false;
-            self.st(|s, m| {
-                m.update(&x, win, ret);
-                s.since_refit += 1;
-                if s.since_refit >= lm.refit_every && m.n >= lm.min_samples as u64 {
-                    due = true;
-                }
-            });
-            (due, lm.min_samples)
-        };
-        let _ = min_samples;
-        self.save_state();
-        if due && !self.refitting.swap(true, Ordering::AcqRel) {
-            let me = self.clone();
-            std::thread::Builder::new()
-                .name("lm-refit".into())
-                .spawn(move || {
-                    let _ = me.refit(now);
-                    me.refitting.store(false, Ordering::Release);
-                })
-                .ok();
-            return true;
-        }
-        false
-    }
-
     /// The standard outcome of a sample arrived: the online model learns from it in O(1), and a refit starts when one is due.
     /// Returns true when a background refit was started.
     pub fn on_label(self: &Arc<Self>, sample_id: i64, ret: f64, now: i64) -> bool {
@@ -757,20 +747,20 @@ impl Curriculum {
 
     /// Stream rows `skip..skip+take` of the closed samples in time order, a chunk at a time (the database lock is released between
     /// chunks, and no more than one chunk is ever in memory).
-    fn stream_rows(&self, skip: i64, take: i64, mut f: impl FnMut(&[f32; NF], bool, f64)) {
+    fn stream_rows(&self, skip: i64, take: i64, mut f: impl FnMut(&[f32; NF], bool, f64, bool)) {
         const CHUNK: i64 = 1500;
         let mut done = 0i64;
         while done < take {
             let n = CHUNK.min(take - done);
             let got = self.db.with_conn(|c| {
-                let Ok(mut st) = c.prepare_cached("SELECT x,y,ret FROM lm_samples WHERE y IS NOT NULL ORDER BY closed_ts, position_id LIMIT ? OFFSET ?") else { return 0 };
+                let Ok(mut st) = c.prepare_cached("SELECT x,y,ret,position_id FROM lm_samples WHERE y IS NOT NULL ORDER BY closed_ts, position_id LIMIT ? OFFSET ?") else { return 0 };
                 let Ok(mut rows) = st.query(params![n, skip + done]) else { return 0 };
                 let mut got = 0;
                 while let Ok(Some(r)) = rows.next() {
                     got += 1;
-                    let (Ok(b), Ok(y), Ok(ret)) = (r.get::<_, Vec<u8>>(0), r.get::<_, i64>(1), r.get::<_, f64>(2)) else { continue };
+                    let (Ok(b), Ok(y), Ok(ret), Ok(id)) = (r.get::<_, Vec<u8>>(0), r.get::<_, i64>(1), r.get::<_, f64>(2), r.get::<_, i64>(3)) else { continue };
                     if let Some(x) = blob_to_x(&b) {
-                        f(&x, y != 0, ret);
+                        f(&x, y != 0, ret, id > 0);
                     }
                 }
                 got
@@ -800,16 +790,23 @@ impl Curriculum {
         // 1. a fresh model on the older part (two passes)
         let mut cand = OnlineModel::default();
         for _ in 0..2 {
-            self.stream_rows(skip, n_train, |x, w, r| cand.update(x, w, r));
+            self.stream_rows(skip, n_train, |x, w, r, _| cand.update(x, w, r));
         }
         // 2. training score histogram (for the cut-off) and the holdout scores
         let mut hist = vec![0u32; HIST_BINS];
-        self.stream_rows(skip, n_train, |x, _, _| {
-            let p = cand.predict(x);
-            hist[((p * HIST_BINS as f64) as usize).min(HIST_BINS - 1)] += 1;
+        // cut-offs and the dial's holdout gain are judged on entered coins only: rejected ones teach the model but were never trades
+        self.stream_rows(skip, n_train, |x, _, _, entered| {
+            if entered {
+                let p = cand.predict(x);
+                hist[((p * HIST_BINS as f64) as usize).min(HIST_BINS - 1)] += 1;
+            }
         });
         let mut hs: Vec<(f64, bool, f64)> = Vec::with_capacity(n_hold as usize);
-        self.stream_rows(skip + n_train, n_hold, |x, w, r| hs.push((cand.predict(x), w, r)));
+        self.stream_rows(skip + n_train, n_hold, |x, w, r, entered| {
+            if entered {
+                hs.push((cand.predict(x), w, r))
+            }
+        });
         let scores: Vec<f64> = hs.iter().map(|h| h.0).collect();
         let wins: Vec<bool> = hs.iter().map(|h| h.1).collect();
         let rets: Vec<f64> = hs.iter().map(|h| h.2).collect();
@@ -866,10 +863,14 @@ impl Curriculum {
         // 4. deploy: the model is refit on every stored row (the holdout included) and the filter state is updated
         let mut full = OnlineModel::default();
         for _ in 0..2 {
-            self.stream_rows(skip, window, |x, w, r| full.update(x, w, r));
+            self.stream_rows(skip, window, |x, w, r, _| full.update(x, w, r));
         }
         let mut hist_full = vec![0u32; HIST_BINS];
-        self.stream_rows(skip, window, |x, _, _| hist_full[((full.predict(x) * HIST_BINS as f64) as usize).min(HIST_BINS - 1)] += 1);
+        self.stream_rows(skip, window, |x, _, _, entered| {
+            if entered {
+                hist_full[((full.predict(x) * HIST_BINS as f64) as usize).min(HIST_BINS - 1)] += 1
+            }
+        });
         let filter_on = informative && if new_s == s_now { filter_ok } else if rep.decision == "tighten" { true } else { false };
         let tau = tau_from_hist(&hist_full, filter_drop(new_s));
         rep.text = format!("Refit on {} stored trades ({} to train, {} newest held out). Holdout AUC {}. Win rate {:.0}%. {}", window, n_train, hs.len(), auc_v.map(|a| format!("{a:.2}")).unwrap_or("n/a".into()), rep.base_win_pct, why);
@@ -1232,6 +1233,7 @@ fn readable(name: &str, v: f64) -> String {
         "price_over_launch" => format!("{:.1}x", v.exp_m1().max(0.0)),
         "curve_sol" => format!("{v:.1} SOL"),
         "progress_pct" | "drop_from_peak" | "top_holder_pct" | "insiders_pct" => format!("{v:.0}%"),
+        "launch_group_pct" => format!("{v:.0}%"),
         "flow_60" | "flow_300" => format!("{:+.1} SOL", v.signum() * v.abs().exp_m1()),
         _ => format!("{v:.1}"),
     }
@@ -1486,6 +1488,30 @@ mod tests {
         assert!(cur.gate("explorer", &bad).is_none(), "the explorer is never filtered");
         cur.set_enabled(false, 5);
         assert!(cur.gate("momentum", &bad).is_none());
+    }
+
+    #[test]
+    fn the_new_features_see_buying_pick_up_and_the_launch_group_only_from_the_start() {
+        let t = |ms: i64, slot: u64, user: &str, sol: f64, real: f64| crate::pump::Trade { user: user.into(), is_buy: true, sol, tokens: 3.0e7, slot, signature: format!("{user}{slot}"), recv_ms: ms, v_sol: 30.0 + real, v_tokens: 1.0e9, real_sol: real, ..Default::default() };
+        let trades = [t(1_000, 5, "a", 1.0, 1.0), t(2_000, 6, "b", 1.0, 2.0), t(90_000, 90, "c", 4.0, 6.0)];
+        let mut e = ExtraFeatures::default();
+        trade_features(&mut e, &trades, "dev", 100_000);
+        assert!((e.volume_growth - (4.5f64 / 2.5).ln()).abs() < 1e-9, "{}", e.volume_growth);
+        assert!((e.launch_group_pct.unwrap() - 6.0).abs() < 1e-9, "{:?}", e.launch_group_pct);
+        trade_features(&mut e, &[t(90_000, 90, "c", 1.0, 20.0)], "dev", 100_000);
+        assert_eq!(e.launch_group_pct, None, "not seen from the start");
+    }
+
+    #[test]
+    fn rows_with_the_older_feature_list_are_not_trained_on_again() {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        init(&db);
+        db.with_conn(|cn| {
+            let _ = cn.execute("INSERT INTO lm_samples(position_id,ts,lane,x,y,ret,closed_ts) VALUES(1,1,'momentum',?,1,0.5,2)", params![vec![0u8; 32 * 4]]);
+        });
+        init(&db);
+        let left: i64 = db.with_conn(|cn| cn.query_row("SELECT COUNT(*) FROM lm_samples", [], |r| r.get(0)).unwrap());
+        assert_eq!(left, 0);
     }
 
     #[test]

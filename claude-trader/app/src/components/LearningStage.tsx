@@ -67,7 +67,7 @@ export function LearningStageCard({ engine }: { engine: EngineState }) {
           {v.top.length ? (
             <ul className="ls-list" data-testid="ls-top">{v.top.map((f) => <li key={f.label}>{f.text}</li>)}</ul>
           ) : (
-            <p className="lab-note">Nothing yet. It needs a few hundred closed trades before it says what seems to matter.</p>
+            <p className="lab-note">Nothing yet. It needs a few hundred judged coins before it says what seems to matter.</p>
           )}
           <h4>Next step</h4>
           <p className="lab-note" data-testid="ls-next">{v.nextStep}{v.lastRefit ? ` ${v.lastRefit.text}` : ""}</p>
@@ -122,7 +122,7 @@ export const LEARNING_MODE_HELP = LEARNING_HELP;
 export function LearningModeInfo() {
   return (
     <>
-      <p><b>What it does.</b> The bot makes very few trades on the real market, so it cannot learn anything. In paper mode, learning mode adds a small lane that takes many tiny pretend trades on coins that pass only the hard safety checks, and it loosens the picky entry rules of every lane a little. Every closed trade teaches a small model what seems to matter. As the model proves itself on trades it never saw, the rules tighten again step by step.</p>
+      <p><b>What it does.</b> The bot makes very few trades on the real market, so it cannot learn anything. In paper mode, learning mode adds a small lane that takes many tiny pretend trades on coins that pass only the hard safety checks, and it loosens the picky entry rules of every lane a little. Each entry, and a sample of the coins turned away, is judged by the same simple exit (sell at +50%, stop at -30%, or after 5 minutes) and teaches a small model what seems to matter. As the model proves itself on trades it never saw, the rules tighten again step by step.</p>
       <p><b>What it never touches.</b> The safety checks (mint and freeze authority, rug warnings, blacklisted creators, mayhem coins, bundles), the trade size, the fees and the loss limits. It does nothing in live mode.</p>
       <p><b>A good value.</b> On.</p>
       <p><b>How to set it.</b> Use the switch. Every change it makes is listed on the Learning stage card with an Undo button.</p>

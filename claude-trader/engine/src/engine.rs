@@ -1481,7 +1481,7 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     launch_features(&lm, &mut features);
     if let Some(why) = rejected_why {
         // learning only: what this coin would have done with the standard exit. It is never bought.
-        let (_, x) = ctx.trader.lm_vector(&t.mint, &features, ctx.trader.market_mode().name(), now);
+        let (_, x) = ctx.trader.lm_vector(&t.mint, &t.trader_public_key, &features, ctx.trader.market_mode().name(), now);
         let coin = crate::labels::Coin { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve: t.bonding_curve_key.clone() };
         ctx.trader.label_rejected(coin, &why, &x);
     }
@@ -2405,6 +2405,7 @@ async fn explorer_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         buyers_life: ls.unique_buyers as u32,
         holder_sampled: sampled,
         soft_block: soft_code,
+        ..Default::default()
     };
     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor: 1.0 };
     match ctx.trader.try_enter(&style, &pick).await {

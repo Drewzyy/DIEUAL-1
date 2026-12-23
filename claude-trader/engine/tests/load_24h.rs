@@ -176,12 +176,7 @@ fn the_learning_mode_model_and_its_stored_rows_stay_small_over_two_simulated_wee
             }
             cur.record_entry(id, "explorer", ts, "normal", &x);
             let win = (x[1] as f64) / 10.0 > rng.f64();
-            let mut p = engine::position::Position::new_buying("explorer", &format!("M{id}"), "S", "C", "CV", 0.1, ts, 150.0);
-            p.id = id;
-            p.kind = "trade".into();
-            p.exit_ms = Some(ts + 120_000);
-            p.pnl_sol = if win { 0.03 } else { -0.025 };
-            cur.on_close(&p);
+            cur.on_label(id, if win { 0.3 } else { -0.25 }, ts + 300_000);
         }
         cur.prune(T0 + (day + 1) * 86_400_000);
     }

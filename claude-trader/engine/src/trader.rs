@@ -878,7 +878,7 @@ impl Trader {
 
     /// The learning model's view of a coin at a decision. Every lane's vector carries the same curve-stage, flow and buyer numbers: a
     /// lane that did not fill them in gets them from the coin's lifecycle here, so a missing value is never read as a zero.
-    pub fn lm_vector(&self, mint: &str, features: &EntryFeatures, mode: &str, now: i64) -> (EntryFeatures, [f32; crate::curriculum::NF]) {
+    pub fn lm_vector(&self, mint: &str, creator: &str, features: &EntryFeatures, mode: &str, now: i64) -> (EntryFeatures, [f32; crate::curriculum::NF]) {
         let mut f = features.clone();
         f.market_mode = mode.to_string();
         if f.extra == crate::curriculum::ExtraFeatures::default() {
@@ -886,6 +886,7 @@ impl Trader {
                 f.extra = crate::curriculum::extras_from_life(&ls, ls.first_price, now - ls.first_ms);
             }
         }
+        crate::curriculum::trade_features(&mut f.extra, &self.feed.store.snapshot(mint), creator, now);
         let x = crate::curriculum::vectorize(&f);
         (f, x)
     }
@@ -1077,7 +1078,7 @@ impl Trader {
         // learning mode: the compact feature vector of this entry, and the learned score filter (once it proved itself on a holdout;
         // never for the explorer, never in live mode)
         let learning_lane = self.is_learning_lane(style);
-        let (lm_feats, lm_x) = self.lm_vector(&p.mint, &p.features, mode.name(), now);
+        let (lm_feats, lm_x) = self.lm_vector(&p.mint, &p.creator, &p.features, mode.name(), now);
         if !crate::learning::is_shadow(style) {
             if let Some(why) = self.learner.cur.gate(style, &lm_x) {
                 self.block(style, p, "LEARNED_SCORE", &why);
@@ -1189,6 +1190,9 @@ impl Trader {
                 let feats = lm_feats.clone();
                 self.learner.record_features(pos.id, style, &feats);
                 self.learner.cur.record_entry(pos.id, style, now, mode.name(), &lm_x);
+                if !crate::learning::is_shadow(style) {
+                    self.label(crate::labels::Coin { mint: p.mint.clone(), symbol: p.symbol.clone(), creator: p.creator.clone(), curve: p.curve_key.clone() }, pos.id);
+                }
                 if self.lane_cfg(style).exits.reserve_stops.is_some() {
                     lane.reserves.lock().unwrap().insert(pos.id, (curve.real_sol, curve.real_sol));
                     self.db.kv_set(&format!("entry_real:{}", pos.id), &curve.real_sol.to_string());
