@@ -9,40 +9,46 @@ How to read the evidence:
 
 ## What is already right (do not rebuild)
 
-- `credits.rs` matches what could be checked: 1 credit for a standard call, 10 for getProgramAccounts and DAS, 2 credits per 0.1 MB streamed (20 per MB), 1 per connection. Source read: helius-labs/core-ai `helius-plugin/skills/build/references/onboarding.md` (commit 683ad22, 2026-12-21).
+- `credits.rs` matches what could be checked: 1 credit for a standard call, 10 for getProgramAccounts and DAS, 2 credits per 0.1 MB streamed (20 per MB), 1 per connection. Source read: https://github.com/helius-labs/core-ai/blob/683ad22b4aad1d0c92ebff0ddc25631601c4c4a2/helius-plugin/skills/build/references/onboarding.md (2026-12-21).
 - One open item: that file also says "10 credits: getProgramAccounts, DAS API, historical data", while a search excerpt of https://www.helius.dev/docs/billing/credits lists getTransaction and getSignaturesForAddress at 1. If the dashboard shows 10, `method_credits` undercounts backfill, funder and boost lane reads. getTokenLargestAccounts cost: not verified.
-- Free plan cannot use Enhanced WebSockets (Developer, $49 a month) or mainnet LaserStream (Business, $499 a month). Standard logsSubscribe, accountSubscribe and slotSubscribe are available. Source read: same onboarding.md (its table starts at the $10 Agent tier; Free is the dashboard tier with 1M credits and 10 RPC requests a second).
+- Free plan cannot use Enhanced WebSockets (Developer, $49 a month) or mainnet LaserStream (Business, $499 a month). Standard logsSubscribe, accountSubscribe and slotSubscribe are on all plans. Source read: https://github.com/helius-labs/core-ai/blob/683ad22b4aad1d0c92ebff0ddc25631601c4c4a2/helius-plugin/skills/build/references/websockets.md and onboarding.md. Free tier allowance: 1M credits a month from a search excerpt of https://www.helius.dev/pricing ; 10 requests a second as recorded in SPEC section 4.
 - Already built: Thompson sampling allocator with exploration floor, bootstrap ranges, time ordered holdouts, RugCheck cache and limiter, credit throttle, cheap WebSocket prefilter, hidden window timer pause, one shared HTTP client, SQLite WAL.
 
 ## Ranked improvements: efficiency
 
 Order is by expected gain for the effort.
 
-### E1. Skip exit curve reads when silence already proves the price has not moved
-- What: `trader.rs` `poll_curve_if_needed` reads the curve with getAccountInfo when no trade arrived for 5 s. A bonding curve only changes when a transaction touches it, and that transaction shows up in the coin's logsSubscribe. Open positions already hold a feed subscription (`hold_feed` in `trader.rs`). So while that subscription is confirmed (`sess.subs` in `rpc.rs`, or `program_sub` in all trades mode) and the socket is alive, silence means "same price". Read only when: the subscription is not confirmed, the socket reconnected after the last known trade, or as a safety read every 30 to 60 s (covers a dropped or truncated log).
-- Why: estimate, each quiet minute of one held coin costs 30 credits for a real lane (2 s gap) and 15 for other lanes (4 s gap). One coin quiet all day at 2 s is 43,200 credits, more than the whole 25,000 budget.
-- Where: `engine/src/trader.rs` (`poll_curve_if_needed`), `engine/src/rpc.rs` (expose "confirmed since" per mint), `engine/src/credits.rs` (safety gap; the "never slower than 10 s" rule in the module note would need rewording: the price is still current, only the confirming read is rarer).
-- Impact: estimate, removes most exit read credits (up to about 90 percent of them). Actual share of the daily total is not known here: read `by_method` for getAccountInfo first.
-- Effort: small to medium. Verify: count polls whose result differs from the last trade price (the existing drift log), which should stay near zero.
-- Follow up: the remaining safety reads can be one getMultipleAccounts call for up to 100 curves (1 credit). Source read: core-ai `helius-mcp/src/router/description-text.ts` ("one account or up to 100 ... 1 credit"). Whether a JSON-RPC array batch is billed once or per call: not verified, so do not count on it.
+### E1. Read exit curves less often when the feed shows no activity
+- What: `trader.rs` `poll_curve_if_needed` reads the curve with getAccountInfo when no trade arrived for 5 s. A bonding curve only changes when a transaction touches it, and open positions already hold a feed subscription (`hold_feed`). So while that subscription is confirmed (`sess.subs` in `rpc.rs`, or `program_sub` in all trades mode) and the socket is alive, silence usually means the price is unchanged. It does not prove it.
+- The gap in that reasoning: `on_ws_text` drops any log message without the TradeEvent prefix (`skipped_cheap`), so a truncated or dropped log holding a real trade looks like silence, and a stop would be blind until the next read.
+- Required design: any notification for a held curve that yields no decoded trade triggers an immediate read (this needs the subscription id mapped back to the coin before the cheap drop). Also read at once when the subscription is not confirmed or the socket reconnected.
+- Measure first: without changing the gap, count polls whose price differs from the last trade after a silent spell. Only if that stays near zero, lengthen the quiet gap in steps (10 s, then 20 s), watching the same counter.
+- Why: estimate, one quiet minute of one held coin costs up to 30 credits in a real lane (2 s gap) and 15 in other lanes (4 s gap). The ceiling for one coin quiet all day is 43,200 credits; real use is far lower because the throttle lengthens the gap and holds are limited (10 to 45 minutes in the lanes seen).
+- Where: `engine/src/trader.rs` (`poll_curve_if_needed`), `engine/src/rpc.rs`, `engine/src/credits.rs` (the "never slower than 10 s" rule).
+- Impact: estimate, a large share of exit read credits. Read `by_method` for getAccountInfo first. Effort: small to medium.
+- Source: our code; getMultipleAccounts limit from https://github.com/helius-labs/core-ai/blob/683ad22b4aad1d0c92ebff0ddc25631601c4c4a2/helius-mcp/src/router/description-text.ts
+- Follow up: remaining safety reads can share one getMultipleAccounts call for up to 100 curves (1 credit). Whether a JSON-RPC array batch is billed once or per call: not verified.
 
 ### E2. Stop paying for the slot heartbeat
 - What: the feed keeps `slotSubscribe` on as a liveness watchdog. Its messages are metered stream data.
 - Why: estimate, about 135 bytes per message at about 400 ms per slot is about 216,000 messages, 29 MB and 580 credits a day (2 percent of budget), more if slots are faster.
 - Where: `engine/src/rpc.rs` `feed_task` and `SlotWatch`. Send a WebSocket Ping every 5 s and require a Pong or any data within about 10 s; or subscribe to slots only after some seconds of silence and unsubscribe when data returns.
+- Source: our code and own arithmetic.
 - Impact: estimate, up to about 580 credits a day. Effort: small. Caveat: that control frames are not metered is assumed, not verified. A ping proves the socket is open, not that the node still pushes, so the on demand slot subscribe is the safer variant.
 
 ### E3. Measure stream bytes per coin, then cut the expensive subscriptions
 - What: record bytes per mint and per message type in the meter and show it in the resource line or "Why no trades".
 - Why: at 20 credits per MB, 70 percent of 25,000 credits is about 875 MB a day, about 10 KB a second (the figure `prune` in `engine.rs` already uses). Stream data is probably the largest cost, but only a per coin count shows whether a few busy coins dominate.
 - Where: `rpc.rs` `on_ws_text`, `credits.rs` `add_ws_bytes`, `engine.rs` prune (today it drops coins with fewest buyers; add a bytes per useful signal rank).
+- Source: our code.
 - Impact: unknown until measured. Effort: small. Note: replacing logs with accountSubscribe saves bytes but loses wallet identity and trade counts, which entries and exits need, so it only fits a price only watcher.
 
 ### E4. Route non urgent reads to the public RPC when the meter says Saving
-- What: funder lookups, gap backfill and boost lane history use `https://api.mainnet-beta.solana.com` (`PUBLIC_RPC` already exists) with its own limiter, only when the level is Saving or Minimum. Never exit reads, never entry safety checks.
+- What: funder lookups and boost lane history use `https://api.mainnet-beta.solana.com` (`PUBLIC_RPC` already exists) with its own limiter, only when the level is Saving or Minimum. Never exit reads, never entry safety checks.
 - Why: public limits are 100 requests per 10 s per IP, 40 per 10 s for one method, 40 connections, 100 MB per 30 s, and can change without notice; not meant for production. Search excerpt: https://solana.com/docs/references/clusters
 - Where: `engine/src/rpc.rs` (second Limiter at about 3 a second), callers in `funder.rs`, `boost_lane.rs`, backfill.
-- Impact: moves those calls off the credit budget (size depends on `by_method`). Effort: medium. Treat a 429 there as "undecided", the path `is_transient_node_error` already handles.
+- Gap backfill is different: `spawn_backfill` already returns early at Saving or Minimum, so sending it to the public node saves no credits. It would only restore the missed trades. No level gate was seen in `funder.rs` or `boost_lane.rs`.
+- Impact: moves funder and boost reads off the credit budget while Saving (size depends on `by_method`). Effort: medium. Treat a 429 there as "undecided", the path `is_transient_node_error` already handles.
 
 ### E5. Close to tray and destroy the webview
 - What: SPEC section 1 calls for a tray app, but no tray or close to tray handling was found in `app/src-tauri/src` (closing the window appears to end the app). Add a tray icon; on close, destroy the window and keep the engine running; recreate it on demand with the existing `WebviewWindowBuilder`.
@@ -50,17 +56,17 @@ Order is by expected gain for the effort.
 - Where: `app/src-tauri/src/lib.rs` (RunEvent::ExitRequested, tray), `app/src-tauri/Cargo.toml` (tauri feature "tray-icon").
 - Impact: estimate, tens to hundreds of MB while closed. Effort: medium. Measure with Task Manager before and after.
 - Windows alternative for a minimised window: WebView2 `MemoryUsageTargetLevel = Low`, restore `Normal` on show. Microsoft says use either that or TrySuspend/Resume, not both, and Low may swap memory to disk. Search excerpt: https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2memoryusagetargetlevel . Tauri does not expose it directly (https://github.com/tauri-apps/tauri/issues/16618), so it needs `with_webview` plus Windows specific code.
-- macOS: Tauri's `background_throttling` setting applies to macOS 14+ and iOS only, not Windows. Source read: tauri `crates/tauri/src/webview/webview_window.rs`. Leave the default, which lets the system throttle.
+- macOS: Tauri's `background_throttling` setting applies to macOS 14+ and iOS only, not Windows. Source read: https://github.com/tauri-apps/tauri/blob/3da58562fd5bf671610d2d71d169665b44710498/crates/tauri/src/webview/webview_window.rs Leave the default, which lets the system throttle.
 
-### E6. Discard idle bot tabs
-- What: for dexscreener tabs the extension opened and is not using, call `chrome.tabs.discard(tabId)` instead of leaving them loaded until the sweeper closes them.
-- Why: discard frees the tab's memory, keeps it in the strip and reloads it on activation; active tabs cannot be discarded. Search excerpt: https://developer.chrome.com/docs/extensions/reference/api/tabs
-- Where: `extension/lib/tabkeeper.js`, `extension/background.js`. Do not discard the X reader tab during a job.
-- Impact: estimate, a heavy chart page can be hundreds of MB. Effort: small. The user wants low tab load (memory note feedback_tab_management).
+### E6. Discard only the chart tabs that must stay open (low priority)
+- Already built: `extension/lib/tabkeeper.js` closes idle bot tabs (X after 3 minutes, pages after 10) and caps them at 4. Closing frees more than discarding.
+- What is left: dex charts of open positions are protected from closing. When such a tab is inactive, `chrome.tabs.discard(tabId)` would unload it while keeping it in the strip; it reloads on activation. Use the tab returned by `discard()` in case the id changes, so the keeper does not lose track. Never discard the X reader tab during a job.
+- Source: our code; https://developer.chrome.com/docs/extensions/reference/api/tabs (search excerpt).
+- Impact: estimate, small (at most a few tabs). Effort: small.
 - Service worker: a WebSocket keeps an MV3 worker alive on Chrome 116+ if messages flow within 30 s (https://developer.chrome.com/docs/extensions/how-to/web-platform/websockets). The bridge already pings every 20 s (`bridge.rs`) and the manifest requires 116. No change needed.
 
 ### E7. Smaller runtime (low priority)
-- What: Tokio defaults to one worker per CPU core (source read: tokio `runtime/builder.rs`). The app could pass a 4 worker runtime with `tauri::async_runtime::set`.
+- What: Tokio defaults to one worker per CPU core (source read: https://github.com/tokio-rs/tokio/blob/master/tokio/src/runtime/builder.rs). The app could pass a 4 worker runtime with `tauri::async_runtime::set`.
 - Impact: estimate, a few MB and little CPU, since idle workers sleep. Effort: small. Check first that blocking SQLite calls on async threads do not stall exits with fewer workers. Do this only after measuring idle CPU.
 
 ### Data source limits (reference, no change needed)
@@ -73,15 +79,16 @@ Order is by expected gain for the effort.
 ## Ranked improvements: learning
 
 ### L1. Compare twins as pairs and stop cutting them short
-- What: every twin shares the same entry, so judge "exit X minus the lane's own exit" per `pos_id` and bootstrap that difference. Today `twins.rs` `table` groups each exit separately. Also report the result with and without `truncated` rows, and ideally let an unfinished twin run on (up to its own max hold) after the real position closes.
-- Why: pairing removes the coin to coin noise, which is much larger than the difference between exits, so fewer trades are needed. Truncation favours early exits (the module note says so itself).
+- What: every twin shares the same entry, so judge "exit X minus the lane's own exit" per `pos_id` and bootstrap that difference. Today `twins.rs` `table` builds a separate range for each exit and calls the best one "clearly better" when its lower bound is above the own exit's average (a point value). That ignores both the pairing and the own exit's uncertainty, and the best of up to 7 alternatives is picked before testing. Also report results with and without `truncated` rows, and ideally let an unfinished twin run on (up to its own max hold) after the real position closes.
+- Why: pairing removes coin to coin noise, which is normally much larger than the difference between exits, so fewer trades are needed. Truncation favours early exits (the module note says so).
 - Where: `engine/src/twins.rs` (`table`, close path), `engine/src/stats.rs`.
-- Impact: estimate, large gain in power at no network cost for pairing. Running on after close keeps a subscription longer, so bound it (a few minutes) and count the bytes.
-- Effort: small for pairing, medium for running on. This is not an off policy problem: all exits are actually simulated on the same entry.
+- Source: our code.
+- Impact: estimate, much better statistical power at no network cost for pairing. Running on after close keeps a subscription longer, so bound it and count the bytes.
+- Effort: small for pairing, medium for running on. This is not an off policy problem: all exits are simulated on the same entry.
 
 ### L2. Correct for the number of things tried
 - What: about 25 lanes, up to 8 exits each, repeated reviews and refits are each judged with an unadjusted 95 percent range. With 200 useless comparisons, a one sided 2.5 percent rule passes about 5 by luck (estimate, independence assumed).
-- How: keep a small ledger of tests run. Turn each bootstrap into a one sided p value and apply Benjamini-Hochberg across the current family (all "best exit" claims, all promotions). Simpler first step: require the lower bound at 0.05 divided by the number of tries, with 10,000 resamples so the tail is resolved.
+- How: keep a small ledger of tests run. Define a small family (for example the paired "best exit" claims of one table), get a one sided p value for each and apply Benjamini-Hochberg. A lower bound at 0.05 divided by the number of tries is only a rough guard: at 0.05/200 even 10,000 resamples leave about 2 or 3 draws in the tail, and percentile bootstrap tails are unreliable at 20 to 30 trades.
 - Where: `engine/src/stats.rs` (return a p value), `twins.rs` (`best`), `learning.rs` (`promotion_verdict`), `allocator.rs` (`weigh` "winning").
 - Why this and not Deflated Sharpe: the deflated Sharpe ratio corrects the best of N for selection and non normal returns (https://papers.ssrn.com/abstract=2460551) and backtest overfitting probability is https://papers.ssrn.com/abstract=2326253 (both search excerpts). BH is a few lines and fits the existing mean return test. BH assumes independence or positive dependence; e-BH works under any dependence but needs e-values (https://arxiv.org/abs/2009.02824, search excerpt).
 - Impact: fewer false promotions. Effort: small.
@@ -89,6 +96,7 @@ Order is by expected gain for the effort.
 
 ### L3. Resample by coin and day, not by trade
 - What: lanes buy the same coins, so pooled rows are not independent. Use a cluster bootstrap (draw mints, or days, then take all their trades).
+- Source: own reasoning on our code.
 - Where: `stats.rs` new function; use it for the "all" lane rows in `twins.rs`, cross lane lessons in `learning.rs`, and the curriculum `gain_ci`.
 - Why and impact: the current ranges are too narrow when trades cluster. Effort: small.
 
@@ -108,9 +116,11 @@ Order is by expected gain for the effort.
 - Why: this is the missing input for any later off policy estimate (inverse propensity or doubly robust) of a different entry gate or allocator. No propensity logging was found in `engine/src`. It also gives an honest prequential score and calibration curve from live data.
 - Caveat: a fixed threshold has no overlap (below tau is never taken), so off policy estimates only work where the explorer lane or a small random pass rate takes such coins.
 - Where: `learning.rs` `record_features`. Effort: small.
+- Source: our code; own reasoning.
 
 ### L7. Teach the model about return size and recency
 - What: the logistic model learns win or lose, but the goal is net return with fat tails. Try (a) sample weight by min(|return|, cap), (b) newer rows weighted more in `refit`. Accept a variant only if it beats the current model on the existing time ordered holdout gain.
+- Source: our code; own reasoning.
 - Where: `curriculum.rs` `OnlineModel::update`, `refit`. Effort: small. Impact: unknown until tested. Count each variant in the L2 ledger.
 
 ### L8. Calibration, only if probabilities get used as probabilities
@@ -157,4 +167,4 @@ Rules from SPEC section 3 apply: never add as a dependency, never run, never clo
 1. Measure: `by_method` and stream bytes for one day (E3).
 2. E1, L1 pairing, L2, L3 (small, mostly arithmetic).
 3. E2, L4, L5, L6.
-4. E5, E6, then E4 if the budget is still tight.
+4. E5, then E4 and E6 if still worthwhile.
