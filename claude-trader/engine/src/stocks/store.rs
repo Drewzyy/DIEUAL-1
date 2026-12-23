@@ -98,6 +98,24 @@ pub struct TradeRec {
     pub regime: String,
 }
 
+/// Changes to stored data, tracked with PRAGMA user_version. Add new steps at the end, never edit a released one.
+const MIGRATIONS: &[&str] = &[
+    // 1: the event calendar was wrong from 2025 on, and stored patterns carry an event flag: drop them so they are built again
+    // from the stored minute bars (day 20089 is 2025-01-01)
+    "DELETE FROM scen WHERE day >= 20089;",
+];
+
+fn migrate(c: &Connection) -> Result<(), String> {
+    let cur: usize = c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| format!("pattern memory version: {e}"))?;
+    for (i, step) in MIGRATIONS.iter().enumerate().skip(cur) {
+        c.execute_batch(&format!("BEGIN; {step} PRAGMA user_version={}; COMMIT;", i + 1)).map_err(|e| {
+            let _ = c.execute_batch("ROLLBACK");
+            format!("pattern memory update {}: {e}", i + 1)
+        })?;
+    }
+    Ok(())
+}
+
 pub struct MemStore {
     conn: Mutex<Connection>,
     path: String,
@@ -119,6 +137,7 @@ impl MemStore {
              CREATE TABLE IF NOT EXISTS replay_days(day INTEGER PRIMARY KEY, ts INTEGER, regime TEXT, trades INTEGER, wins INTEGER, pnl REAL, speed REAL);",
         )
         .map_err(|e| format!("pattern memory tables: {e}"))?;
+        migrate(&conn)?;
         Ok(MemStore { conn: Mutex::new(conn), path: path.to_string() })
     }
 
@@ -316,6 +335,27 @@ mod tests {
         assert!(s.trades("live").is_empty());
         s.add_replay_day(5, 9, "rally", 1, 1, 2.9, 60.0);
         assert_eq!(s.replay_days().len(), 1);
+    }
+
+    #[test]
+    fn an_older_file_drops_the_patterns_tagged_with_the_wrong_events_once() {
+        let path = std::env::temp_dir().join(format!("ct-pm-mig-{}.sqlite", std::process::id()));
+        let p = path.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&path);
+        let rows = build_day(&fake_day(D, 500.0, 0.1), &DayContext::blank(D));
+        {
+            let s = MemStore::open(&p).unwrap();
+            s.put_scen("SPY", 20_000, "iex", &rows);
+            s.put_scen("SPY", 20_500, "iex", &rows);
+            s.with(|c| c.execute_batch("PRAGMA user_version=0").unwrap());
+        }
+        let s = MemStore::open(&p).unwrap();
+        assert_eq!(s.scen_days("SPY"), vec![20_000]);
+        s.put_scen("SPY", 20_500, "iex", &rows);
+        drop(s);
+        assert_eq!(MemStore::open(&p).unwrap().scen_days("SPY"), vec![20_000, 20_500], "only once");
+        assert_eq!(crate::stocks::calendar::days_from_civil(2025, 1, 1), 20_089);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
