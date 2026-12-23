@@ -68,7 +68,7 @@ export function Info({ label, children }: { label: string; children: ReactNode }
 
 // ------------------------------------------------------------------ accordion
 
-export const SECRETS_URL = "https://github.com/Drewzyy/Ps5Bot/settings/secrets/actions";
+export const SECRETS_URL = "https://github.com/Drewzyy/DIEUAL-1/settings/secrets/actions";
 
 export function readOpen(): string[] {
   try {

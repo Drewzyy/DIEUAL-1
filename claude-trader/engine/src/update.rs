@@ -5,7 +5,9 @@ use crate::net::http_client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-pub const REPO: &str = "Drewzyy/Ps5Bot";
+pub const REPO: &str = "Drewzyy/DIEUAL-1";
+/// The repository's name before it was renamed: GitHub redirects it, and links to it are still accepted.
+pub const OLD_REPO: &str = "Drewzyy/Ps5Bot";
 pub const WORKFLOW_FILE: &str = "windows-build.yml";
 pub const DEFAULT_BRANCH: &str = "claude/trader-build-prompt-v2-9pmbsi";
 
@@ -227,8 +229,7 @@ pub fn is_safe_web_link(url: &str) -> bool {
 
 /// The browser may only be sent to this project's own GitHub pages.
 pub fn is_allowed_url(url: &str) -> bool {
-    let prefix = format!("https://github.com/{REPO}/");
-    url.starts_with(&prefix) && !url.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>' || c == '^' || c == '&' || c == '`' || c == '|' || c == '\\')
+    [REPO, OLD_REPO].iter().any(|r| url.starts_with(&format!("https://github.com/{r}/"))) && !url.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>' || c == '^' || c == '&' || c == '`' || c == '|' || c == '\\')
 }
 
 #[cfg(test)]
@@ -296,6 +297,7 @@ mod tests {
     #[test]
     fn only_this_projects_github_pages_may_be_opened() {
         assert!(is_allowed_url("https://github.com/Drewzyy/Ps5Bot/actions/runs/1"));
+        assert!(is_allowed_url("https://github.com/Drewzyy/DIEUAL-1/actions/runs/1"));
         assert!(!is_allowed_url("https://github.com/Evil/Ps5Bot/actions"));
         assert!(!is_allowed_url("https://github.com/Drewzyy/Ps5Bot/x y"));
         assert!(!is_allowed_url("file:///c:/windows/system32/calc.exe"));

@@ -5,7 +5,7 @@ import type { UpdPhase } from "../updater";
 import { openSection } from "../nav";
 
 export const ACTIVE: UpdPhase[] = ["closing", "downloading", "installing"];
-export const FALLBACK_URL = "https://github.com/Drewzyy/Ps5Bot/actions";
+export const FALLBACK_URL = "https://github.com/Drewzyy/DIEUAL-1/actions";
 
 /** Round "circular arrows" button in the top bar. A dot shows when the background check found an update. */
 export function UpdateButton() {

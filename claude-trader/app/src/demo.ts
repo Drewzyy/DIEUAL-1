@@ -105,7 +105,7 @@ export function demoUpdate(): UpdateCheck {
     verdict: "update-available",
     message: "Update available. A newer build (9f8e7d6) is ready from 2026-11-28. (DEMO)",
     current: { version: "0.1.0", sha: "a1b2c3d", shortSha: "a1b2c3d", branch: "claude/trader-build-prompt-v2-9pmbsi", builtAt: 1795700000, builtAtText: "2026-11-27 (DEMO)" },
-    latest: { sha: "9f8e7d6", shortSha: "9f8e7d6", url: "https://github.com/Drewzyy/Ps5Bot/actions", kind: "build", title: "DEMO build", createdAt: "2026-11-28T09:00:00Z", createdUnix: 1795900000 },
+    latest: { sha: "9f8e7d6", shortSha: "9f8e7d6", url: "https://github.com/Drewzyy/DIEUAL-1/actions", kind: "build", title: "DEMO build", createdAt: "2026-11-28T09:00:00Z", createdUnix: 1795900000 },
     steps: [
       "Press Open download page. Sign in to GitHub if it asks.",
       "Scroll to Artifacts at the bottom and download claude-trader-windows. Unzip it.",

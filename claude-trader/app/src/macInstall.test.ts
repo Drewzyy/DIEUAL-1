@@ -9,5 +9,5 @@ test("the Mac steps are plain, complete and have no em dashes", () => {
   assert.match(all, /Applications/);
   assert.match(all, /right-click/i);
   assert.match(all, /Open Anyway/);
-  assert.match(RELEASES_URL, /^https:\/\/github\.com\/Drewzyy\/Ps5Bot\/releases\/latest$/);
+  assert.match(RELEASES_URL, /^https:\/\/github\.com\/Drewzyy\/DIEUAL-1\/releases\/latest$/);
 });

@@ -1,5 +1,5 @@
 // Plain steps for installing and opening the app on a Mac. Shown in Settings > About and updates.
-export const RELEASES_URL = "https://github.com/Drewzyy/Ps5Bot/releases/latest";
+export const RELEASES_URL = "https://github.com/Drewzyy/DIEUAL-1/releases/latest";
 
 export const MAC_INSTALL_STEPS: string[] = [
   "On your Mac, press Open the newest release below. Under Assets, download the file that ends in .dmg (Claude-Trader_..._universal.dmg). It works on every Mac, Apple chip or Intel.",

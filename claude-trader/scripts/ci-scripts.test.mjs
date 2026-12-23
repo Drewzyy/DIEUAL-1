@@ -90,7 +90,7 @@ test("a signature made by the real Tauri CLI verifies (fixture made with `tauri 
 test("the public key in tauri.conf.json is a usable minisign key", () => {
   const conf = JSON.parse(fs.readFileSync(new URL("../app/src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   assert.equal(parsePubkey(conf.plugins.updater.pubkey).key.length, 32);
-  assert.deepEqual(conf.plugins.updater.endpoints, ["https://github.com/Drewzyy/Ps5Bot/releases/latest/download/latest.json"]);
+  assert.deepEqual(conf.plugins.updater.endpoints, ["https://github.com/Drewzyy/DIEUAL-1/releases/latest/download/latest.json", "https://github.com/Drewzyy/Ps5Bot/releases/latest/download/latest.json"]);
   assert.equal(conf.plugins.updater.windows.installMode, "passive");
 });
 
