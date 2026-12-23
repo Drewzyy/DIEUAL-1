@@ -29,6 +29,11 @@ pub trait Executor: Send + Sync {
     /// What a buy of `size_sol` would cost against `curve`: (tokens, average price, curve after).
     fn quote_buy(&self, curve: &Curve, size_sol: f64) -> (f64, f64, Curve);
     fn buy_impact_pct(&self, curve: &Curve, size_sol: f64) -> f64;
+    /// The curve to value and sell `held` tokens against. The default is the observed curve, which is right for a live order
+    /// (our buy is already in it). Simulated executors add their own buy back (`Curve::with_held`).
+    fn exit_curve(&self, observed: Curve, _held: f64) -> Curve {
+        observed
+    }
     async fn buy(&self, size_sol: f64, quoted_price: f64, curve_now: &(dyn Fn() -> Option<Curve> + Sync)) -> Result<BuyFill, BuyFail>;
     async fn sell(&self, tokens: f64, reason: &str, start_attempt: u32, now_ms: &(dyn Fn() -> i64 + Sync), curve_now: &(dyn Fn() -> Option<Curve> + Sync)) -> SellOutcome;
     /// Checks this executor cannot run. Paper cannot simulate a real sell of a coin it does not hold.
@@ -73,6 +78,9 @@ impl Executor for ScriptedExecutor {
         let into_curve = size_sol * (1.0 - self.fees.pct_per_side() / 100.0);
         let (tokens, after) = curve.buy(into_curve);
         (tokens, if tokens > 0.0 { into_curve / tokens } else { 0.0 }, after)
+    }
+    fn exit_curve(&self, observed: Curve, held: f64) -> Curve {
+        observed.with_held(held)
     }
     fn buy_impact_pct(&self, curve: &Curve, size_sol: f64) -> f64 {
         let (_, avg, _) = self.quote_buy(curve, size_sol);

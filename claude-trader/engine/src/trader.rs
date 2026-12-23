@@ -1307,7 +1307,7 @@ impl Trader {
             let curve = self.current_curve(&pos.mint);
             let price = match &curve {
                 Some(c) if pos.tokens_remaining > 0.0 => {
-                    let g = c.sell(pos.tokens_remaining).0 / pos.tokens_remaining;
+                    let g = self.exec.exit_curve(*c, pos.tokens_remaining).sell(pos.tokens_remaining).0 / pos.tokens_remaining;
                     if g > 0.0 { g } else { pos.last_price }
                 }
                 _ => pos.last_price,
@@ -1458,7 +1458,7 @@ impl Trader {
             qty = rem;
         }
         let sc = &self.cfg.slicing;
-        let curve = self.current_curve(&pos.mint);
+        let curve = self.current_curve(&pos.mint).map(|c| self.exec.exit_curve(c, rem));
         let pieces: Vec<f64> = match (&curve, sc.enabled && !crate::slicer::is_urgent(&a.reason) && !self.is_killed() && !self.is_updating()) {
             (Some(c), true) => crate::slicer::plan_chunks(c, qty, sc.trigger_impact_pct, sc.chunk_impact_pct, sc.max_chunks),
             _ => vec![qty],
@@ -1515,7 +1515,7 @@ impl Trader {
             qty = rem;
         }
         let mint = pos.mint.clone();
-        let out = self.exec.sell(qty, &a.reason, pos.sell_fails, &now_ms, &|| self.current_curve(&mint)).await;
+        let out = self.exec.sell(qty, &a.reason, pos.sell_fails, &now_ms, &|| self.current_curve(&mint).map(|c| self.exec.exit_curve(c, rem))).await;
         let now = now_ms();
         let full = out.fill.as_ref().map(|(s, _)| s.tokens >= qty * 0.999).unwrap_or(false);
         let attempts: Vec<String> = out.attempts.iter().map(|x| format!("#{} prio={} qty={:.0} {}", x.attempt, x.priority_sol, x.tokens, x.result)).collect();
@@ -1686,7 +1686,7 @@ impl Trader {
         let price = p.last_price;
         match self.current_curve(&p.mint) {
             Some(c) if p.tokens_remaining > 0.0 => {
-                let (g, _) = c.sell(p.tokens_remaining);
+                let (g, _) = self.exec.exit_curve(c, p.tokens_remaining).sell(p.tokens_remaining);
                 let net = g * (1.0 - self.fees.pct_per_side() / 100.0) - self.fees.base_tx_sol - self.fees.priority_sol - self.fees.jito_sol;
                 (p.open_pnl(net), if g > 0.0 { g / p.tokens_remaining } else { price })
             }

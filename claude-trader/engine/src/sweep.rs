@@ -468,7 +468,7 @@ mod tests {
         let mut rec = Recording::default();
         rec.launches.push((0, crate::pump::FeedMsg { mint: "M".into(), trader_public_key: "CREATOR".into(), ..Default::default() }));
         rec.trades.insert("M".into(), vec![mk("a", true, 1000, 1.0, 5.0), mk("b", true, 2000, 1.2, 6.0), mk("CREATOR", false, 3000, 1.1, 6.0)]);
-        let bt = BtTrade { mint: "M".into(), symbol: "S".into(), entry_ms: 1500, exit_ms: 2500, size_sol: 0.1, pnl_sol: 0.0, ret: 0.0, reason: "x".into(), hold_secs: 1.0, signal_ms: 1000, peak_pct: 0.0 };
+        let bt = BtTrade { mint: "M".into(), symbol: "S".into(), entry_ms: 1500, exit_ms: 2500, size_sol: 0.1, pnl_sol: 0.0, ret: 0.0, reason: "x".into(), hold_secs: 1.0, signal_ms: 1000, peak_pct: 0.0, reverted_sells: 0 };
         let e = entries_from(&rec, &[bt]);
         assert_eq!(e.len(), 1);
         assert!((e[0].entry_price - 1.0).abs() < 1e-9, "the last price at the fill");

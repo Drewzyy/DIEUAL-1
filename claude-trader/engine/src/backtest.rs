@@ -85,6 +85,8 @@ pub struct BtTrade {
     /// The best gain the price showed while the trade was open, in percent of the entry price.
     #[serde(default)]
     pub peak_pct: f64,
+    /// Sells that would have reverted because the price moved past the slippage cap during the delay (their fees are in `pnl_sol`).
+    pub reverted_sells: u32,
 }
 
 
@@ -590,13 +592,15 @@ fn run_position_core(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<Result<Bt
     let limit = fill_ms + (lane_cfg.exits.max_hold_seconds as i64 + 30) * 1000;
     let mut now = fill_ms;
     let mut known = fill_curve;
+    let mut reverted_sells = 0u32;
+    let cap = o.cfg.paper_fill.slippage_cap_pct;
     while pos.state != crate::position::PosState::Closed {
         now += step;
         if let Some(cv) = curve_at(c.trades, now) {
             known = cv;
         }
         let price = {
-            let g = known.sell(pos.tokens_remaining).0 / pos.tokens_remaining.max(1e-9);
+            let g = known.with_held(pos.tokens_remaining).sell(pos.tokens_remaining).0 / pos.tokens_remaining.max(1e-9);
             if g > 0.0 { g } else { pos.last_price }
         };
         peak_real = peak_real.max(known.real_sol);
@@ -617,12 +621,33 @@ fn run_position_core(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<Result<Bt
         if rem - qty < pos.tokens_initial * 1e-6 {
             qty = rem;
         }
-        let sell_curve = curve_at(c.trades, now + o.delay_ms).unwrap_or(known);
-        let (gross, _) = sell_curve.sell(qty);
-        let f: FeeBreakdown = fees.trade_fees(gross, fees.priority_for_attempt(0));
-        let stage = StageSell { ts: now, reason: a.reason.clone(), tokens: qty, price: gross / qty, gross_sol: gross, net_sol: gross - f.total(), fees_sol: f.total() };
-        pos.begin_sell().ok()?;
-        pos.end_sell(Some((stage, f)), &FeeBreakdown::default(), now + o.delay_ms, &a.reason).ok()?;
+        // the same rule as the paper executor: the price quoted at the decision, the fill after the delay, a revert when they are
+        // more than the cap apart, then a retry quoted again. The last sale at the end of the data always goes through.
+        let forced = now > limit || now > last_ms + 400_000;
+        let mut at = now;
+        let mut sold = false;
+        for attempt in 0..crate::paper::MAX_SELL_ATTEMPTS {
+            let quoted_price = curve_at(c.trades, at).unwrap_or(known).with_held(rem).price();
+            let sell_curve = curve_at(c.trades, at + o.delay_ms).unwrap_or(known).with_held(rem);
+            let (gross, _) = sell_curve.sell(qty);
+            let priority = fees.priority_for_attempt(attempt);
+            pos.begin_sell().ok()?;
+            if !forced && (1.0 - gross / (quoted_price * qty)) * 100.0 > cap {
+                reverted_sells += 1;
+                pos.end_sell(None, &fees.failed_tx_fees(priority), at + o.delay_ms, &a.reason).ok()?;
+                at += o.delay_ms.max(1);
+                continue;
+            }
+            let f: FeeBreakdown = fees.trade_fees(gross, priority);
+            let stage = StageSell { ts: at, reason: a.reason.clone(), tokens: qty, price: gross / qty, gross_sol: gross, net_sol: gross - f.total(), fees_sol: f.total() };
+            pos.end_sell(Some((stage, f)), &FeeBreakdown::default(), at + o.delay_ms, &a.reason).ok()?;
+            sold = true;
+            break;
+        }
+        now = at;
+        if !sold {
+            continue;
+        }
         if let Some(t) = a.tranche {
             pos.tranches_done = t as u32 + 1;
         }
@@ -631,7 +656,7 @@ fn run_position_core(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<Result<Bt
         }
     }
     let exit_ms = pos.exit_ms.unwrap_or(now);
-    Some(Ok(BtTrade { mint: pos.mint.clone(), symbol: pos.symbol.clone(), entry_ms: fill_ms, exit_ms, size_sol: size, pnl_sol: pos.pnl_sol, ret: if size > 0.0 { pos.pnl_sol / size } else { 0.0 }, reason: pos.exit_reason.clone(), hold_secs: (exit_ms - fill_ms) as f64 / 1000.0, signal_ms: decision_ms, peak_pct: if pos.entry_price > 0.0 { (pos.peak_price / pos.entry_price - 1.0) * 100.0 } else { 0.0 } }))
+    Some(Ok(BtTrade { mint: pos.mint.clone(), symbol: pos.symbol.clone(), entry_ms: fill_ms, exit_ms, size_sol: size, pnl_sol: pos.pnl_sol, ret: if size > 0.0 { pos.pnl_sol / size } else { 0.0 }, reason: pos.exit_reason.clone(), hold_secs: (exit_ms - fill_ms) as f64 / 1000.0, signal_ms: decision_ms, peak_pct: if pos.entry_price > 0.0 { (pos.peak_price / pos.entry_price - 1.0) * 100.0 } else { 0.0 }, reverted_sells }))
 }
 
 /// Run one lane over a whole recording.
@@ -927,7 +952,7 @@ mod tests {
 
     #[test]
     fn the_report_splits_a_time_ordered_holdout_and_applies_the_promotion_rule() {
-        let mk = |i: i64, ret: f64| BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: i, peak_pct: 0.0 };
+        let mk = |i: i64, ret: f64| BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: i, peak_pct: 0.0, reverted_sells: 0 };
         let all: Vec<BtTrade> = (0..60).map(|i| mk(i, if i % 3 == 0 { -0.02 } else { 0.04 })).collect();
         let refs: Vec<&BtTrade> = all.iter().collect();
         let s = summarize(&refs, 2000);
@@ -1224,6 +1249,24 @@ mod tests {
     }
 
     #[test]
+    fn a_fall_during_the_sell_delay_reverts_the_replayed_sell_before_it_fills_lower() {
+        let rec = market(|s| {
+            for i in 0..16 {
+                s.trade(5.0 + i as f64 * 5.0, &format!("a{i:02}"), true, 1.0);
+            }
+            for i in 0..14 {
+                s.trade(85.0 + i as f64 * 3.0, &format!("b{i:02}"), true, 1.0);
+            }
+            // a first fall that trips the stop, then a far bigger one a moment later
+            s.trade(130.0, "s0", false, 6.0);
+            s.trade(131.5, "s1", false, 12.0);
+        });
+        let r = lane_run("breakout", &rec, 2500);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        assert!(r.trades[0].reverted_sells >= 1, "{:?}", r.trades[0]);
+    }
+
+    #[test]
     fn a_slower_fill_changes_a_lane_result_and_the_failure_rates_remove_and_delay_trades() {
         let rec = market(|s| {
             for i in 0..16 {
@@ -1450,7 +1493,7 @@ mod tests {
 
     #[test]
     fn tail_capture_is_the_share_of_the_best_gain_kept_on_trades_that_reached_3x() {
-        let mk = |ret: f64, peak: f64| BtTrade { mint: "m".into(), symbol: "s".into(), entry_ms: 0, exit_ms: 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: 0, peak_pct: peak };
+        let mk = |ret: f64, peak: f64| BtTrade { mint: "m".into(), symbol: "s".into(), entry_ms: 0, exit_ms: 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: 0, peak_pct: peak, reverted_sells: 0 };
         let (n, cap) = tail_capture(&[mk(1.0, 400.0), mk(2.0, 400.0), mk(0.1, 50.0)], 200.0);
         assert_eq!(n, 2);
         assert!((cap.unwrap() - 37.5).abs() < 1e-9, "(25% + 50%) / 2");

@@ -729,7 +729,7 @@ mod tests {
             cost_rejected: 0,
             near_grad_skips: 0,
             drift: backtest::DriftStat { signals: 7, mean_1s_pct: 0.8, mean_25s_pct: 2.1 },
-            trades: (0..40).map(|i| backtest::BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 10, size_sol: 0.1, pnl_sol: ret * 0.1, ret: ret + if i % 2 == 0 { 0.01 } else { -0.01 }, reason: "x".into(), hold_secs: 5.0, signal_ms: i, peak_pct: 0.0 }).collect(),
+            trades: (0..40).map(|i| backtest::BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 10, size_sol: 0.1, pnl_sol: ret * 0.1, ret: ret + if i % 2 == 0 { 0.01 } else { -0.01 }, reason: "x".into(), hold_secs: 5.0, signal_ms: i, peak_pct: 0.0, reverted_sells: 0 }).collect(),
             all: Default::default(),
             train: Default::default(),
             holdout: Default::default(),

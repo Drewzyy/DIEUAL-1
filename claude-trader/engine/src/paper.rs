@@ -210,6 +210,8 @@ impl PaperExecutor {
             let attempt = start_attempt + i;
             let priority = self.fees.priority_for_attempt(attempt);
             let qty = if attempt >= 3 { tokens * 0.5 } else { tokens };
+            // the price the sell is decided on: a live sell carries its minimum output from here, re-quoted on every retry
+            let quoted = curve_now().filter(|c| c.valid()).map(|c| c.price());
             let delay_ms = self.delay();
             self.wait(delay_ms as u64).await;
             let Some(curve) = curve_now().filter(|c| c.valid()) else {
@@ -217,7 +219,8 @@ impl PaperExecutor {
                 continue;
             };
             let (gross, _after) = curve.sell(qty);
-            let spot_out = curve.price() * qty;
+            // move during the delay plus our own price impact, both against the quoted price
+            let spot_out = quoted.unwrap_or_else(|| curve.price()) * qty;
             let slip = if spot_out > 0.0 { (1.0 - gross / spot_out) * 100.0 } else { 0.0 };
             let mut landed = false;
             let mut result = String::new();
@@ -269,6 +272,9 @@ impl crate::exec::Executor for PaperExecutor {
     }
     fn fees(&self) -> &FeeModel {
         PaperExecutor::fees(self)
+    }
+    fn exit_curve(&self, observed: Curve, held: f64) -> Curve {
+        observed.with_held(held)
     }
     fn quote_buy(&self, curve: &Curve, size_sol: f64) -> (f64, f64, Curve) {
         PaperExecutor::quote_buy(self, curve, size_sol)
@@ -389,6 +395,38 @@ mod tests {
         // escalation continues across calls via start_attempt
         let o2 = e.sell(1_000_000.0, "hard-stop", 4, &now, &|| Some(cv)).await;
         assert_eq!(o2.attempts[0].tokens, 500_000.0);
+    }
+
+    #[tokio::test]
+    async fn a_fall_during_the_sell_delay_reverts_the_sell_and_the_retry_takes_the_new_price() {
+        let mut c = cfg();
+        c.paper_fill.sell_fail_pct = 0.0;
+        let e = exec(9, &c);
+        let good = curve();
+        let crashed = Curve { v_sol: good.v_sol * 0.7, v_tokens: good.v_tokens, real_sol: 5.0 }; // -30%
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let now = || 0i64;
+        let o = e.sell(1_000_000.0, "hard-stop", 0, &now, &|| Some(if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { good } else { crashed })).await;
+        assert!(o.attempts[0].result.contains("slippage"), "{:?}", o.attempts);
+        assert!(o.failed_fees.total() > 0.0, "the reverted sell pays fees");
+        let (s, _) = o.fill.unwrap();
+        assert!((s.gross_sol - crashed.sell(1_000_000.0).0).abs() < 1e-12);
+        assert_eq!(o.attempts.len(), 2);
+    }
+
+    #[test]
+    fn on_a_flat_curve_buying_and_selling_back_returns_exactly_the_sol_put_in() {
+        use crate::exec::Executor;
+        let e = exec(1, &cfg());
+        let cv = curve();
+        let (tokens, avg, _) = e.quote_buy(&cv, 0.25);
+        let back = Executor::exit_curve(&e, cv, tokens).sell(tokens).0;
+        assert!((back - avg * tokens).abs() < 1e-9, "{back}");
+        // part sales add up to the same
+        let (first, _) = cv.with_held(tokens).sell(tokens / 2.0);
+        let (rest, _) = cv.with_held(tokens / 2.0).sell(tokens / 2.0);
+        assert!((first + rest - back).abs() < 1e-9);
+        assert_eq!(cv.with_held(0.0), cv);
     }
 
     #[tokio::test]

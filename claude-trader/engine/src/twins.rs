@@ -116,6 +116,14 @@ struct Twin {
     pos: Position,
     cfg: Arc<Config>,
     truncated: bool,
+    /// A sell this twin decided on and that has not filled yet (the same delay and slippage cap as a paper sell).
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    action: ExitAction,
+    quoted_price: f64,
+    ready_ms: i64,
 }
 
 /// One finished twin, ready for SQLite.
@@ -153,7 +161,7 @@ impl TwinSet {
             if v == Variant::Own && lane_cfg.exits.reserve_stops.is_some() {
                 continue; // the sprint lane's SOL-reserve stops need the live reserve peak; its own exit is the real trade itself
             }
-            twins.push(Twin { variant: v, pos: real.clone(), cfg: Arc::new(v.config_for(lane_cfg)), truncated: false });
+            twins.push(Twin { variant: v, pos: real.clone(), cfg: Arc::new(v.config_for(lane_cfg)), truncated: false, pending: None });
         }
         TwinSet { pos_id: real.id, lane: real.lane.clone(), mint: real.mint.clone(), entry_ms: real.entry_ms, twins, last_eval_ms: real.entry_ms }
     }
@@ -179,13 +187,43 @@ impl TwinSet {
             if rem <= 0.0 {
                 continue;
             }
-            let price = curve.sell(rem).0 / rem;
+            let held = curve.with_held(rem);
+            if let Some(p) = &t.pending {
+                if now_ms < p.ready_ms {
+                    continue;
+                }
+                let qty = sell_qty(&t.pos, &p.action);
+                let gross = held.sell(qty).0;
+                let slip = (1.0 - gross / (p.quoted_price * qty)) * 100.0;
+                if slip > t.cfg.paper_fill.slippage_cap_pct {
+                    // reverts on chain: fees paid, and it is quoted again at this price
+                    let failed = fees.failed_tx_fees(fees.priority_sol);
+                    if t.pos.begin_sell().is_ok() {
+                        let _ = t.pos.end_sell(None, &failed, now_ms, &p.action.reason);
+                    }
+                    let quoted_price = held.price();
+                    let ready_ms = now_ms + delay_ms(&t.cfg);
+                    if let Some(p) = t.pending.as_mut() {
+                        p.quoted_price = quoted_price;
+                        p.ready_ms = ready_ms;
+                    }
+                } else if let Some(p) = t.pending.take() {
+                    sell(&mut t.pos, &p.action, &held, now_ms, fees);
+                }
+                continue;
+            }
+            let price = held.sell(rem).0 / rem;
             if price <= 0.0 || !price.is_finite() {
                 continue;
             }
             let m = Market { now_ms, price, real_sol: curve.real_sol, trades, feed_ok_since_ms, migrated };
             if let Some(a) = exits::evaluate_r(&mut t.pos, &m, &t.cfg, None) {
-                sell(&mut t.pos, &a, curve, now_ms, fees);
+                let delay = delay_ms(&t.cfg);
+                if delay == 0 {
+                    sell(&mut t.pos, &a, &held, now_ms, fees);
+                } else {
+                    t.pending = Some(Pending { action: a, quoted_price: held.price(), ready_ms: now_ms + delay });
+                }
             }
         }
     }
@@ -194,10 +232,17 @@ impl TwinSet {
     pub fn finish(mut self, now_ms: i64, curve: Option<&Curve>, fees: &FeeModel) -> Vec<TwinRow> {
         let mut rows = vec![];
         for t in self.twins.iter_mut() {
+            // a sell this twin had already decided on goes out on its own account, not as cut short
+            if let Some(p) = t.pending.take() {
+                if let Some(c) = curve {
+                    let held = c.with_held(t.pos.tokens_remaining);
+                    sell(&mut t.pos, &p.action, &held, now_ms, fees);
+                }
+            }
             if t.pos.state != PosState::Closed {
                 t.truncated = true;
                 let last = t.pos.last_price;
-                let c = curve.copied().unwrap_or_else(|| flat_curve(last, t.pos.tokens_remaining));
+                let c = curve.map(|c| c.with_held(t.pos.tokens_remaining)).unwrap_or_else(|| flat_curve(last, t.pos.tokens_remaining));
                 if t.pos.state == PosState::Open {
                     sell(&mut t.pos, &ExitAction::all("real-closed"), &c, now_ms, fees);
                 } else {
@@ -223,6 +268,18 @@ impl TwinSet {
     }
 }
 
+/// Tokens one exit action sells.
+fn sell_qty(pos: &Position, a: &ExitAction) -> f64 {
+    let rem = pos.tokens_remaining;
+    let qty = if a.sell_all { rem } else if a.of_remaining { rem * a.fraction } else { (pos.tokens_initial * a.fraction).min(rem) };
+    if rem - qty < pos.tokens_initial * 1e-6 { rem } else { qty }
+}
+
+/// The middle of the paper fill delay range.
+fn delay_ms(cfg: &Config) -> i64 {
+    (cfg.paper_fill.delay_ms_min as i64 + cfg.paper_fill.delay_ms_max as i64) / 2
+}
+
 /// A curve with no price impact worth speaking of at the given price, for a twin closed when no curve is known (a migrated coin).
 fn flat_curve(price: f64, tokens: f64) -> Curve {
     let big = (tokens.max(1.0)) * 1e9;
@@ -235,10 +292,7 @@ fn sell(pos: &mut Position, a: &ExitAction, curve: &Curve, now_ms: i64, fees: &F
     if rem <= 0.0 || pos.begin_sell().is_err() {
         return;
     }
-    let mut qty = if a.sell_all { rem } else if a.of_remaining { rem * a.fraction } else { (pos.tokens_initial * a.fraction).min(rem) };
-    if rem - qty < pos.tokens_initial * 1e-6 {
-        qty = rem;
-    }
+    let qty = sell_qty(pos, a);
     let gross = curve.sell(qty).0;
     let f = fees.trade_fees(gross, fees.priority_sol);
     let net = gross - f.total();
@@ -411,6 +465,7 @@ mod tests {
         set.tick(3_000, Some(&scaled(&s, 3.0)), &[], 0, false, &f);
         set.tick(6_000, Some(&scaled(&s, 3.0)), &[], 0, false, &f);
         set.tick(9_000, Some(&scaled(&s, 2.0)), &[], 0, false, &f);
+        set.tick(10_000, Some(&scaled(&s, 2.0)), &[], 0, false, &f); // the fill, a moment after the decision
         set.tick(12_000, Some(&scaled(&s, 1.2)), &[], 0, false, &f);
         let rows = set.finish(13_000, Some(&scaled(&s, 1.2)), &f);
         assert_eq!(rows.len(), 5);
@@ -446,7 +501,36 @@ mod tests {
         set.tick(5_000, None, &[], 0, false, &f);
         assert_eq!(set.open_count(), 5, "no curve, no look");
         set.tick(6_000, Some(&scaled(&s, 0.3)), &[], 0, false, &f);
+        assert_eq!(set.open_count(), 5, "decided, not filled yet: the sell takes a moment");
+        set.tick(7_000, Some(&scaled(&s, 0.3)), &[], 0, false, &f);
         assert_eq!(set.open_count(), 0, "the -30% stop sold every twin");
+    }
+
+    #[test]
+    fn a_twin_sell_reverts_when_the_price_falls_past_the_cap_before_it_fills() {
+        let c = cfg();
+        let s = start();
+        let p = real(&s, 0.1);
+        let mut set = TwinSet::new(&p, &c);
+        let f = fees();
+        set.tick(3_000, Some(&scaled(&s, 0.6)), &[], 0, false, &f); // the stop decides here
+        set.tick(5_000, Some(&scaled(&s, 0.3)), &[], 0, false, &f); // halved again before the fill
+        assert_eq!(set.open_count(), 5, "over the slippage cap: reverted, still held");
+        set.tick(7_000, Some(&scaled(&s, 0.3)), &[], 0, false, &f);
+        assert_eq!(set.open_count(), 0, "the retry at the new price fills");
+    }
+
+    #[test]
+    fn a_flat_coin_round_trip_costs_the_fees_and_nothing_else() {
+        let c = cfg();
+        let s = start();
+        let p = real(&s, 0.25);
+        let rows = TwinSet::new(&p, &c).finish(2_000, Some(&s), &fees());
+        // the whole 0.25 comes back before the sell fees; this test's helper puts all of `size` into the curve
+        let f = fees();
+        let fixed = f.base_tx_sol + f.priority_sol + f.jito_sol;
+        let expect = -(0.25 * f.pct_per_side() / 100.0 + 2.0 * fixed);
+        assert!((rows[0].pnl_sol - expect).abs() < 1e-9, "{} vs {expect}", rows[0].pnl_sol);
     }
 
     #[test]

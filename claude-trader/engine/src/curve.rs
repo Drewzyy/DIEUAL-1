@@ -43,6 +43,17 @@ impl Curve {
         let out = self.v_sol - new_sol;
         (out, Curve { v_sol: new_sol, v_tokens: new_tokens, real_sol: (self.real_sol - out).max(0.0) })
     }
+    /// The curve with `held` tokens taken out of it, as if our own paper buy had landed on chain. A paper buy never moves the
+    /// observed reserves, so a sell quoted on them alone would be too low (a flat market would lose more than the fees). Assumes
+    /// other traders would have traded the same token amounts without us. Never used for a live order.
+    pub fn with_held(&self, held: f64) -> Curve {
+        if held <= 0.0 || held >= self.v_tokens {
+            return *self;
+        }
+        let v_tokens = self.v_tokens - held;
+        let v_sol = self.v_sol * self.v_tokens / v_tokens;
+        Curve { v_sol, v_tokens, real_sol: self.real_sol + (v_sol - self.v_sol) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
