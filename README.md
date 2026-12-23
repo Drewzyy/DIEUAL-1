@@ -57,3 +57,26 @@ practice web scraping and to
 buy a single PS5 for myself
 The second point is fair imo since it's pretty much an automated version of constantly clicking refresh to buy stuff.
 Also: This is not intended to scalp massive quantities of PS5s. That shit aint cool.
+
+## Local Mac build
+
+Use this when GitHub's Mac runners are unavailable. These are the same steps CI runs (.github/workflows/mac-backfill.yml). There are no sidecars and no Apple code signing. The only signing is the updater signature, and that needs the Tauri updater key.
+
+Needs: Rust (stable) with both Mac targets, Node 22, and the Xcode command line tools.
+
+    rustup target add aarch64-apple-darwin x86_64-apple-darwin
+    cd claude-trader
+    bash scripts/check-live-gate.sh
+    (cd extension && npm ci --ignore-scripts && node --test tests/*.test.js)
+    cd app
+    npm ci --ignore-scripts
+    node --test src/*.test.ts
+    npm run build
+    (cd .. && cargo test --workspace)
+    npx tauri build --target universal-apple-darwin --bundles app,dmg
+
+Output: claude-trader/target/universal-apple-darwin/release/bundle/dmg/*.dmg (and macos/*.app). Open the .dmg and drag the app to Applications.
+
+Without TAURI_SIGNING_PRIVATE_KEY set, the build may stop at the updater signing step; the .app and .dmg are usually already built by then. A local build is fine to install by hand. It can't be published as an auto-update unless it is signed with the same updater key CI uses. Never commit that key or paste it into chat.
+
+The version comes from app/src-tauri/tauri.conf.json. CI sets it to the release version first. If you install a local build, keep it at or below the latest release, or the app won't offer the next update.
