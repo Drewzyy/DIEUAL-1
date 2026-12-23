@@ -335,6 +335,9 @@ pub struct ClosedTrade {
     /// Net return on the money put in, a fraction.
     pub ret: f64,
     pub reason: String,
+    /// Slippage charged on the buy and the sell together, in basis points. None on rows from before it was recorded.
+    #[serde(default)]
+    pub slip_bps: Option<f64>,
 }
 
 pub fn close_trade(p: &Position, fill: Fill, now: i64, reason: ExitReason, fees: &FeeModel) -> (ClosedTrade, f64) {
@@ -343,7 +346,7 @@ pub fn close_trade(p: &Position, fill: Fill, now: i64, reason: ExitReason, fees:
     let net = proceeds - f;
     let cost = p.entry_px * fill.shares;
     (
-        ClosedTrade { lane: p.lane.clone(), symbol: p.symbol.clone(), shares: fill.shares, entry_ms: p.entry_ms, exit_ms: now, entry_px: p.entry_px, exit_px: fill.price, fees: f, pnl: net - cost, ret: if cost > 0.0 { (net - cost) / cost } else { 0.0 }, reason: reason.text().into() },
+        ClosedTrade { lane: p.lane.clone(), symbol: p.symbol.clone(), shares: fill.shares, entry_ms: p.entry_ms, exit_ms: now, entry_px: p.entry_px, exit_px: fill.price, fees: f, pnl: net - cost, ret: if cost > 0.0 { (net - cost) / cost } else { 0.0 }, reason: reason.text().into(), slip_bps: None },
         net,
     )
 }

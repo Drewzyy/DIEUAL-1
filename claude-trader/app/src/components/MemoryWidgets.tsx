@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { slipLine } from "../stocksText";
 import { api, isTauri } from "../source";
 import type { EngineState } from "../useEngine";
 import { useVisible } from "../useVisible";
@@ -57,10 +58,10 @@ export function TimeTravelCard({ engine }: { engine: EngineState }) {
           <div className="s-help" style={wrap}><b>All replays so far:</b> {tot.days} days, {tot.trades} trades, {pct(tot.winRate)} won, <span className={cls(tot.pnl)}>{usd(tot.pnl)}</span> replay dollars.</div>
           {tot.lanes.length > 0 && (
             <table className="plain" style={{ tableLayout: "fixed", width: "100%" }}>
-              <thead><tr><th>Lane (best first)</th><th className="num">Trades</th><th className="num">Won</th><th className="num">Replay P/L</th></tr></thead>
+              <thead><tr><th>Lane (best first)</th><th className="num">Trades</th><th className="num">Won</th><th className="num">Replay P/L</th><th className="num" title="Result per trade after costs, in hundredths of a percent, weighted to how common each kind of day is. Hover a number to see it with other slippage.">Per trade</th></tr></thead>
               <tbody>
                 {tot.lanes.slice(0, 6).map((l) => (
-                  <tr key={l.lane}><td style={wrap}>{l.lane}</td><td className="num">{l.trades}</td><td className="num">{pct(l.winRate)}</td><td className={`num ${cls(l.pnl)}`}>{usd(l.pnl)}</td></tr>
+                  <tr key={l.lane}><td style={wrap}>{l.lane}</td><td className="num">{l.trades}</td><td className="num">{pct(l.winRate)}</td><td className={`num ${cls(l.pnl)}`}>{usd(l.pnl)}</td><td className="num" title={slipLine(l.netBps, l.atSlip)}>{l.netBps == null ? "n/a" : `${l.netBps.toFixed(1)} bp`}</td></tr>
                 ))}
               </tbody>
             </table>

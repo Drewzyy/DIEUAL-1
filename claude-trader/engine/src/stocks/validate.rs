@@ -206,7 +206,7 @@ mod tests {
     use crate::curve::Rng;
 
     fn t(day: i32, lane: &str, ret: f64, vote: &str) -> TradeRec {
-        TradeRec { src: "replay".into(), day, lane: lane.into(), symbol: "SPY".into(), entry_ms: 0, exit_ms: 0, entry_px: 1.0, exit_px: 1.0, shares: 1.0, fees: 0.0, pnl: ret, ret, reason: String::new(), vote: vote.into(), regime: "calm".into() }
+        TradeRec { src: "replay".into(), day, lane: lane.into(), symbol: "SPY".into(), entry_ms: 0, exit_ms: 0, entry_px: 1.0, exit_px: 1.0, shares: 1.0, fees: 0.0, pnl: ret, ret, reason: String::new(), vote: vote.into(), regime: "calm".into(), slip_bps: None }
     }
 
     /// 200 days of 6 trades. With `skill` the vote knows the winners, otherwise it is random.

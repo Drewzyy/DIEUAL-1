@@ -1219,7 +1219,8 @@ export interface TwinTable {
 }
 
 /** Mirrors engine/src/stocks/view.rs: the stock venue (paper only). */
-export interface StockLane { id: string; name: string; evidence: string; enabled: boolean; swing: boolean; trades: number; wins: number; open: number; pnl: number; pnlToday: number; avgRet: number | null; ciLow: number | null; ciHigh: number | null; verdict: string; /** Whether the lane runs in extended hours. */ extNote?: string }
+export interface StockLane { id: string; name: string; evidence: string; enabled: boolean; swing: boolean; trades: number; wins: number; open: number; pnl: number; pnlToday: number; avgRet: number | null; ciLow: number | null; ciHigh: number | null; verdict: string; /** Whether the lane runs in extended hours. */ extNote?: string; /** Live paper result per trade. */ score?: StockScore }
+export interface StockScore { trades: number; netBps: number | null; /** Net result at 0.5, 2 and 4 basis points of slippage per side. */ atSlip: number[] | null; slipTrades: number }
 export interface StockPosition { id: number; lane: string; symbol: string; shares: number; entryPx: number; lastPx: number; stop: number; target: number | null; pnl: number; entryMs: number; swing: boolean; /** Last one minute bars: [start ms, open, high, low, close]. */ bars?: number[][] }
 export interface StockWatch { symbol: string; price: number; spreadBps: number; rvol: number | null; gapPct: number | null; vwap: number | null; vwapDistPct: number | null; rsi2: number | null; ema9: number | null; ema20: number | null; atrPct: number | null; or5High: number | null; or5Low: number | null; dayHigh: number | null; inPlay: boolean; stale: boolean; gapper: boolean }
 export interface StockNews { id: string; ts: number; source: string; headline: string; url: string; symbols: string[]; score: number; class: string; flags: string[]; ret5: number | null; ret15: number | null; ret60: number | null }

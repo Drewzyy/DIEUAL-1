@@ -8,6 +8,7 @@ pub mod ledger;
 pub mod lanes;
 pub mod news;
 pub mod scanner;
+pub mod score;
 pub mod alpaca;
 pub mod edgar;
 pub mod finnhub;

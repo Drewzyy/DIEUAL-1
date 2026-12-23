@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { usd, pct, retPct, stocksStatusLine, sessionText, moneyChoices, reviewProgress, laneLine, SETUP_STEPS, nextStep, ageText, SEC_NOTE, MONEY_NOTE } from "./stocksText.ts";
+import { usd, pct, retPct, stocksStatusLine, sessionText, moneyChoices, reviewProgress, laneLine, SETUP_STEPS, nextStep, ageText, SEC_NOTE, MONEY_NOTE, slipLine } from "./stocksText.ts";
 import type { StocksView, StockLane } from "./types.ts";
 
 const v = (o: Partial<StocksView> = {}): StocksView => ({ ts: 0, enabled: true, cryptoEnabled: true, money: "paper", realLocked: "Locked until 100 stock paper trades are reviewed (4 so far).", keysSaved: true, emailSaved: false, finnhubSaved: false, connected: true, status: "Connected.", session: "regular", minutesToClose: 42, nextOpenMs: null, symbols: 20, cap: 30, cash: 0, unsettled: 0, equity: 0, startCash: 10000, unrealized: 0, pnlToday: 0, pnlTotal: 0, tradesToday: 0, tradesTotal: 0, openCount: 0, paperUnlimited: true, account: "margin", halted: false, killed: false, reviewed: 4, reviewTarget: 100, lanes: [], positions: [], watch: [], news: [], twins: [], recent: [], ...o });
@@ -74,4 +74,10 @@ test("session text names the extended hours sessions", () => {
   assert.equal(sessionText(v({ session: "premarket", extendedActive: true })), "Pre-market, extended hours trading");
   assert.equal(sessionText(v({ extendedActive: false })), "After the close");
   assert.equal(sessionText(v({ session: "premarket" })), "Before the open");
+});
+
+test("the per trade line shows the cost sensitivity only when it is known", () => {
+  assert.equal(slipLine(null, null), "");
+  assert.equal(slipLine(1.25, null), "+1.3 basis points per trade after costs.");
+  assert.equal(slipLine(-1, [2, -1, -5]), "-1.0 basis points per trade after costs. With 0.5, 2 or 4 slippage per side: +2.0, -1.0, -5.0.");
 });

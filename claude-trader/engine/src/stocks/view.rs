@@ -23,6 +23,9 @@ pub struct LaneView {
     pub verdict: String,
     /// Whether and when the lane runs in extended hours, in plain words.
     pub ext_note: String,
+    /// Live paper result per trade in basis points, also at other slippage levels.
+    #[serde(default)]
+    pub score: super::score::Score,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

@@ -256,7 +256,7 @@ impl Memory {
         let Some(store) = &self.store else { return };
         for (c, vote) in closed {
             let d = calendar::to_et(c.entry_ms).date;
-            store.add_trade(&TradeRec { src: "live".into(), day: calendar::days_from_civil(d.0, d.1, d.2) as i32, lane: c.lane, symbol: c.symbol, entry_ms: c.entry_ms, exit_ms: c.exit_ms, entry_px: c.entry_px, exit_px: c.exit_px, shares: c.shares, fees: c.fees, pnl: c.pnl, ret: c.ret, reason: c.reason, vote, regime: "live".into() });
+            store.add_trade(&TradeRec { src: "live".into(), day: calendar::days_from_civil(d.0, d.1, d.2) as i32, lane: c.lane, symbol: c.symbol, entry_ms: c.entry_ms, exit_ms: c.exit_ms, entry_px: c.entry_px, exit_px: c.exit_px, shares: c.shares, fees: c.fees, pnl: c.pnl, ret: c.ret, reason: c.reason, vote, regime: "live".into(), slip_bps: c.slip_bps });
         }
     }
 
@@ -518,7 +518,20 @@ impl Memory {
             let rd = store.replay_days();
             let rs = replay::regime_stats(&rd);
             let regimes: Vec<serde_json::Value> = rs.iter().map(|(k, st): (&String, &RegimeStat)| serde_json::json!({"regime": k, "days": st.days, "trades": st.trades, "winRate": if st.trades > 0 { st.wins as f64 / st.trades as f64 } else { 0.0 }})).collect();
-            let lanes: Vec<serde_json::Value> = store.lane_stats("replay").into_iter().map(|(l, n, w, p)| serde_json::json!({"lane": l, "trades": n, "winRate": if n > 0 { w as f64 / n as f64 } else { 0.0 }, "pnl": p})).collect();
+            // replay picks weak and rare kinds of day more often: weigh each trade back to how common its kind of day is
+            let natural = syms.first().map(|sym| {
+                let have: HashSet<i32> = store.bar_days(sym).into_iter().collect();
+                validate::natural_shares(replay::candidates(&store.get_daily(sym), &have).into_iter().map(|c| c.1))
+            }).unwrap_or_default();
+            let weight = |kind: &str| match (natural.get(kind), rs.get(kind)) {
+                (Some(n), Some(st)) if st.days > 0 => n * rd.len() as f64 / st.days as f64,
+                _ => 1.0,
+            };
+            let trades = store.trades("replay");
+            let lanes: Vec<serde_json::Value> = store.lane_stats("replay").into_iter().map(|(l, n, w, p)| {
+                let score = super::score::score(trades.iter().filter(|t| t.lane == l).map(|t| (t.ret, t.slip_bps, weight(&t.regime))));
+                serde_json::json!({"lane": l, "trades": n, "winRate": if n > 0 { w as f64 / n as f64 } else { 0.0 }, "pnl": p, "netBps": score.net_bps, "atSlip": score.at_slip})
+            }).collect();
             let (tn, tw, tp) = rd.iter().fold((0u32, 0u32, 0.0f64), |a, d| (a.0 + d.2, a.1 + d.3, a.2 + d.4));
             v["memory"] = serde_json::json!({
                 "scenarios": rows_total,

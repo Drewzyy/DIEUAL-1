@@ -222,6 +222,8 @@ pub struct DayRun {
     pub regime: String,
     core: Core,
     bars: BTreeMap<String, Vec<Bar>>,
+    /// The newest finished bar of each symbol, which the lanes get only when the next minute opens.
+    held: BTreeMap<String, Bar>,
     ctx: BTreeMap<String, DayContext>,
     minutes: Vec<i64>,
     next: usize,
@@ -292,7 +294,7 @@ impl DayRun {
         let mut minutes: Vec<i64> = bars.values().flat_map(|v| v.iter().map(|b| b.t)).filter(|t| *t >= open_ms && *t < open_ms + 390 * 60_000).collect();
         minutes.sort_unstable();
         minutes.dedup();
-        Some(DayRun { date, day, regime: regime.to_string(), core, bars, ctx, minutes, next: 0, open_ms, indexes, k: s.memory.k, votes_seen: 0, finished: false })
+        Some(DayRun { date, day, regime: regime.to_string(), core, bars, held: BTreeMap::new(), ctx, minutes, next: 0, open_ms, indexes, k: s.memory.k, votes_seen: 0, finished: false })
     }
 
     pub fn total_minutes(&self) -> usize {
@@ -332,9 +334,15 @@ impl DayRun {
                 let now = t + i as i64 * 15_000;
                 self.core.on_quote(sym, synth_quote(sym, *p, now, &settings), now);
                 self.core.tick(now);
+                // the lanes act on the bar before this one once this one has opened, so an entry pays this open. The last bar
+                // of the day has no next one and can start no trade.
+                if i == 0 {
+                    if let Some(prev) = self.held.insert(sym.clone(), bar) {
+                        self.vote_for(sym, prev.t);
+                        self.core.on_bar(sym, prev, now);
+                    }
+                }
             }
-            self.vote_for(sym, t);
-            self.core.on_bar(sym, bar, t + 60_000);
         }
         self.core.tick(t + 59_000);
         self.core.take_notes();
@@ -347,7 +355,7 @@ impl DayRun {
 
     /// At the end of each 5 minute slot ask the memory (as of this day) and give the lanes the answer.
     fn vote_for(&mut self, sym: &str, t: i64) {
-        // the bar of minute t is not yet known to the lanes at this point, but the vote may use it: it is the finished minute
+        // minute t is finished: the vote uses it and nothing after it
         if (t - self.open_ms) / 60_000 % 5 != 4 {
             return;
         }
@@ -384,7 +392,7 @@ impl DayRun {
                 if c.pnl > 0.0 {
                     wins += 1;
                 }
-                TradeRec { src: "replay".into(), day: self.day, lane: c.lane, symbol: c.symbol, entry_ms: c.entry_ms, exit_ms: c.exit_ms, entry_px: c.entry_px, exit_px: c.exit_px, shares: c.shares, fees: c.fees, pnl: c.pnl, ret: c.ret, reason: c.reason, vote, regime: self.regime.clone() }
+                TradeRec { src: "replay".into(), day: self.day, lane: c.lane, symbol: c.symbol, entry_ms: c.entry_ms, exit_ms: c.exit_ms, entry_px: c.entry_px, exit_px: c.exit_px, shares: c.shares, fees: c.fees, pnl: c.pnl, ret: c.ret, reason: c.reason, vote, regime: self.regime.clone(), slip_bps: c.slip_bps }
             })
             .collect();
         DayResult { trades, pnl, wins }
@@ -502,6 +510,34 @@ mod tests {
         assert_eq!((live.equity(), live.closed_total()), (eq, total));
         assert_eq!(db.kv_get("stocks.cash"), cash_before, "the replay saved no cash either");
         assert_eq!(db.with_conn(|c| c.query_row::<i64, _, _>("SELECT COUNT(*) FROM learning_notes", [], |r| r.get(0)).unwrap()), 0);
+    }
+
+    #[test]
+    fn an_entry_fills_at_the_next_open_and_the_last_bar_fills_nothing() {
+        let st = seeded_store();
+        // every minute opens half a dollar above the minute before it closed
+        let mut bars = st.get_bars("SPY", DAY).unwrap();
+        for i in 1..bars.len() {
+            bars[i].o = bars[i - 1].c + 0.5;
+            bars[i].h = bars[i].h.max(bars[i].o);
+        }
+        st.put_bars("SPY", DAY, "iex", &bars);
+        let mut run = DayRun::new(&st, &settings(), D, "rally", BTreeMap::new()).unwrap();
+        while run.step() {}
+        let trades = run.result().trades;
+        assert!(!trades.is_empty());
+        let stored = st.get_bars("SPY", DAY).unwrap();
+        for t in &trades {
+            let bar = stored.iter().find(|b| b.t == t.entry_ms).expect("entries are at the open of a minute");
+            assert!((t.entry_px - bar.o * 1.0003).abs() < 0.03, "{} vs open {}", t.entry_px, bar.o);
+            assert_eq!(t.slip_bps, Some(4.0));
+        }
+        // end the day on the bar that made the first signal
+        let first = trades.iter().map(|t| t.entry_ms).min().unwrap();
+        let mut cut = DayRun::new(&st, &settings(), D, "rally", BTreeMap::new()).unwrap();
+        cut.minutes.retain(|m| *m < first);
+        while cut.step() {}
+        assert!(cut.result().trades.is_empty());
     }
 
     #[test]

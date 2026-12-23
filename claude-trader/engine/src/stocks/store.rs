@@ -13,7 +13,8 @@ use std::sync::Mutex;
 
 pub const FILE: &str = "pattern-memory.sqlite";
 /// How replay trades are made. Rows of an older kind stay in the file but count nowhere. 2: lanes no longer share money or symbol room.
-pub const REPLAY_MODEL: i64 = 2;
+/// 3: an entry fills at the next minute's open, not at the close of the bar that made the signal.
+pub const REPLAY_MODEL: i64 = 3;
 
 pub fn pack(raw: &[u8]) -> Vec<u8> {
     let mut e = ZlibEncoder::new(Vec::new(), Compression::new(6));
@@ -98,6 +99,8 @@ pub struct TradeRec {
     /// The vote the pattern memory gave at entry: "boost", "neutral", "reduce", "skip" or "" when there was none.
     pub vote: String,
     pub regime: String,
+    /// Slippage charged on both sides together, in basis points, when it was recorded.
+    pub slip_bps: Option<f64>,
 }
 
 /// Changes to stored data, tracked with PRAGMA user_version. Add new steps at the end, never edit a released one.
@@ -120,6 +123,8 @@ const MIGRATIONS: &[Migration] = &[
         add_column(c, "trade_log", "model", "INTEGER NOT NULL DEFAULT 1")?;
         add_column(c, "replay_days", "model", "INTEGER NOT NULL DEFAULT 1")
     },
+    // 3: what each trade was charged in slippage
+    |c| add_column(c, "trade_log", "slip_bps", "REAL"),
 ];
 
 fn migrate(c: &Connection) -> Result<(), String> {
@@ -269,8 +274,8 @@ impl MemStore {
     pub fn add_trade(&self, t: &TradeRec) {
         self.with(|c| {
             let _ = c.execute(
-                "INSERT INTO trade_log(src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime,model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![t.src, t.day, t.lane, t.symbol, t.entry_ms, t.exit_ms, t.entry_px, t.exit_px, t.shares, t.fees, t.pnl, t.ret, t.reason, t.vote, t.regime, REPLAY_MODEL],
+                "INSERT INTO trade_log(src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime,model,slip_bps) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![t.src, t.day, t.lane, t.symbol, t.entry_ms, t.exit_ms, t.entry_px, t.exit_px, t.shares, t.fees, t.pnl, t.ret, t.reason, t.vote, t.regime, REPLAY_MODEL, t.slip_bps],
             );
         });
     }
@@ -284,9 +289,9 @@ impl MemStore {
 
     pub fn trades(&self, src: &str) -> Vec<TradeRec> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime FROM trade_log WHERE src=? AND (src<>'replay' OR model=?) ORDER BY day, exit_ms").unwrap();
+            let mut st = c.prepare("SELECT src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime,slip_bps FROM trade_log WHERE src=? AND (src<>'replay' OR model=?) ORDER BY day, exit_ms").unwrap();
             st.query_map(params![src, REPLAY_MODEL], |r| {
-                Ok(TradeRec { src: r.get(0)?, day: r.get(1)?, lane: r.get(2)?, symbol: r.get(3)?, entry_ms: r.get(4)?, exit_ms: r.get(5)?, entry_px: r.get(6)?, exit_px: r.get(7)?, shares: r.get(8)?, fees: r.get(9)?, pnl: r.get(10)?, ret: r.get(11)?, reason: r.get(12)?, vote: r.get::<_, Option<String>>(13)?.unwrap_or_default(), regime: r.get::<_, Option<String>>(14)?.unwrap_or_default() })
+                Ok(TradeRec { src: r.get(0)?, day: r.get(1)?, lane: r.get(2)?, symbol: r.get(3)?, entry_ms: r.get(4)?, exit_ms: r.get(5)?, entry_px: r.get(6)?, exit_px: r.get(7)?, shares: r.get(8)?, fees: r.get(9)?, pnl: r.get(10)?, ret: r.get(11)?, reason: r.get(12)?, vote: r.get::<_, Option<String>>(13)?.unwrap_or_default(), regime: r.get::<_, Option<String>>(14)?.unwrap_or_default(), slip_bps: r.get(15)? })
             })
             .map(|x| x.flatten().collect())
             .unwrap_or_default()
@@ -356,7 +361,7 @@ mod tests {
         assert!(s.bar_days("SPY").is_empty() && s.scen_days("SPY") == vec![101]);
         s.meta_set("a", "b");
         assert_eq!(s.meta_get("a").as_deref(), Some("b"));
-        let t = TradeRec { src: "replay".into(), day: 5, lane: "orb5".into(), symbol: "SPY".into(), entry_ms: 1, exit_ms: 2, entry_px: 1.0, exit_px: 2.0, shares: 3.0, fees: 0.1, pnl: 2.9, ret: 0.9, reason: "stop".into(), vote: "boost".into(), regime: "rally".into() };
+        let t = TradeRec { src: "replay".into(), day: 5, lane: "orb5".into(), symbol: "SPY".into(), entry_ms: 1, exit_ms: 2, entry_px: 1.0, exit_px: 2.0, shares: 3.0, fees: 0.1, pnl: 2.9, ret: 0.9, reason: "stop".into(), vote: "boost".into(), regime: "rally".into(), slip_bps: Some(4.0) };
         s.add_trade(&t);
         assert_eq!(s.trades("replay"), vec![t]);
         assert!(s.trades("live").is_empty());

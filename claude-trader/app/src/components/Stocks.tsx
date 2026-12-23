@@ -3,7 +3,7 @@ import { api } from "../source";
 import { openSection } from "../nav";
 import type { Config, StocksView } from "../types";
 import type { EngineState } from "../useEngine";
-import { MONEY_NOTE, SETUP_STEPS, ageText, laneLine, moneyChoices, nextStep, num, pct, retPct, reviewProgress, sessionText, stocksStatusLine, usd } from "../stocksText";
+import { MONEY_NOTE, SETUP_STEPS, ageText, laneLine, moneyChoices, nextStep, num, pct, retPct, reviewProgress, sessionText, slipLine, stocksStatusLine, usd } from "../stocksText";
 
 const cls = (n: number) => (n < 0 ? "neg" : n > 0 ? "pos" : "");
 
@@ -156,7 +156,7 @@ export function StocksLanes({ engine }: { engine: EngineState }) {
                 <td className={`num ${cls(l.pnlToday)}`}>{usd(l.pnlToday, true)}</td>
               </tr>
               {open === l.id && (
-                <tr><td colSpan={4}><div className="s-help"><b>Evidence.</b> {l.evidence}</div><div className="s-help"><b>Result so far.</b> {l.verdict}</div></td></tr>
+                <tr><td colSpan={4}><div className="s-help"><b>Evidence.</b> {l.evidence}</div><div className="s-help"><b>Result so far.</b> {l.verdict}</div>{l.score?.netBps != null && <div className="s-help"><b>Live paper.</b> {slipLine(l.score.netBps, l.score.atSlip)}</div>}</td></tr>
               )}
             </Fragment>
           ))}

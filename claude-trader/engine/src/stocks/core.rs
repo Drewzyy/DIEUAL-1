@@ -55,6 +55,19 @@ struct LaneAcc {
     pnl: f64,
     today: f64,
     returns: VecDeque<f64>,
+    /// (return, slippage charged on both sides) of the trades that recorded it, newest last.
+    slips: VecDeque<(f64, Option<f64>)>,
+}
+
+impl LaneAcc {
+    fn add_result(&mut self, ret: f64, slip: Option<f64>) {
+        self.returns.push_back(ret);
+        self.slips.push_back((ret, slip));
+        if self.returns.len() > MAX_RETURNS {
+            self.returns.pop_front();
+            self.slips.pop_front();
+        }
+    }
 }
 
 struct Twin {
@@ -118,6 +131,10 @@ pub struct Core {
     mega_earn: Vec<(String, f64, i64)>,
 }
 
+fn feature_num(json: &str, key: &str) -> Option<f64> {
+    serde_json::from_str::<serde_json::Value>(json).ok()?.get(key)?.as_f64()
+}
+
 fn fnum(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
 }
@@ -149,11 +166,11 @@ impl Core {
         let Some(db) = self.db.clone() else { return };
         let today_start = calendar::utc_ms_for(self.day, 0);
         db.with_conn(|c| {
-            if let Ok(mut st) = c.prepare("SELECT lane, ret, pnl, exit_ms FROM stock_trades WHERE state='closed' ORDER BY id DESC LIMIT 3000") {
-                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1).unwrap_or(0.0), r.get::<_, f64>(2).unwrap_or(0.0), r.get::<_, i64>(3).unwrap_or(0)))) {
+            if let Ok(mut st) = c.prepare("SELECT lane, ret, pnl, exit_ms, features FROM stock_trades WHERE state='closed' ORDER BY id DESC LIMIT 3000") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1).unwrap_or(0.0), r.get::<_, f64>(2).unwrap_or(0.0), r.get::<_, i64>(3).unwrap_or(0), feature_num(&r.get::<_, String>(4).unwrap_or_default(), "slipRtBps")))) {
                     let mut all: Vec<_> = rows.flatten().collect();
                     all.reverse();
-                    for (lane, ret, pnl, exit_ms) in all {
+                    for (lane, ret, pnl, exit_ms, slip) in all {
                         let a = self.acc.entry(lane).or_default();
                         a.n += 1;
                         if pnl > 0.0 {
@@ -165,10 +182,7 @@ impl Core {
                             self.day_pnl += pnl;
                             self.trades_today += 1;
                         }
-                        a.returns.push_back(ret);
-                        if a.returns.len() > MAX_RETURNS {
-                            a.returns.pop_front();
-                        }
+                        a.add_result(ret, slip);
                         self.trades_total += 1;
                     }
                 }
@@ -643,7 +657,7 @@ impl Core {
         if !self.cash.debit(fill.price * fill.shares) {
             return false;
         }
-        let features = serde_json::json!({"session": if x.post { "after hours" } else { "premarket" }, "extended": true, "spreadBps": fnum(x.spread_bps), "minute": x.minute, "rvol": x.rvol.map(fnum), "movePct": x.move_pct.map(fnum), "earnScore": fnum(x.earn_score), "sizeMult": e.size_mult}).to_string();
+        let features = serde_json::json!({"session": if x.post { "after hours" } else { "premarket" }, "extended": true, "spreadBps": fnum(x.spread_bps), "minute": x.minute, "rvol": x.rvol.map(fnum), "movePct": x.move_pct.map(fnum), "earnScore": fnum(x.earn_score), "sizeMult": e.size_mult, "slipBps": self.settings.slip.bps_for(&sig.symbol) * e.slip_mult}).to_string();
         let mut p = Position { id: 0, lane: sig.lane.clone(), symbol: sig.symbol.clone(), shares: fill.shares, entry_ms: now, entry_px: fill.price, stop: sig.stop, target: sig.target, trail: sig.trail, high_water: fill.price, time_stop_ms: sig.time_limit_min.map(|m| now + m * 60_000), swing: false, features, last_px: q.bid };
         p.id = self.db_insert(&p, &sig.why);
         self.notes.push(format!("{} bought {} {} at {:.2} in {} ({})", sig.lane, fill.shares, sig.symbol, fill.price, extended::label(if x.post { Session::After } else { Session::Pre }).to_lowercase(), sig.why));
@@ -734,7 +748,7 @@ impl Core {
         if !self.cash.debit(fill.price * fill.shares) {
             return false;
         }
-        let features = serde_json::json!({"rvol": snap.rvol.map(fnum), "gapPct": snap.gap_pct.map(fnum), "vwapDistPct": snap.vwap.map(|v| fnum((fill.price / v - 1.0) * 100.0)), "spreadBps": fnum(snap.spread_bps), "minute": snap.minute, "news": snap.news.map(|n| fnum(n.score)), "inPlay": snap.in_play, "vote": vote.map(|v| v.text()), "voteApplied": applied}).to_string();
+        let features = serde_json::json!({"rvol": snap.rvol.map(fnum), "gapPct": snap.gap_pct.map(fnum), "vwapDistPct": snap.vwap.map(|v| fnum((fill.price / v - 1.0) * 100.0)), "spreadBps": fnum(snap.spread_bps), "minute": snap.minute, "news": snap.news.map(|n| fnum(n.score)), "inPlay": snap.in_play, "vote": vote.map(|v| v.text()), "voteApplied": applied, "slipBps": self.settings.slip.bps_for(&sig.symbol)}).to_string();
         let mut p = Position { id: 0, lane: sig.lane.clone(), symbol: sig.symbol.clone(), shares: fill.shares, entry_ms: now, entry_px: fill.price, stop: sig.stop, target: sig.target, trail: sig.trail, high_water: fill.price, time_stop_ms: sig.time_limit_min.map(|m| now + m * 60_000), swing: sig.swing, features, last_px: q.bid };
         p.id = self.db_insert(&p, &sig.why);
         self.entered.insert((sig.lane.clone(), sig.symbol.clone()));
@@ -836,10 +850,11 @@ impl Core {
             let Some(r) = reason else { continue };
             let bps = slip.bps_for(&sym);
             // in an extended session the exit is a limit order too: it waits for a fresh, marketable quote (a forced end of session close does not)
-            let fill = if !forced && ext.allows(sess_now) { extended::ext_sell_fill(&q, self.positions[i].shares, bps, now, &ext) } else { ledger::sell_fill(&q, self.positions[i].shares, bps, &slip, now) };
+            let as_limit = !forced && ext.allows(sess_now);
+            let fill = if as_limit { extended::ext_sell_fill(&q, self.positions[i].shares, bps, now, &ext) } else { ledger::sell_fill(&q, self.positions[i].shares, bps, &slip, now) };
             let Some(fill) = fill else { continue };
             let p = self.positions.remove(i);
-            self.finish(p, fill, now, r);
+            self.finish(p, fill, now, r, if as_limit { bps * ext.slip_mult } else { bps });
         }
         // twins
         let mut j = self.twins.len();
@@ -868,8 +883,22 @@ impl Core {
         self.persist_cash(now, false);
     }
 
-    fn finish(&mut self, p: Position, fill: Fill, now: i64, reason: ExitReason) {
-        let (ct, net) = close_trade(&p, fill, now, reason, &self.settings.fees);
+    fn finish(&mut self, p: Position, fill: Fill, now: i64, reason: ExitReason, exit_bps: f64) {
+        let (mut ct, net) = close_trade(&p, fill, now, reason, &self.settings.fees);
+        ct.slip_bps = feature_num(&p.features, "slipBps").map(|entry| entry + exit_bps);
+        // keep what it cost with the trade: both slippages and the spread it was sold into
+        if let (Some(db), Ok(serde_json::Value::Object(mut f))) = (&self.db, serde_json::from_str(&p.features)) {
+            if let Some(rt) = ct.slip_bps {
+                f.insert("slipRtBps".into(), rt.into());
+            }
+            if let Some(q) = self.syms.get(&p.symbol).and_then(|s| s.quote).filter(|q| q.ok()) {
+                f.insert("exitSpreadBps".into(), fnum(q.spread_bps()).into());
+            }
+            let j = serde_json::Value::Object(f).to_string();
+            db.with_conn(|c| {
+                let _ = c.execute("UPDATE stock_trades SET features=? WHERE id=?", params![j, p.id]);
+            });
+        }
         self.cash.credit(net, now, &self.cal);
         let a = self.acc.entry(ct.lane.clone()).or_default();
         a.n += 1;
@@ -878,10 +907,7 @@ impl Core {
         }
         a.pnl += ct.pnl;
         a.today += ct.pnl;
-        a.returns.push_back(ct.ret);
-        if a.returns.len() > MAX_RETURNS {
-            a.returns.pop_front();
-        }
+        a.add_result(ct.ret, ct.slip_bps);
         self.day_pnl += ct.pnl;
         self.trades_today += 1;
         self.trades_total += 1;
@@ -913,7 +939,7 @@ impl Core {
             let Some(q) = self.sell_quote(&sym, now, false) else { continue };
             if let Some(fill) = ledger::sell_fill(&q, self.positions[i].shares, slip.bps_for(&sym), &slip, now) {
                 let p = self.positions.remove(i);
-                self.finish(p, fill, now, reason);
+                self.finish(p, fill, now, reason, slip.bps_for(&sym));
                 n += 1;
             }
         }
@@ -1044,7 +1070,7 @@ impl Core {
             let rets: Vec<f64> = a.returns.iter().copied().collect();
             let ci = crate::stats::bootstrap_mean_ci(&rets, 400, 7);
             let verdict = if a.n == 0 { "No trades yet.".to_string() } else { crate::stats::holdout_verdict(&rets, 20, 400).1 };
-            lanes_v.push(LaneView { id: l.id.into(), name: l.name.into(), evidence: l.evidence.into(), enabled: self.settings.lane_on(l.id), swing: l.swing, trades: a.n, wins: a.wins, open: self.lane_open(l.id) as u32, pnl: a.pnl, pnl_today: a.today, avg_ret: if rets.is_empty() { None } else { Some(crate::stats::mean(&rets)) }, ci_low: ci.map(|c| c.1), ci_high: ci.map(|c| c.2), verdict, ext_note: if self.settings.extended_hours.enabled { extended::lane_note(l.id) } else { "Extended hours trading is off.".into() } });
+            lanes_v.push(LaneView { id: l.id.into(), name: l.name.into(), evidence: l.evidence.into(), enabled: self.settings.lane_on(l.id), swing: l.swing, trades: a.n, wins: a.wins, open: self.lane_open(l.id) as u32, pnl: a.pnl, pnl_today: a.today, avg_ret: if rets.is_empty() { None } else { Some(crate::stats::mean(&rets)) }, ci_low: ci.map(|c| c.1), ci_high: ci.map(|c| c.2), verdict, score: super::score::score(a.slips.iter().map(|x| (x.0, x.1, 1.0))), ext_note: if self.settings.extended_hours.enabled { extended::lane_note(l.id) } else { "Extended hours trading is off.".into() } });
         }
         let positions: Vec<PosView> = self.positions.iter().map(|p| PosView { id: p.id, lane: p.lane.clone(), symbol: p.symbol.clone(), shares: p.shares, entry_px: p.entry_px, last_px: p.last_px, stop: p.stop, target: p.target, pnl: p.unrealized(), entry_ms: p.entry_ms, swing: p.swing, bars: self.syms.get(&p.symbol).map(|s| { let skip = s.bars.len().saturating_sub(VIEW_BARS); s.bars.iter().skip(skip).map(|b| [b.t as f64, fnum(b.o), fnum(b.h), fnum(b.l), fnum(b.c)]).collect() }).unwrap_or_default() }).collect();
         let mut watch = vec![];

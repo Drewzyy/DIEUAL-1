@@ -11,5 +11,5 @@ export interface MemView {
   settings: { memory: { enabled: boolean; retentionYears: number; k: number; vote: boolean }; timeTravel: { enabled: boolean; speed: number; pauseOnBattery: boolean }; extendedHours?: ExtendedHoursSettings };
   verdict: MemVerdict | null; loader: MemLoader; eventNote: string; tt: TtState; live: MemLive[];
   memory?: { scenarios: number; perSymbol: { symbol: string; days: number; rows: number }[]; from: string; to: string; fileMb: number; indexMb: number; liveTrades: number };
-  ttTotals?: { days: number; trades: number; winRate: number; pnl: number; lanes: { lane: string; trades: number; winRate: number; pnl: number }[]; regimes: { regime: string; days: number; trades: number; winRate: number }[] };
+  ttTotals?: { days: number; trades: number; winRate: number; pnl: number; lanes: { lane: string; trades: number; winRate: number; pnl: number; netBps?: number | null; atSlip?: number[] | null }[]; regimes: { regime: string; days: number; trades: number; winRate: number }[] };
 }

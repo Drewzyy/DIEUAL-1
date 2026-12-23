@@ -45,6 +45,15 @@ export function laneLine(l: StockLane): string {
   return `${l.trades} trades, ${win}% won${avg}${range}`;
 }
 
+const bps = (x: number) => `${x > 0 ? "+" : ""}${x.toFixed(1)}`;
+
+/** Result per trade in basis points (hundredths of a percent), also with less and more slippage than was charged. */
+export function slipLine(netBps: number | null | undefined, atSlip: number[] | null | undefined): string {
+  if (netBps == null) return "";
+  const at = atSlip && atSlip.length === 3 ? ` With 0.5, 2 or 4 slippage per side: ${atSlip.map(bps).join(", ")}.` : "";
+  return `${bps(netBps)} basis points per trade after costs.${at}`;
+}
+
 /** The "Set up stocks" steps shown in the app until the first connection works. */
 export const SETUP_STEPS: { title: string; body: string }[] = [
   { title: "Make a free Alpaca account", body: "Go to alpaca.markets and choose Sign Up. An email is enough for paper trading. No money and no ID are needed." },
