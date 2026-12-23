@@ -65,6 +65,8 @@ pub struct Lane {
 
 /// The shortest time between forced reads of one coin, so a burst of unreadable notifications cannot turn into a burst of reads.
 const DIRTY_FLOOR_MS: i64 = 1_000;
+/// Most clean silent reads one coin can add to the streak.
+const CLEAN_PER_COIN: u32 = 10;
 
 #[derive(Debug, Default)]
 struct QuietReads {
@@ -72,6 +74,12 @@ struct QuietReads {
     clean: u32,
     reads: u64,
     missed: u64,
+    /// The day (local) of the last miss: the long gap is not used again that day.
+    missed_day: i64,
+    /// Coins whose last read failed: read at the normal pace until one succeeds.
+    failed: HashSet<String>,
+    /// Clean reads counted per coin, so one quiet coin cannot vouch for all the others.
+    per_coin: HashMap<String, u32>,
     /// Differences waiting two seconds for the trade that explains them: (mint, when read).
     pending: Vec<(String, i64)>,
 }
@@ -975,12 +983,13 @@ impl Trader {
         }
         let critical = style != self.cfg.learning_mode.explorer.style && !style.starts_with("shadow-");
         let level = rpc.meter.level();
-        let eligible = !dirty && self.quiet_eligible(mint, now, last_trade.max(read_started));
+        let eligible = !dirty && self.quiet_eligible(mint, now, last_trade.max(read_started)) && !self.quiet.lock().unwrap().failed.contains(mint);
         let gap = if dirty {
             DIRTY_FLOOR_MS
         } else if eligible {
             let q = self.quiet.lock().unwrap();
-            crate::credits::quiet_gap_ms(level, critical, if q.pending.is_empty() { q.clean } else { 0 })
+            let trusted = q.pending.is_empty() && q.missed_day != crate::timefmt::local_day_start(now);
+            crate::credits::quiet_gap_ms(level, critical, if trusted { q.clean } else { 0 })
         } else {
             crate::credits::poll_gap_ms(level, critical)
         };
@@ -997,13 +1006,31 @@ impl Trader {
         // a silent read: compare what the node says with what we believed. Only when what we believed was seen on this subscription.
         let before = if eligible { self.current_curve(mint) } else { None };
         let got = self.poll_curve(mint, curve_addr, dirty).await;
+        {
+            let mut q = self.quiet.lock().unwrap();
+            if got.is_some() {
+                q.failed.remove(mint);
+            } else {
+                if q.failed.len() >= 2_000 {
+                    q.failed.clear();
+                }
+                q.failed.insert(mint.to_string());
+            }
+        }
         if let (Some(a), Some(b)) = (before, got) {
             let moved = self.feed.store.last_trade_ms(mint).unwrap_or(0) != last_trade || self.feed.stats.sub_state(mint).is_none_or(|(_, d)| d >= now);
             if !moved {
                 let mut q = self.quiet.lock().unwrap();
                 let same = (a.v_sol / b.v_sol - 1.0).abs() < 1e-6 && (a.v_tokens / b.v_tokens - 1.0).abs() < 1e-6;
                 if same {
-                    q.clean = q.clean.saturating_add(1);
+                    if q.per_coin.len() >= 2_000 {
+                        q.per_coin.clear();
+                    }
+                    let counted = q.per_coin.entry(mint.to_string()).or_default();
+                    if *counted < CLEAN_PER_COIN {
+                        *counted += 1;
+                        q.clean = q.clean.saturating_add(1);
+                    }
                     q.reads += 1;
                 } else {
                     // the trade may simply still be on its way: judged two seconds from now
@@ -1040,8 +1067,10 @@ impl Trader {
             }
             q.missed += 1;
             q.clean = 0;
+            q.per_coin.clear();
+            q.missed_day = crate::timefmt::local_day_start(at);
             if q.missed <= 20 {
-                self.hub.log(format!("curve poll {mint}: the price changed with nothing on the feed ({} of {} silent reads); reading at the normal pace again", q.missed, q.reads));
+                self.hub.log(format!("curve poll {mint}: the price changed with nothing on the feed ({} of {} silent reads); reading at the normal pace for the rest of the day", q.missed, q.reads));
             }
         }
     }
@@ -2174,6 +2203,26 @@ mod tests {
         t.feed.stats.subs_reset();
         assert!(closed_within(&db, id, 3_000).await, "the stop must fire");
         assert!(db.position_by_id(id).unwrap().exit_reason.contains("stop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_read_that_fails_is_retried_at_the_normal_pace() {
+        let dir = std::env::temp_dir().join(format!("ct-fail-{}", now_ms()));
+        let (t, db, id, reply, reads) = quiet_position(&dir).await;
+        // the node answers nonsense (a curve that cannot be valid counts as a failed read)
+        *reply.lock().unwrap() = Curve { v_sol: 0.0, v_tokens: 0.0, real_sol: 0.0 };
+        t.polling.lock().unwrap().insert("TESTMINT".into(), now_ms() - 30_000);
+        for _ in 0..150 {
+            if reads.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the retry came after 2 s, not 20");
+        *reply.lock().unwrap() = Curve { v_sol: 44.0, v_tokens: 731_590_909.0, real_sol: 14.0 };
+        crash(&reply);
+        assert!(closed_within(&db, id, 3_000).await, "the stop fires as soon as the node answers again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

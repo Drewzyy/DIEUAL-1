@@ -11,7 +11,8 @@
 //!   2 minimum  - the budget is spent: only exit reads for open positions and the cheapest feed; no new coin lookups
 //! Exit reads for open positions are never switched off at any level. They get slower with the level (never slower than every 10 s),
 //! with one exception: a coin whose own feed subscription is confirmed and silent may be read every 10 s, then every 20 s, once a long
-//! run of such silent reads has never found a price the feed missed (`quiet_gap_ms`; any miss goes back to the normal gap).
+//! run of such silent reads has never found a price the feed missed (`quiet_gap_ms`; a miss holds the normal gap for the rest of the day, a
+//! failed read holds it for that coin until one succeeds).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};

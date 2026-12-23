@@ -332,7 +332,7 @@ export function HeliusUse() {
         <div><span className="k">Where it went</span>{credits(u.rpcCalls)} node calls ({credits(u.rpcCredits)} credits) and {u.streamMb} MB of live trade data ({credits(u.streamCredits)} credits, {u.connections} connections)</div>
         <div><span className="k">What the engine is doing</span>{u.levelText}</div>
         {u.top.length > 0 && <div><span className="k">Biggest calls</span>{u.top.map((t) => `${t.method} ${credits(t.calls)}`).join(", ")}</div>}
-        {!!u.coins?.length && <div><span className="k">Busiest coins (live data)</span>{u.coins.map((c) => `${c.mint.slice(0, 4)}...${c.mint.slice(-4)} ${c.mb} MB`).join(", ")}</div>}
+        {!!u.coins?.length && <div><span className="k">Busiest coins (live data since the app started)</span>{u.coins.map((c) => `${c.mint.slice(0, 4)}...${c.mint.slice(-4)} ${c.mb} MB`).join(", ")}</div>}
         {u.slotMb !== undefined && <div><span className="k">Connection check and other data</span>{u.slotMb} MB checking the connection, {u.otherMb} MB other</div>}
         {!!u.quietReads && <div><span className="k">Quiet coins</span>{credits(u.quietReads)} price checks, {u.missedReads} found a change the live data had missed</div>}
       </div>
