@@ -3,7 +3,7 @@ import { api } from "../source";
 import { openSection } from "../nav";
 import type { Config, StocksView } from "../types";
 import type { EngineState } from "../useEngine";
-import { MONEY_NOTE, SETUP_STEPS, ageText, laneLine, moneyChoices, nextStep, num, pct, retPct, reviewProgress, sessionText, slipLine, stocksStatusLine, usd } from "../stocksText";
+import { MONEY_NOTE, SETUP_STEPS, ageText, laneLine, moneyChoices, nextStep, num, pct, retPct, compareLine, reviewProgress, sessionText, slipLine, stocksStatusLine, usd } from "../stocksText";
 
 const cls = (n: number) => (n < 0 ? "neg" : n > 0 ? "pos" : "");
 
@@ -162,6 +162,9 @@ export function StocksLanes({ engine }: { engine: EngineState }) {
           ))}
         </tbody>
       </table>
+      <div className="s-help" style={{ marginTop: 10 }} data-testid="stocks-compare"><b>Yardsticks.</b> A lane is only interesting if it beats both of these after costs.</div>
+      <div className="s-help">{compareLine("Live paper days", v.compare?.live)}</div>
+      <div className="s-help">{compareLine("Replayed days", v.compare?.replay)}</div>
       {v.twins.length > 0 && (
         <>
           <div className="s-help" style={{ marginTop: 10 }}><b>Same entry, different exits.</b> Average net return per trade if the same entry had used another exit rule (advice only, nothing is changed by it).</div>

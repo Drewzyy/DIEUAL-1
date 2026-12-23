@@ -155,4 +155,7 @@ pub struct StocksView {
     pub twins: Vec<TwinView>,
     pub recent: Vec<ClosedTrade>,
     pub mem: MemBrief,
+    /// Random entries and buy and hold on the same days, filled in by the runtime from the stored bars.
+    #[serde(default)]
+    pub compare: super::control::Compare,
 }

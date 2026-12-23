@@ -102,9 +102,18 @@ impl StocksEngine {
         ViewCtx { connected: r.connected, status: r.status.clone(), keys_saved: st.alpaca_saved, email_saved: self.db.kv_get(super::EMAIL_KEY).is_some(), finnhub_saved: st.finnhub_saved, crypto_enabled: settings::crypto_enabled(&self.db), reviewed: settings::reviewed(&self.db), mem: self.mem.brief(&self.core.lock().unwrap().settings, now_ms()) }
     }
 
-    pub fn emit_view(&self) {
+    fn full_view(&self) -> super::view::StocksView {
         let ctx = self.ctx();
-        let v = self.core.lock().unwrap().view(now_ms(), &ctx);
+        let (mut v, settings) = {
+            let c = self.core.lock().unwrap();
+            (c.view(now_ms(), &ctx), c.settings.clone())
+        };
+        v.compare = self.mem.compare(&settings, now_ms()); // reads stored bars: outside the engine lock
+        v
+    }
+
+    pub fn emit_view(&self) {
+        let v = self.full_view();
         self.hub.emit(EngineEvent::Stocks(Box::new(v)));
     }
 
@@ -228,8 +237,7 @@ impl StocksEngine {
                 "reloading".to_string()
             }
             "stocks-view" => {
-                let ctx = self.ctx();
-                serde_json::to_string(&self.core.lock().unwrap().view(now_ms(), &ctx)).unwrap_or_default()
+                serde_json::to_string(&self.full_view()).unwrap_or_default()
             }
             "stocks-memory-view" => {
                 let st = self.core.lock().unwrap().settings.clone();

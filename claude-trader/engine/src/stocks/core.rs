@@ -1155,6 +1155,7 @@ impl Core {
             twins,
             recent: self.recent.iter().take(15).cloned().collect(),
             mem: ctx.mem.clone(),
+            compare: Default::default(),
         }
     }
 

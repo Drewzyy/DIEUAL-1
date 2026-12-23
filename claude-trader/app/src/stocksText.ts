@@ -54,6 +54,12 @@ export function slipLine(netBps: number | null | undefined, atSlip: number[] | n
   return `${bps(netBps)} basis points per trade after costs.${at}`;
 }
 
+/** What buying blindly, and simply holding through the day, earned on the same days. */
+export function compareLine(label: string, c: { days: number; controlBps: number | null; holdBps: number | null } | undefined): string {
+  if (!c || c.days === 0 || c.controlBps == null || c.holdBps == null) return `${label}: no days with stored prices yet.`;
+  return `${label}, ${c.days} days: a random entry ${bps(c.controlBps)} basis points per trade, buy at 9:30 and sell before the close ${bps(c.holdBps)} per day.`;
+}
+
 /** The "Set up stocks" steps shown in the app until the first connection works. */
 export const SETUP_STEPS: { title: string; body: string }[] = [
   { title: "Make a free Alpaca account", body: "Go to alpaca.markets and choose Sign Up. An email is enough for paper trading. No money and no ID are needed." },

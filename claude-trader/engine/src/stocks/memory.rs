@@ -10,6 +10,7 @@ use super::matcher::{self, Index, MatchOut, Vote};
 use super::replay::{self, DayRun, Gate, RegimeStat, SECTORS, VIX_PROXY};
 use super::settings::Settings;
 use super::store::{MemStore, TradeRec};
+use super::indicators::Bar;
 use super::validate::{self, Verdict};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
@@ -103,6 +104,9 @@ pub struct Memory {
     stop: AtomicBool,
     battery: Mutex<(i64, Option<bool>)>,
     view_cache: Mutex<(i64, String)>,
+    /// Random entry and buy and hold results by (symbol, day), and when the summary was last made.
+    compare_days: Mutex<BTreeMap<(String, i32), (f64, f64)>>,
+    compare_cache: Mutex<(i64, super::control::Compare)>,
     /// Set by the dashboard commands; the background loop picks them up.
     pub want_check: AtomicBool,
     pub want_load: AtomicBool,
@@ -113,7 +117,7 @@ impl Memory {
         let store = path.and_then(|p| MemStore::open(p).ok()).map(Arc::new);
         // a verdict of an older test is thrown away, so the check runs again
         let verdict = store.as_ref().and_then(|s| s.meta_get("verdict")).and_then(|j| serde_json::from_str::<Verdict>(&j).ok()).filter(|v| v.current());
-        Memory { store, indexes: Mutex::new(BTreeMap::new()), dirty: AtomicBool::new(true), progress: Default::default(), verdict: Mutex::new(verdict), tt: Mutex::new(TtState::default()), live: Mutex::new(BTreeMap::new()), heavy: AtomicBool::new(false), warming: AtomicBool::new(false), ctx_cache: Mutex::new(None), bad_days: Mutex::new(HashSet::new()), db: Mutex::new(None), stop: AtomicBool::new(false), battery: Mutex::new((0, None)), view_cache: Mutex::new((0, String::new())), want_check: AtomicBool::new(false), want_load: AtomicBool::new(false) }
+        Memory { store, indexes: Mutex::new(BTreeMap::new()), dirty: AtomicBool::new(true), progress: Default::default(), verdict: Mutex::new(verdict), tt: Mutex::new(TtState::default()), live: Mutex::new(BTreeMap::new()), heavy: AtomicBool::new(false), warming: AtomicBool::new(false), ctx_cache: Mutex::new(None), bad_days: Mutex::new(HashSet::new()), db: Mutex::new(None), stop: AtomicBool::new(false), battery: Mutex::new((0, None)), view_cache: Mutex::new((0, String::new())), compare_days: Mutex::new(BTreeMap::new()), compare_cache: Mutex::new((0, Default::default())), want_check: AtomicBool::new(false), want_load: AtomicBool::new(false) }
     }
 
     /// The main database, used only to write a learning note now and then (never trades).
@@ -274,14 +278,11 @@ impl Memory {
     /// Run the weekly check now, on the lane trades of the replayed days.
     pub fn validate_now(&self, syms: &[String], _years: u32, now: i64) -> Verdict {
         let Some(store) = &self.store else { return Verdict::shadow("The memory file could not be opened.") };
-        // how common each kind of day is among all stored days, to undo replay's preference for weak and rare ones
-        let natural = syms.first().map(|s| {
-            let have: HashSet<i32> = store.bar_days(s).into_iter().collect();
-            validate::natural_shares(replay::candidates(&store.get_daily(s), &have).into_iter().map(|c| c.1))
-        });
+        // undo replay's preference for weak and rare kinds of day
+        let natural = self.natural_shares(syms);
         let key = format!("gateSince:{}:{}", validate::GATE_VERSION, super::store::REPLAY_MODEL);
         let since = store.meta_get(&key).and_then(|x| x.parse().ok());
-        let (v, since) = validate::run(&store.trades("replay"), &store.trades("live"), &natural.unwrap_or_default(), since, now);
+        let (v, since) = validate::run(&store.trades("replay"), &store.trades("live"), &natural, since, now);
         if let Some(d) = since {
             store.meta_set(&key, &d.to_string());
         }
@@ -292,7 +293,57 @@ impl Memory {
 
     // ------------------------------------------------------------------ the history job
 
+    /// Random entries and buy and hold on the days that were traded live and on the replayed days, remade once a minute.
+    pub fn compare(&self, s: &Settings, now: i64) -> super::control::Compare {
+        {
+            let c = self.compare_cache.lock().unwrap();
+            if c.0 != 0 && now - c.0 < 60_000 {
+                return c.1.clone();
+            }
+        }
+        let Some(store) = &self.store else { return Default::default() };
+        let syms: Vec<String> = s.focus.symbols.iter().map(|x| x.to_ascii_uppercase()).collect();
+        let daily: Vec<Vec<Bar>> = syms.iter().map(|x| store.get_daily(x)).collect();
+        let mut days = self.compare_days.lock().unwrap();
+        let mut rows = |list: &[(i32, f64)]| -> Vec<(i32, f64, f64, f64)> {
+            let mut out = vec![];
+            for (day, weight) in list {
+                for (i, sym) in syms.iter().enumerate() {
+                    let key = (sym.clone(), *day);
+                    if !days.contains_key(&key) {
+                        // a day whose bars are not stored yet is tried again next time
+                        let n = daily[i].partition_point(|b| (features::bar_date(b)) < calendar::civil_from_days(*day as i64));
+                        let Some(r) = store.get_bars(sym, *day).and_then(|b| super::control::day_result(&b, &daily[i][..n], *day, sym, s)) else { continue };
+                        days.insert(key.clone(), r);
+                    }
+                    let (control, hold) = days[&key];
+                    out.push((*day, control, hold, *weight));
+                }
+            }
+            out
+        };
+        let live: BTreeMap<i32, f64> = store.trades("live").iter().map(|t| (t.day, 1.0)).collect();
+        // replayed days are weighed back to how common their kind is, like the replayed lanes
+        let rd = store.replay_days();
+        let rs = replay::regime_stats(&rd);
+        let natural = self.natural_shares(&syms);
+        // the newest 500 only, so the first summary after a start stays quick
+        let replayed: Vec<(i32, f64)> = rd.iter().skip(rd.len().saturating_sub(500)).map(|d| (d.0, replay_weight(&natural, &rs, rd.len(), &d.1))).collect();
+        let c = super::control::Compare { live: super::control::side(rows(&live.into_iter().collect::<Vec<_>>()).into_iter()), replay: super::control::side(rows(&replayed).into_iter()) };
+        *self.compare_cache.lock().unwrap() = (now, c.clone());
+        c
+    }
+
+    /// How common each kind of day is among all stored days.
+    fn natural_shares(&self, syms: &[String]) -> BTreeMap<String, f64> {
+        let (Some(store), Some(sym)) = (&self.store, syms.first()) else { return Default::default() };
+        let have: HashSet<i32> = store.bar_days(sym).into_iter().collect();
+        validate::natural_shares(replay::candidates(&store.get_daily(sym), &have).into_iter().map(|c| c.1))
+    }
+
     pub fn reset_cache(&self) {
+        self.compare_days.lock().unwrap().clear();
+        self.compare_cache.lock().unwrap().0 = 0;
         self.view_cache.lock().unwrap().0 = 0;
     }
 
@@ -519,17 +570,10 @@ impl Memory {
             let rs = replay::regime_stats(&rd);
             let regimes: Vec<serde_json::Value> = rs.iter().map(|(k, st): (&String, &RegimeStat)| serde_json::json!({"regime": k, "days": st.days, "trades": st.trades, "winRate": if st.trades > 0 { st.wins as f64 / st.trades as f64 } else { 0.0 }})).collect();
             // replay picks weak and rare kinds of day more often: weigh each trade back to how common its kind of day is
-            let natural = syms.first().map(|sym| {
-                let have: HashSet<i32> = store.bar_days(sym).into_iter().collect();
-                validate::natural_shares(replay::candidates(&store.get_daily(sym), &have).into_iter().map(|c| c.1))
-            }).unwrap_or_default();
-            let weight = |kind: &str| match (natural.get(kind), rs.get(kind)) {
-                (Some(n), Some(st)) if st.days > 0 => n * rd.len() as f64 / st.days as f64,
-                _ => 1.0,
-            };
+            let natural = self.natural_shares(&syms);
             let trades = store.trades("replay");
             let lanes: Vec<serde_json::Value> = store.lane_stats("replay").into_iter().map(|(l, n, w, p)| {
-                let score = super::score::score(trades.iter().filter(|t| t.lane == l).map(|t| (t.ret, t.slip_bps, weight(&t.regime))));
+                let score = super::score::score(trades.iter().filter(|t| t.lane == l).map(|t| (t.ret, t.slip_bps, replay_weight(&natural, &rs, rd.len(), &t.regime))));
                 serde_json::json!({"lane": l, "trades": n, "winRate": if n > 0 { w as f64 / n as f64 } else { 0.0 }, "pnl": p, "netBps": score.net_bps, "atSlip": score.at_slip})
             }).collect();
             let (tn, tw, tp) = rd.iter().fold((0u32, 0u32, 0.0f64), |a, d| (a.0 + d.2, a.1 + d.3, a.2 + d.4));
@@ -548,12 +592,19 @@ impl Memory {
     }
 }
 
+/// A replayed day's weight: its kind's share of all stored days over its share of the replayed days.
+fn replay_weight(natural: &BTreeMap<String, f64>, rs: &BTreeMap<String, RegimeStat>, replayed: usize, kind: &str) -> f64 {
+    match (natural.get(kind), rs.get(kind)) {
+        (Some(n), Some(st)) if st.days > 0 => n * replayed as f64 / st.days as f64,
+        _ => 1.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stocks::calendar::utc_ms_for;
     use crate::stocks::db_free::fake_session;
-    use crate::stocks::indicators::Bar;
 
     fn env(now_closed: bool) -> Env {
         let mut s = Settings::default();
@@ -611,6 +662,12 @@ mod tests {
         let st = m.store().unwrap();
         assert_eq!(st.replay_days().len(), 1);
         assert!(st.trade_count("replay") > 0 && st.trade_count("live") == 0);
+        // the yardsticks cover the replayed day, apart from the live side, and add no trade anywhere
+        let before = st.trade_count("replay");
+        let c = m.compare(&e.settings, night());
+        assert_eq!((c.replay.days, c.live.days), (1, 0));
+        assert!(c.replay.control_bps.is_some() && c.replay.hold_bps.unwrap() > 0.0, "{c:?}");
+        assert_eq!(st.trade_count("replay"), before);
         // the speed setting changes the wait, capped at 600 times
         let mut e2 = env(true);
         e2.settings.time_travel.speed = 6000.0;

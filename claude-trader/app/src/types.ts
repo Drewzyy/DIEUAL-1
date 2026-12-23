@@ -1222,6 +1222,8 @@ export interface TwinTable {
 
 /** Mirrors engine/src/stocks/view.rs: the stock venue (paper only). */
 export interface StockLane { id: string; name: string; evidence: string; enabled: boolean; swing: boolean; trades: number; wins: number; open: number; pnl: number; pnlToday: number; avgRet: number | null; ciLow: number | null; ciHigh: number | null; verdict: string; /** Whether the lane runs in extended hours. */ extNote?: string; /** Live paper result per trade. */ score?: StockScore }
+/** Yardsticks on the same days: random entries, and buy at 9:30 and sell before the close. Basis points after costs. */
+export interface StockCompareSide { days: number; controlBps: number | null; holdBps: number | null }
 export interface StockScore { trades: number; netBps: number | null; /** Net result at 0.5, 2 and 4 basis points of slippage per side. */ atSlip: number[] | null; slipTrades: number }
 export interface StockPosition { id: number; lane: string; symbol: string; shares: number; entryPx: number; lastPx: number; stop: number; target: number | null; pnl: number; entryMs: number; swing: boolean; /** Last one minute bars: [start ms, open, high, low, close]. */ bars?: number[][] }
 export interface StockWatch { symbol: string; price: number; spreadBps: number; rvol: number | null; gapPct: number | null; vwap: number | null; vwapDistPct: number | null; rsi2: number | null; ema9: number | null; ema20: number | null; atrPct: number | null; or5High: number | null; or5Low: number | null; dayHigh: number | null; inPlay: boolean; stale: boolean; gapper: boolean }
@@ -1236,6 +1238,7 @@ export interface StocksView {
   lanes: StockLane[]; positions: StockPosition[]; watch: StockWatch[]; news: StockNews[]; twins: StockTwin[]; recent: StockClosed[];
   /** Short summary of the pattern memory and Time Travel for the agent graph. */
   mem?: { patternLine: string; voteActive: boolean; memoryReady: boolean; ttLine: string; ttRunning: boolean };
+  compare?: { live: StockCompareSide; replay: StockCompareSide };
 }
 export interface StockKeys { alpacaSaved: boolean; alpacaHint: string; finnhubSaved: boolean; finnhubHint: string; secEmail: string }
 export interface StockConnTest { ok: boolean; message: string; equity: number; buyingPower: number; marketOpen: boolean }
