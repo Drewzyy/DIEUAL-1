@@ -506,7 +506,13 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             }
             "feed-mode" => feed_mode_json(&tr.feed, now_ms()),
             // Settings > Connections: "Helius use today" (an estimate counted on this computer) and the daily budget the engine keeps to
-            "helius-usage" => helius_usage_json(&tr.feed, now_ms()),
+            "helius-usage" => {
+                let mut v: serde_json::Value = serde_json::from_str(&helius_usage_json(&tr.feed, now_ms())).unwrap_or_default();
+                let (reads, missed) = tr.quiet_read_counts();
+                v["quietReads"] = reads.into();
+                v["missedReads"] = missed.into();
+                v.to_string()
+            }
             c if c.starts_with("helius-budget:") => match c["helius-budget:".len()..].trim().parse::<f64>() {
                 Ok(v) if (1_000.0..=10_000_000.0).contains(&v) => {
                     db2.kv_set(crate::credits::BUDGET_KEY, &format!("{v:.0}"));
@@ -910,7 +916,12 @@ pub fn helius_usage_json(feed: &crate::rpc::TradeFeed, now: i64) -> String {
     let m = &feed.stats.meter;
     let t = m.today(now);
     let level = m.refresh(now);
+    let (slot, other, coins) = feed.stats.bytes_today(now, 5);
+    let mb = |b: u64| (b as f64 / 1e4).round() / 100.0;
     serde_json::json!({
+        "slotMb": mb(slot),
+        "otherMb": mb(other),
+        "coins": coins.iter().map(|(m, b)| serde_json::json!({"mint": m, "mb": mb(*b), "credits": (*b as f64 / 1e6 * crate::credits::CREDITS_PER_MB).round()})).collect::<Vec<_>>(),
         "estimate": true,
         "totalCredits": t.total.round(),
         "rpcCredits": t.rpc_credits.round(),

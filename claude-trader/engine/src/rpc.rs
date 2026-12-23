@@ -414,35 +414,83 @@ pub fn trades_from_transaction(r: &Value, fallback_ms: i64) -> Result<Vec<Trade>
     Ok(crate::pump::trades_from_log_lines(logs.iter(), slot, sig, ms))
 }
 
-/// Liveness of the node connection from `slotSubscribe` (about 2.5 slot updates a second). A half-open socket never fires
-/// `close`, and silence on a quiet coin looks the same as a dead socket, so trade silence is a slow signal. A stalled slot
-/// clock is not: no slot update for `STALL_MS` means the socket is dead and is reopened.
+/// Liveness of the node connection. Any notification proves the node is still pushing. `slotSubscribe` (about 2.5 updates a
+/// second, metered stream data) is only needed while nothing else arrives: it is asked for on connect and after
+/// `SLOT_ASK_AFTER_MS` of quiet, and dropped again after `SLOT_DROP_AFTER_MS` of steady trade data. A half-open socket never fires
+/// `close`; no notification of any kind for `SLOT_STALL_MS` means the socket is dead and is reopened, as before.
 #[derive(Debug, Clone, Default)]
 pub struct SlotWatch {
     start_ms: i64,
+    /// Last notification of any kind.
     last_ms: Option<i64>,
+    /// Last trade-log notification, and since when they have kept coming without a gap.
+    real_ms: i64,
+    flowing_since_ms: i64,
+    /// We have asked for slot updates and not dropped them since.
+    asked: bool,
+    sub_id: Option<u64>,
     disabled: bool,
     pub slots_seen: u64,
 }
 
 pub const SLOT_SUB_ID: u64 = 1;
-/// No slot update for this long on a connection that has been delivering them = stalled.
+/// No notification for this long on a connection that has been delivering them = stalled.
 pub const SLOT_STALL_MS: i64 = 6_000;
-/// A connection that never delivers a first slot update within this time is judged stalled too (unless the node refused the
-/// subscription, which switches the watchdog off).
+/// A connection that never delivers a first notification within this time is judged stalled too (unless the node refused the
+/// slot subscription, which switches the watchdog off).
 pub const SLOT_FIRST_WAIT_MS: i64 = 15_000;
+/// Quiet for this long: ask for slot updates again (well inside `SLOT_STALL_MS`).
+pub const SLOT_ASK_AFTER_MS: i64 = 2_500;
+/// Trade data for this long without a quiet spell: the slot updates are not needed.
+pub const SLOT_DROP_AFTER_MS: i64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotAction {
+    Subscribe,
+    Unsubscribe(u64),
+}
 
 impl SlotWatch {
+    /// A new connection. The caller sends the first `slotSubscribe` itself.
     pub fn started(now_ms: i64) -> SlotWatch {
-        SlotWatch { start_ms: now_ms, ..Default::default() }
+        SlotWatch { start_ms: now_ms, real_ms: now_ms, flowing_since_ms: now_ms, asked: true, ..Default::default() }
     }
     pub fn on_slot(&mut self, now_ms: i64) {
         self.last_ms = Some(now_ms);
         self.slots_seen += 1;
     }
+    /// A trade-log notification arrived.
+    pub fn on_data(&mut self, now_ms: i64) {
+        if now_ms - self.real_ms >= SLOT_ASK_AFTER_MS {
+            self.flowing_since_ms = now_ms;
+        }
+        self.real_ms = now_ms;
+        self.last_ms = Some(now_ms);
+    }
+    /// The node answered `slotSubscribe` with this id.
+    pub fn on_subscribed(&mut self, id: u64) {
+        self.sub_id = Some(id);
+    }
     /// The node refused `slotSubscribe`: no watchdog (the ping and the trade-silence health stay).
     pub fn disable(&mut self) {
         self.disabled = true;
+    }
+    /// Whether to start or stop the slot updates now. The caller sends the message.
+    pub fn action(&mut self, now_ms: i64) -> Option<SlotAction> {
+        if self.disabled {
+            return None;
+        }
+        let quiet = now_ms - self.real_ms >= SLOT_ASK_AFTER_MS;
+        if quiet && !self.asked {
+            self.asked = true;
+            return Some(SlotAction::Subscribe);
+        }
+        if !quiet && self.asked && now_ms - self.flowing_since_ms >= SLOT_DROP_AFTER_MS {
+            let id = self.sub_id.take()?;
+            self.asked = false;
+            return Some(SlotAction::Unsubscribe(id));
+        }
+        None
     }
     /// Some(reason) when the connection should be dropped and reopened.
     pub fn check(&self, now_ms: i64) -> Option<String> {
@@ -450,8 +498,8 @@ impl SlotWatch {
             return None;
         }
         match self.last_ms {
-            Some(t) if now_ms - t > SLOT_STALL_MS => Some(format!("no slot update for {} s (socket stalled)", (now_ms - t) / 1000)),
-            None if now_ms - self.start_ms > SLOT_FIRST_WAIT_MS => Some(format!("no slot update {} s after connecting (socket stalled)", (now_ms - self.start_ms) / 1000)),
+            Some(t) if now_ms - t > SLOT_STALL_MS => Some(format!("no update from the node for {} s (socket stalled)", (now_ms - t) / 1000)),
+            None if now_ms - self.start_ms > SLOT_FIRST_WAIT_MS => Some(format!("no update from the node {} s after connecting (socket stalled)", (now_ms - self.start_ms) / 1000)),
             _ => None,
         }
     }
@@ -753,6 +801,10 @@ impl TradeStore {
     }
 }
 
+pub const SLOT_BYTES: &str = "slot clock";
+pub const OTHER_BYTES: &str = "other";
+const MAX_BYTE_OWNERS: usize = 400;
+
 /// What the feed knows about the coins it has a confirmed per-coin subscription for. The exit loop reads this to decide whether
 /// silence can be trusted (it can only when the subscription is confirmed) and to read at once when a notification about a held
 /// curve carried no trade we could decode.
@@ -785,6 +837,8 @@ pub struct FeedStats {
     /// Program-wide subscription confirmed on the current connection.
     pub program_sub: std::sync::atomic::AtomicBool,
     held: Mutex<HeldSubs>,
+    /// Stream bytes today by coin (mint), slot clock and everything else: (local day, bytes by owner).
+    bytes_by: Mutex<(i64, HashMap<String, u64>)>,
     /// When the last notification (a log or a slot update) arrived.
     pub last_data_ms: std::sync::atomic::AtomicI64,
     recent: Mutex<std::collections::VecDeque<i64>>,
@@ -826,6 +880,39 @@ impl FeedStats {
     /// The coin a subscription id belongs to.
     fn mint_of_sub(&self, sub: u64) -> Option<String> {
         self.held.lock().unwrap().by_sub.get(&sub).cloned()
+    }
+    /// Count the bytes of one stream message against what it was for (a mint, `SLOT_BYTES` or `OTHER_BYTES`).
+    fn add_bytes(&self, owner: &str, n: usize, now: i64) {
+        let day = crate::timefmt::local_day_start(now);
+        let mut g = self.bytes_by.lock().unwrap();
+        if g.0 != day {
+            *g = (day, HashMap::new());
+        }
+        if let Some(v) = g.1.get_mut(owner) {
+            *v += n as u64;
+            return;
+        }
+        if g.1.len() >= MAX_BYTE_OWNERS {
+            // keep the big ones: the smaller half is folded into "other"
+            let mut all: Vec<(String, u64)> = g.1.drain().collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1));
+            let folded: u64 = all.split_off(MAX_BYTE_OWNERS / 2).iter().map(|x| x.1).sum();
+            g.1.extend(all);
+            *g.1.entry(OTHER_BYTES.to_string()).or_default() += folded;
+        }
+        *g.1.entry(owner.to_string()).or_default() += n as u64;
+    }
+    /// Today's stream bytes: (slot clock, everything not tied to a coin, the `top` biggest coins). Counted since the app started.
+    pub fn bytes_today(&self, now: i64, top: usize) -> (u64, u64, Vec<(String, u64)>) {
+        let g = self.bytes_by.lock().unwrap();
+        if g.0 != crate::timefmt::local_day_start(now) {
+            return (0, 0, vec![]);
+        }
+        let get = |k: &str| g.1.get(k).copied().unwrap_or(0);
+        let mut coins: Vec<(String, u64)> = g.1.iter().filter(|(k, _)| *k != SLOT_BYTES && *k != OTHER_BYTES).map(|(k, v)| (k.clone(), *v)).collect();
+        coins.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        coins.truncate(top);
+        (get(SLOT_BYTES), get(OTHER_BYTES), coins)
     }
     /// Something happened on this coin's curve that we could not read as a trade: the price may have changed unseen.
     pub fn mark_dirty(&self, mint: &str, now: i64) {
@@ -1007,16 +1094,22 @@ pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &
         stats.notifications.fetch_add(1, Relaxed);
         stats.skipped_cheap.fetch_add(1, Relaxed);
         stats.last_data_ms.store(now, Relaxed);
+        sess.slots.on_data(now);
+        let owner = sub_id_of(text).and_then(|s| stats.mint_of_sub(s));
+        stats.add_bytes(owner.as_deref().unwrap_or(OTHER_BYTES), text.len(), now);
         // a held curve was touched and no trade line arrived (a truncated or dropped log looks like this): read the price now.
         // A failed transaction changes nothing on chain, so it is not a reason to read.
         if !text.contains("\"err\":{") && !text.contains("\"err\":\"") {
-            if let Some(mint) = sub_id_of(text).and_then(|s| stats.mint_of_sub(s)) {
+            if let Some(mint) = owner {
                 stats.mark_dirty(&mint, now);
             }
         }
         return;
     }
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+    if v["method"] != "logsNotification" {
+        stats.add_bytes(if v["method"] == "slotNotification" { SLOT_BYTES } else { OTHER_BYTES }, text.len(), now);
+    }
     if v["id"].as_u64() == Some(PROGRAM_SUB_ID) {
         if v["result"].is_u64() {
             stats.program_sub.store(true, Relaxed);
@@ -1039,14 +1132,21 @@ pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &
         if v["error"].is_object() {
             sess.slots.disable();
             log(format!("trade feed: the node refused slotSubscribe ({}), liveness watchdog off", mask(&v["error"]["message"].to_string())));
+        } else if let Some(id) = v["result"].as_u64() {
+            sess.slots.on_subscribed(id);
         }
         return;
     }
     if v["method"] == "logsNotification" {
         stats.notifications.fetch_add(1, Relaxed);
         stats.last_data_ms.store(now, Relaxed);
+        sess.slots.on_data(now);
         let trades = trades_from_logs_notification(&v, now);
-        if let Some(mint) = v["params"]["subscription"].as_u64().and_then(|s| stats.mint_of_sub(s)) {
+        let held = v["params"]["subscription"].as_u64().and_then(|s| stats.mint_of_sub(s));
+        // on the program-wide feed the coin is only known from the trade itself
+        let owner = held.as_deref().or_else(|| trades.first().map(|t| t.mint.as_str()));
+        stats.add_bytes(owner.unwrap_or(OTHER_BYTES), text.len(), now);
+        if let Some(mint) = held {
             let result = &v["params"]["result"]["value"];
             let truncated = result["logs"].as_array().is_some_and(|a| a.iter().any(|l| l.as_str().is_some_and(|l| l.contains("Log truncated"))));
             if result["err"].is_null() && (truncated || !trades.iter().any(|t| t.mint == mint)) {
@@ -1191,6 +1291,17 @@ async fn feed_task(
                 }
                 _ = dog.tick() => {
                     if let Some(why) = sess.slots.check(now_ms()) { break why; }
+                    let msg = match sess.slots.action(now_ms()) {
+                        Some(SlotAction::Subscribe) => Some(json!({"jsonrpc":"2.0","id":SLOT_SUB_ID,"method":"slotSubscribe"})),
+                        Some(SlotAction::Unsubscribe(id)) => {
+                            sess.next_id += 1;
+                            Some(json!({"jsonrpc":"2.0","id":sess.next_id,"method":"slotUnsubscribe","params":[id]}))
+                        }
+                        None => None,
+                    };
+                    if let Some(m) = msg {
+                        if ws.send(Message::Text(m.to_string())).await.is_err() { break "send failed".into(); }
+                    }
                 }
                 _ = ping.tick() => {
                     if ws.send(Message::Ping(vec![])).await.is_err() { break "ping failed".into(); }
@@ -1706,7 +1817,7 @@ mod tests {
         w.on_slot(20_400);
         assert_eq!(w.check(20_400 + SLOT_STALL_MS), None, "exactly at the limit is still fine");
         let why = w.check(20_400 + SLOT_STALL_MS + 1).unwrap();
-        assert!(why.contains("no slot update for 6 s"), "{why}");
+        assert!(why.contains("no update from the node for 6 s"), "{why}");
         w.on_slot(30_000);
         assert_eq!(w.check(30_100), None, "a new update clears it");
         assert_eq!(w.slots_seen, 3);
@@ -1731,6 +1842,57 @@ mod tests {
         on_ws_text(r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}"#, 5_000, &want, &store, &stats, &mut sess2, &|_| {});
         assert_eq!(sess2.slots.check(1_000_000), None, "refused: watchdog off");
         assert_eq!(stats.sub_errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn slot_updates_are_only_kept_while_nothing_else_arrives_and_a_dead_socket_is_still_caught_in_six_seconds() {
+        let mut w = SlotWatch::started(0);
+        w.on_subscribed(9);
+        let mut t = 0;
+        // trades keep coming: after 30 s the slot updates are dropped
+        while t < SLOT_DROP_AFTER_MS {
+            assert_eq!(w.action(t), None);
+            t += 500;
+            w.on_data(t);
+        }
+        assert_eq!(w.action(t), Some(SlotAction::Unsubscribe(9)));
+        assert_eq!(w.action(t + 100), None);
+        // the data stops: slot updates are asked for again well before the stall limit
+        assert_eq!(w.action(t + SLOT_ASK_AFTER_MS), Some(SlotAction::Subscribe));
+        assert_eq!(w.action(t + SLOT_ASK_AFTER_MS + 100), None, "asked once");
+        assert!(SLOT_ASK_AFTER_MS + 2_000 < SLOT_STALL_MS, "one watchdog tick and a round trip still fit");
+        assert_eq!(w.check(t + SLOT_STALL_MS), None);
+        assert!(w.check(t + SLOT_STALL_MS + 1).is_some(), "a socket that delivers nothing is reopened after six seconds, as before");
+        // a slot update is not trade data: it keeps the socket alive but does not drop the slot updates
+        let mut q = SlotWatch::started(0);
+        q.on_subscribed(1);
+        for s in 0..200 {
+            q.on_slot(s * 400);
+            assert_eq!(q.action(s * 400), None);
+        }
+    }
+
+    #[test]
+    fn stream_bytes_are_counted_per_coin_and_the_slot_clock_apart() {
+        let store = TradeStore::default();
+        let stats = FeedStats::default();
+        let mut sess = FeedSession { next_id: 100, ..Default::default() };
+        let want = HashMap::new();
+        stats.sub_confirmed("M", 42, 1);
+        let held = r#"{"jsonrpc":"2.0","method":"logsNotification","params":{"result":{"value":{"err":null,"logs":["x"]}},"subscription":42}}"#;
+        let stray = r#"{"jsonrpc":"2.0","method":"logsNotification","params":{"result":{"value":{"err":null,"logs":["x"]}},"subscription":43}}"#;
+        let slot = r#"{"jsonrpc":"2.0","method":"slotNotification","params":{"result":{"slot":1},"subscription":1}}"#;
+        let now = 1_800_000_000_000;
+        for m in [held, held, stray, slot] {
+            on_ws_text(m, now, &want, &store, &stats, &mut sess, &|_| {});
+        }
+        assert_eq!(stats.bytes_today(now, 5), (slot.len() as u64, stray.len() as u64, vec![("M".to_string(), 2 * held.len() as u64)]));
+        assert_eq!(stats.bytes_today(now + 2 * 86_400_000, 5), (0, 0, vec![]), "a new day starts from nothing");
+        for i in 0..1_000 {
+            stats.add_bytes(&format!("c{i}"), 1, now);
+        }
+        assert!(stats.bytes_by.lock().unwrap().1.len() <= MAX_BYTE_OWNERS + 1);
+        assert_eq!(stats.bytes_today(now, 1).2[0].0, "M", "the big ones are kept");
     }
 
     #[test]

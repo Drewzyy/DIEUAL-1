@@ -1206,6 +1206,11 @@ export interface HeliusUsage {
   estimate: boolean; totalCredits: number; rpcCredits: number; rpcCalls: number; streamMb: number; streamCredits: number; connections: number;
   budget: number; level: number; levelText: string; freePerDay: number;
   top: { method: string; calls: number; credits: number }[];
+  /** Live data today since the app started: the busiest coins, the liveness clock and the rest. */
+  coins?: { mint: string; mb: number; credits: number }[];
+  slotMb?: number; otherMb?: number;
+  /** Reads of quiet held coins that were checked, and how many found a change the live feed had missed. */
+  quietReads?: number; missedReads?: number;
 }
 
 /** Strategy Lab, "Same trade, different exits" (paper only). Mirrors engine/src/twins.rs. */
