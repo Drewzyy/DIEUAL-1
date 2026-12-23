@@ -60,6 +60,119 @@ pub fn block_bootstrap_mean_ci(xs: &[f64], block: usize, resamples: u32, seed: u
     Some((mean(xs), at(0.025), at(0.975)))
 }
 
+/// Fewest separate clusters (coins) a range or a test needs before it says anything.
+pub const MIN_CLUSTERS: usize = 10;
+
+/// Values grouped by their key (the coin): trades on one coin move together, so they count as one piece of evidence.
+fn by_cluster<'a>(xs: &[(&'a str, f64)]) -> Vec<(f64, u32)> {
+    let mut g: std::collections::BTreeMap<&str, (f64, u32)> = Default::default();
+    for (k, v) in xs {
+        let e = g.entry(k).or_default();
+        e.0 += v;
+        e.1 += 1;
+    }
+    g.into_values().collect()
+}
+
+/// 95% bootstrap range of the mean that draws whole clusters, not single values. Returns (mean, low, high).
+pub fn cluster_bootstrap_mean_ci(xs: &[(&str, f64)], resamples: u32, seed: u64) -> Option<(f64, f64, f64)> {
+    let cl = by_cluster(xs);
+    let g = cl.len();
+    if g < 2 || resamples < 100 {
+        return None;
+    }
+    let mut rng = Rng::new(seed);
+    let mut means: Vec<f64> = (0..resamples)
+        .map(|_| {
+            let (mut s, mut n) = (0.0, 0u32);
+            for _ in 0..g {
+                let c = cl[(rng.f64() * g as f64) as usize % g];
+                s += c.0;
+                n += c.1;
+            }
+            s / n.max(1) as f64
+        })
+        .collect();
+    means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = |q: f64| means[(((means.len() - 1) as f64) * q).round() as usize];
+    Some((cl.iter().map(|c| c.0).sum::<f64>() / xs.len() as f64, at(0.025), at(0.975)))
+}
+
+/// One sided p value for "the mean is above 0", a t test with cluster robust errors (clusters are coins, degrees of freedom
+/// clusters - 1). None with fewer than `MIN_CLUSTERS` clusters or when the values do not vary at all (no claim either way).
+/// Used where many things are compared at once: a bootstrap cannot resolve the very small p values that needs.
+pub fn cluster_t_p(xs: &[(&str, f64)]) -> Option<f64> {
+    let cl = by_cluster(xs);
+    let g = cl.len();
+    if g < MIN_CLUSTERS {
+        return None;
+    }
+    let n = xs.len() as f64;
+    let m = cl.iter().map(|c| c.0).sum::<f64>() / n;
+    let ss: f64 = cl.iter().map(|c| (c.0 - c.1 as f64 * m).powi(2)).sum();
+    let se = (g as f64 / (g - 1) as f64 * ss).sqrt() / n;
+    if !(se > 1e-12) {
+        return None;
+    }
+    let (t, df) = (m / se, (g - 1) as f64);
+    let tail = 0.5 * inc_beta(df / 2.0, 0.5, df / (df + t * t));
+    Some(if t > 0.0 { tail } else { 1.0 - tail })
+}
+
+/// The same test for separate trades (each its own cluster).
+pub fn t_p(xs: &[f64]) -> Option<f64> {
+    let keys: Vec<String> = (0..xs.len()).map(|i| i.to_string()).collect();
+    let v: Vec<(&str, f64)> = keys.iter().zip(xs).map(|(k, x)| (k.as_str(), *x)).collect();
+    cluster_t_p(&v)
+}
+
+/// Benjamini-Hochberg: which of these p values stand out when all of them were looked at, keeping the expected share of false
+/// finds at `q`.
+pub fn benjamini_hochberg(ps: &[f64], q: f64) -> Vec<bool> {
+    let mut sorted: Vec<f64> = ps.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let m = sorted.len() as f64;
+    let cut = sorted.iter().enumerate().rev().find(|(i, p)| **p <= q * (*i as f64 + 1.0) / m).map(|(_, p)| *p);
+    ps.iter().map(|p| cut.is_some_and(|c| *p <= c)).collect()
+}
+
+fn ln_gamma(x: f64) -> f64 {
+    const C: [f64; 6] = [76.18009172947146, -86.50532032941677, 24.01409824083091, -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5];
+    let t = x + 5.5;
+    let t = t - (x + 0.5) * t.ln();
+    let ser = C.iter().enumerate().fold(1.000000000190015, |s, (i, c)| s + c / (x + 1.0 + i as f64));
+    -t + (2.5066282746310005 * ser / x).ln()
+}
+
+/// Regularized incomplete beta function (continued fraction).
+fn inc_beta(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    if x > (a + 1.0) / (a + b + 2.0) {
+        return 1.0 - inc_beta(b, a, 1.0 - x);
+    }
+    let front = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp() / a;
+    let tiny = |v: f64| if v.abs() < 1e-30 { 1e-30 } else { v };
+    let (mut c, mut d) = (1.0, 1.0 / tiny(1.0 - (a + b) * x / (a + 1.0)));
+    let mut h = d;
+    for i in 1..200 {
+        let m = i as f64;
+        for num in [m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m)), -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))] {
+            d = 1.0 / tiny(1.0 + num * d);
+            c = tiny(1.0 + num / c);
+            h *= d * c;
+        }
+        if (d * c - 1.0).abs() < 1e-12 {
+            break;
+        }
+    }
+    front * h
+}
+
 /// Is this list of per-trade returns good enough to promote: at least `min_n` trades, mean above 0, lower 95% bound above 0.
 /// Returns the verdict and a plain sentence with the numbers (returns are fractions: 0.02 = +2%).
 pub fn holdout_verdict(returns: &[f64], min_n: u32, resamples: u32) -> (bool, String) {
@@ -119,6 +232,40 @@ mod tests {
         assert!(!ok && why.contains("mean is not above 0"), "{why}");
         let (ok, why) = holdout_verdict(&good[..10], 20, 4000);
         assert!(!ok && why.contains("Not enough holdout trades"), "{why}");
+    }
+
+    #[test]
+    fn t_p_values_match_the_tables_and_clusters_count_once() {
+        // Student t: P(T > 2.228) with 10 degrees of freedom is 0.025
+        assert!((0.5 * inc_beta(5.0, 0.5, 10.0 / (10.0 + 2.228f64 * 2.228)) - 0.025).abs() < 2e-4);
+        let xs: Vec<f64> = (0..30).map(|i| 0.02 + (i % 3) as f64 * 0.01).collect();
+        assert!(t_p(&xs).unwrap() < 1e-6);
+        assert!(t_p(&xs.iter().map(|x| -x).collect::<Vec<_>>()).unwrap() > 0.999);
+        assert_eq!(t_p(&[0.01; 30]), None, "no variation, no claim");
+        assert_eq!(t_p(&xs[..5]), None, "too few");
+        // the same 30 values on only three coins is three pieces of evidence, not thirty
+        let few: Vec<(&str, f64)> = xs.iter().enumerate().map(|(i, x)| (["a", "b", "c"][i % 3], *x)).collect();
+        assert_eq!(cluster_t_p(&few), None);
+        let ten: Vec<String> = (0..10).map(|i| format!("m{i}")).collect();
+        let noisy: Vec<(&str, f64)> = (0..100).map(|i| (ten[i % 10].as_str(), if i % 10 < 6 { 0.05 } else { -0.05 })).collect();
+        let single: Vec<f64> = noisy.iter().map(|x| x.1).collect();
+        assert!(cluster_t_p(&noisy).unwrap() > 5.0 * t_p(&single).unwrap(), "clustered trades are weaker evidence");
+        let a = cluster_bootstrap_mean_ci(&noisy, 2000, 1).unwrap();
+        let b = bootstrap_mean_ci(&single, 2000, 1).unwrap();
+        assert!(a.2 - a.1 > 1.5 * (b.2 - b.1), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn benjamini_hochberg_needs_more_when_more_is_tried() {
+        assert_eq!(benjamini_hochberg(&[0.02], 0.05), vec![true]);
+        let mut many = vec![0.5; 40];
+        many[0] = 0.02;
+        assert!(!benjamini_hochberg(&many, 0.05)[0], "one lucky looking result among forty");
+        many[0] = 0.0005;
+        assert_eq!(benjamini_hochberg(&many, 0.05).iter().filter(|x| **x).count(), 1);
+        // the classic step up: all three pass although the smallest alone is above 0.05/3
+        assert_eq!(benjamini_hochberg(&[0.02, 0.03, 0.04], 0.05), vec![true; 3]);
+        assert!(benjamini_hochberg(&[], 0.05).is_empty());
     }
 
     #[test]

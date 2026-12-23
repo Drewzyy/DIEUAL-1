@@ -1226,6 +1226,9 @@ export interface TwinLine {
   ciLowPct: number | null;
   ciHighPct: number | null;
   cutShort: number;
+  /** This exit minus the lane's own exit on the same trades, percent of trade size: all, only finished, only cut short. */
+  pairs?: number; diffPct?: number | null; diffLowPct?: number | null; diffHighPct?: number | null;
+  fullPairs?: number; fullDiffPct?: number | null; cutPairs?: number; cutDiffPct?: number | null;
   best: boolean;
   clearlyBetter: boolean;
 }

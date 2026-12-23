@@ -329,8 +329,20 @@ pub struct TwinLine {
     pub cut_short: u32,
     /// The best exit of its lane (highest mean return, at least `MIN_TRADES` trades).
     pub best: bool,
-    /// Best and the low end of its range is above the lane's own exit's mean return.
+    /// Compared trade by trade with the lane's own exit, it is ahead by more than luck explains, after counting how many
+    /// exits were compared.
     pub clearly_better: bool,
+    /// Trades where this exit and the lane's own exit were both followed.
+    pub pairs: u32,
+    /// Mean of (this exit minus the own exit) per trade, percent of the trade size, with its 95% range (coins drawn whole).
+    pub diff_pct: Option<f64>,
+    pub diff_low_pct: Option<f64>,
+    pub diff_high_pct: Option<f64>,
+    /// The same difference only over trades where this exit finished on its own, and only over those cut short.
+    pub full_pairs: u32,
+    pub full_diff_pct: Option<f64>,
+    pub cut_pairs: u32,
+    pub cut_diff_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -341,13 +353,66 @@ pub struct TwinTable {
     pub note: String,
 }
 
-pub const NOTE: &str = "Same trade, different exits. Every trade a paper lane opened was also followed with the other exits below, on the same coin and entry price, using the same fees. These are what-if numbers: nothing was bought or sold for them and they never touch your balance. Exits that were still open when the real trade ended were sold at that moment (shown as cut short).";
+pub const NOTE: &str = "Same trade, different exits. Every trade a paper lane opened was also followed with the other exits below, on the same coin and entry price, using the same fees. These are what-if numbers: nothing was bought or sold for them and they never touch your balance. Exits that were still open when the real trade ended were sold at that moment (shown as cut short). Each exit is compared trade by trade with the lane's own exit, and with many exits compared, a lead only counts as clear when luck is unlikely to explain it.";
+
+/// Share of false finds accepted among all the exits compared at once.
+const FDR: f64 = 0.05;
+
+/// Paired (same position) comparison of each lane's alternative exits with its own exit. `rows` are all twin rows of the window.
+fn compare(lines: &mut [TwinLine], rows: &[TwinRow]) {
+    let own: std::collections::HashMap<i64, f64> = rows.iter().filter(|r| r.variant == "own").map(|r| (r.pos_id, r.ret)).collect();
+    // (line index, p value) of every exit with enough pairs to be tested: the family for the correction
+    let mut tested: Vec<(usize, f64)> = vec![];
+    for (i, l) in lines.iter_mut().enumerate() {
+        if l.variant == "own" {
+            continue;
+        }
+        let mut d: Vec<(i64, &str, f64, bool)> = rows
+            .iter()
+            .filter(|r| r.variant == l.variant && (l.lane == "all" || r.lane == l.lane))
+            .filter_map(|r| own.get(&r.pos_id).map(|o| (r.exit_ms, r.mint.as_str(), r.ret - o, r.truncated)))
+            .collect();
+        d.sort_by_key(|x| x.0);
+        let d = &d[d.len().saturating_sub(TABLE_ROWS_PER_GROUP)..];
+        if d.is_empty() {
+            continue;
+        }
+        let avg = |cut: bool| {
+            let v: Vec<f64> = d.iter().filter(|x| x.3 == cut).map(|x| x.2).collect();
+            (v.len() as u32, (!v.is_empty()).then(|| crate::stats::mean(&v) * 100.0))
+        };
+        (l.full_pairs, l.full_diff_pct) = avg(false);
+        (l.cut_pairs, l.cut_diff_pct) = avg(true);
+        let by_coin: Vec<(&str, f64)> = d.iter().map(|x| (x.1, x.2)).collect();
+        l.pairs = d.len() as u32;
+        l.diff_pct = Some(crate::stats::mean(&by_coin.iter().map(|x| x.1).collect::<Vec<_>>()) * 100.0);
+        if let Some((_, lo, hi)) = crate::stats::cluster_bootstrap_mean_ci(&by_coin, TABLE_RESAMPLES, 0x7A1 ^ d.len() as u64) {
+            l.diff_low_pct = Some(lo * 100.0);
+            l.diff_high_pct = Some(hi * 100.0);
+        }
+        if l.pairs >= MIN_TRADES {
+            if let Some(p) = crate::stats::cluster_t_p(&by_coin) {
+                tested.push((i, p));
+            }
+        }
+    }
+    // the pooled "all lanes" rows are their own family, so they neither help nor hurt a lane's claim
+    for pooled in [false, true] {
+        let fam: Vec<(usize, f64)> = tested.iter().copied().filter(|(i, _)| (lines[*i].lane == "all") == pooled).collect();
+        let pass = crate::stats::benjamini_hochberg(&fam.iter().map(|x| x.1).collect::<Vec<_>>(), FDR);
+        for ((i, _), ok) in fam.into_iter().zip(pass) {
+            let l = &mut lines[i];
+            // trades where the exit finished by itself must not point the other way
+            l.clearly_better = ok && l.diff_low_pct.is_some_and(|lo| lo > 0.0) && l.full_diff_pct.is_some_and(|d| d > 0.0);
+        }
+    }
+}
 
 /// Build the table from the stored twin rows of the last 14 days. Lanes with fewer than `MIN_TRADES` per exit still show their numbers.
 pub fn table(db: &crate::db::Db, now_ms: i64) -> TwinTable {
     let rows = db.twin_rows_since(now_ms - 14 * 86_400_000);
     let mut groups: BTreeMap<(String, Variant), Vec<(Point, bool)>> = BTreeMap::new();
-    for r in rows {
+    for r in &rows {
         let Some(v) = Variant::from_key(&r.variant) else { continue };
         let p = Point { ts: r.exit_ms, pnl_sol: r.pnl_sol, ret: r.ret };
         groups.entry((r.lane.clone(), v)).or_default().push((p, r.truncated));
@@ -371,18 +436,18 @@ pub fn table(db: &crate::db::Db, now_ms: i64) -> TwinTable {
             ci_low_pct: b.ci_low_pct,
             ci_high_pct: b.ci_high_pct,
             cut_short: pts.iter().filter(|(_, t)| *t).count() as u32,
-            best: false,
-            clearly_better: false,
+            ..Default::default()
         });
     }
-    // the best exit of each lane, and whether it clearly beats the lane's own exit
+    compare(&mut lines, &rows);
+    // the best exit of each lane: one that clearly beats the own exit if there is one (the largest paired gain), else the highest average
     let lanes: Vec<String> = lines.iter().map(|l| l.lane.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     for lane in lanes {
-        let own_mean = lines.iter().find(|l| l.lane == lane && l.variant == "own").map(|l| l.mean_ret_pct);
-        let best = lines.iter().enumerate().filter(|(_, l)| l.lane == lane && l.trades >= MIN_TRADES).max_by(|a, b| a.1.mean_ret_pct.partial_cmp(&b.1.mean_ret_pct).unwrap_or(std::cmp::Ordering::Equal)).map(|(i, _)| i);
+        let of_lane = || lines.iter().enumerate().filter(|(_, l)| l.lane == lane && l.trades >= MIN_TRADES);
+        let clear = of_lane().filter(|(_, l)| l.clearly_better).max_by(|a, b| a.1.diff_pct.unwrap_or(0.0).total_cmp(&b.1.diff_pct.unwrap_or(0.0))).map(|(i, _)| i);
+        let best = clear.or_else(|| of_lane().max_by(|a, b| a.1.mean_ret_pct.total_cmp(&b.1.mean_ret_pct)).map(|(i, _)| i));
         if let Some(i) = best {
             lines[i].best = true;
-            lines[i].clearly_better = lines[i].variant != "own" && matches!((lines[i].ci_low_pct, own_mean), (Some(lo), Some(o)) if lo > o);
         }
     }
     TwinTable { lines, min_trades: MIN_TRADES, note: NOTE.into() }
@@ -397,7 +462,7 @@ pub fn lessons(t: &TwinTable) -> Vec<(String, String)> {
             format!("Lane {}: its own exit is the best of the exits tried on the same trades ({:+.1}% per trade after fees, {} trades).", l.lane, l.mean_ret_pct, l.trades)
         } else {
             let own_txt = own.map(|o| format!("{:+.1}% for its own exit", o.mean_ret_pct)).unwrap_or_else(|| "no result for its own exit yet".into());
-            let sure = if l.clearly_better { "Clearly better" } else { "Better, but the range still overlaps" };
+            let sure = if l.clearly_better { "Clearly better on the same trades" } else { "Not yet clearly better: it could be luck" };
             format!("Lane {}: the exit \"{}\" averaged {:+.1}% per trade after fees over {} trades, against {}. {sure}. This is advice only; nothing was changed.", l.lane, l.label, l.mean_ret_pct, l.trades, own_txt)
         };
         out.push((l.lane.clone(), text));
@@ -550,13 +615,39 @@ mod tests {
         let best: Vec<&TwinLine> = t.lines.iter().filter(|l| l.best && l.lane == "quick-scalp").collect();
         assert_eq!(best.len(), 1);
         assert_eq!(best[0].variant, "trail25");
-        assert!(best[0].clearly_better);
+        assert!(!best[0].clearly_better, "the same gap on every trade varies not at all: no claim");
         let ladder = t.lines.iter().find(|l| l.lane == "quick-scalp" && l.variant == "ladder").unwrap();
         assert_eq!((ladder.trades, ladder.cut_short), (40, 3));
         assert!(t.lines.iter().any(|l| l.lane == "all"));
         let notes = lessons(&t);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].1.contains("Clearly better") && notes[0].1.contains("advice only"), "{}", notes[0].1);
+        assert!(notes[0].1.contains("advice only"), "{}", notes[0].1);
+    }
+
+    #[test]
+    fn exits_are_compared_on_the_same_trades_and_cut_short_ones_are_shown_apart() {
+        let db = Db::open(":memory:").unwrap();
+        let now = 100 * 86_400_000i64;
+        let mut rows = vec![];
+        for i in 0..40i64 {
+            // coin to coin swings far larger than the gap between the exits
+            let base = if i % 2 == 0 { 0.60 } else { -0.30 } + (i % 7) as f64 * 0.01;
+            // ladder is ahead only where it was cut short
+            let ladder_cut = i < 20;
+            for (v, ret, cut) in [("own", base, false), ("trail25", base + 0.02 + (i % 3) as f64 * 0.005, false), ("ladder", base + if ladder_cut { 0.10 } else { -0.01 } + (i % 3) as f64 * 0.002, ladder_cut)] {
+                rows.push(TwinRow { pos_id: i, lane: "quick-scalp".into(), mint: format!("M{i}"), variant: v.into(), entry_ms: now - 1_000 - i, exit_ms: now - i, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), truncated: cut });
+            }
+        }
+        db.insert_twin_rows(&rows);
+        let t = table(&db, now);
+        let get = |v: &str| t.lines.iter().find(|l| l.lane == "quick-scalp" && l.variant == v).unwrap().clone();
+        let trail = get("trail25");
+        assert!(trail.clearly_better, "a small steady gain is found despite the noise: {trail:?}");
+        assert!(trail.ci_low_pct.unwrap() < get("own").mean_ret_pct, "the two separate ranges overlap completely");
+        let ladder = get("ladder");
+        assert!(ladder.diff_pct.unwrap() > 2.0 && ladder.cut_diff_pct.unwrap() > 9.0 && ladder.full_diff_pct.unwrap() < 0.0, "{ladder:?}");
+        assert!(!ladder.clearly_better, "its lead is only in the cut short trades");
+        assert_eq!((ladder.pairs, ladder.full_pairs, ladder.cut_pairs), (40, 20, 20));
     }
 
     #[test]

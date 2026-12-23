@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { lanesOf, rangeText, rowsOf, verdictText } from "./twinsText.ts";
+import { diffText, lanesOf, rangeText, rowsOf, verdictText } from "./twinsText.ts";
 import type { TwinLine } from "./types.ts";
 
 const line = (lane: string, variant: string, over: Partial<TwinLine> = {}): TwinLine => ({
@@ -21,11 +21,17 @@ test("the verdict names the best exit and says when the ranges overlap", () => {
   const rows = [line("a", "own", { meanRetPct: -1 }), line("a", "trail25", { meanRetPct: 4, best: true, label: "25% trail" })];
   assert.match(verdictText(rows), /25% trail is the best so far at \+4\.0%.*against -1\.0%.*could be luck/);
   rows[1].clearlyBetter = true;
-  assert.match(verdictText(rows), /clearly above/);
+  assert.match(verdictText(rows), /clearly ahead of/);
   assert.match(verdictText([line("a", "own")]), /Not enough trades/);
 });
 
 test("a missing range reads as not enough trades", () => {
   assert.equal(rangeText({ ciLowPct: null, ciHighPct: null }), "not enough trades");
   assert.equal(rangeText({ ciLowPct: -3.14, ciHighPct: 4.2 }), "-3.1% to +4.2%");
+});
+
+test("the same-trade difference shows finished and cut short apart, and nothing for the own exit", () => {
+  assert.equal(diffText({ variant: "own", diffPct: 1 }), "");
+  assert.equal(diffText({ variant: "ladder", diffPct: 2.04, fullDiffPct: -1, cutDiffPct: 5 }), "+2.0% (finished -1.0%, cut short +5.0%)");
+  assert.equal(diffText({ variant: "ladder", diffPct: null }), "");
 });

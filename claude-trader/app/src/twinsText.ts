@@ -10,6 +10,13 @@ export function rangeText(l: Pick<TwinLine, "ciLowPct" | "ciHighPct">): string {
   return l.ciLowPct == null || l.ciHighPct == null ? "not enough trades" : `${signed(l.ciLowPct)}% to ${signed(l.ciHighPct)}%`;
 }
 
+/** "+1.2% (finished +0.9%, cut short +2.0%)": how an exit did against the lane's own on the very same trades. */
+export function diffText(l: Pick<TwinLine, "variant" | "diffPct" | "fullDiffPct" | "cutDiffPct">): string {
+  if (l.variant === "own" || l.diffPct == null) return "";
+  const parts = [l.fullDiffPct != null ? `finished ${signed(l.fullDiffPct)}%` : "", l.cutDiffPct != null ? `cut short ${signed(l.cutDiffPct)}%` : ""].filter(Boolean);
+  return `${signed(l.diffPct)}%${parts.length ? ` (${parts.join(", ")})` : ""}`;
+}
+
 /** Lanes that have twin results, "all lanes" first, then the lane with the most trades. */
 export function lanesOf(lines: TwinLine[]): string[] {
   const best = new Map<string, number>();
@@ -29,5 +36,5 @@ export function verdictText(rows: TwinLine[]): string {
   if (best.variant === "own") return `The lane's own exit is the best so far (${signed(best.meanRetPct)}% per trade after fees).`;
   const own = rows.find((r) => r.variant === "own");
   const vs = own ? `, against ${signed(own.meanRetPct)}% for its own exit` : "";
-  return `${best.label} is the best so far at ${signed(best.meanRetPct)}% per trade after fees${vs}. ${best.clearlyBetter ? "Its range is clearly above the lane's own exit." : "The ranges still overlap, so it could be luck."}`;
+  return `${best.label} is the best so far at ${signed(best.meanRetPct)}% per trade after fees${vs}. ${best.clearlyBetter ? "Compared trade by trade, it is clearly ahead of the lane's own exit." : "It is not clearly ahead yet, so it could be luck."}`;
 }

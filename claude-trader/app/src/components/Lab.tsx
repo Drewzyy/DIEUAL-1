@@ -3,7 +3,7 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { api } from "../source";
 import type { Board, LabLane, LabView, LaneLive, TwinTable } from "../types";
-import { ALL_LANES, lanesOf, rangeText, rowsOf, signed, verdictText } from "../twinsText";
+import { ALL_LANES, lanesOf, diffText, rangeText, rowsOf, signed, verdictText } from "../twinsText";
 import type { EngineState } from "../useEngine";
 import { InsightsSettings } from "./Insights";
 
@@ -212,11 +212,11 @@ function TwinsBox({ engine }: { engine: EngineState }) {
           <div key={lane}>
             <h5>{lane === ALL_LANES ? "All lanes together" : names.get(lane) ?? lane}</h5>
             <div className="lab-table" role="table">
-              <div className="lab-row lab-head" role="row" style={{ gridTemplateColumns: "minmax(200px, 2fr) repeat(5, minmax(70px, 1fr)) minmax(160px, 1.6fr)" }}>
-                <span>Exit</span><span>Trades</span><span>Win rate</span><span>Average (SOL)</span><span>Average return</span><span>Cut short</span><span>95% range of the average</span>
+              <div className="lab-row lab-head" role="row" style={{ gridTemplateColumns: "minmax(200px, 2fr) repeat(5, minmax(70px, 1fr)) minmax(160px, 1.6fr) minmax(180px, 1.8fr)" }}>
+                <span>Exit</span><span>Trades</span><span>Win rate</span><span>Average (SOL)</span><span>Average return</span><span>Cut short</span><span>95% range of the average</span><span>Against the own exit, same trades</span>
               </div>
               {rows.map((r) => (
-                <div className="lab-row" role="row" key={r.variant} style={{ gridTemplateColumns: "minmax(200px, 2fr) repeat(5, minmax(70px, 1fr)) minmax(160px, 1.6fr)", fontWeight: r.best ? 700 : undefined }} data-best={r.best ? "true" : undefined}>
+                <div className="lab-row" role="row" key={r.variant} style={{ gridTemplateColumns: "minmax(200px, 2fr) repeat(5, minmax(70px, 1fr)) minmax(160px, 1.6fr) minmax(180px, 1.8fr)", fontWeight: r.best ? 700 : undefined }} data-best={r.best ? "true" : undefined}>
                   <span>{r.label}{r.best && <span className="chip picked lab-tag">best</span>}</span>
                   <span>{r.trades}</span>
                   <span>{r.winRatePct.toFixed(0)}%</span>
@@ -224,6 +224,7 @@ function TwinsBox({ engine }: { engine: EngineState }) {
                   <span className={r.meanRetPct >= 0 ? "lab-pos" : "lab-neg"}>{signed(r.meanRetPct)}%</span>
                   <span>{r.cutShort}</span>
                   <span>{rangeText(r)}</span>
+                  <span>{diffText(r)}</span>
                 </div>
               ))}
             </div>
