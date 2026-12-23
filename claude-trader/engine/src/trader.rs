@@ -1021,6 +1021,7 @@ impl Trader {
     pub async fn try_enter(self: &Arc<Self>, style: &str, p: &Pick) -> Result<i64, String> {
         let Some(lane) = self.lane(style) else { return Err("unknown lane".into()) };
         let now = now_ms();
+        let decided_ms = now;
         if self.is_killed() {
             self.block(style, p, "KILLED", "Kill switch is on. No new entries.");
             return Err("KILLED".into());
@@ -1079,7 +1080,8 @@ impl Trader {
         // never for the explorer, never in live mode)
         let learning_lane = self.is_learning_lane(style);
         let (lm_feats, lm_x) = self.lm_vector(&p.mint, &p.creator, &p.features, mode.name(), now);
-        if !crate::learning::is_shadow(style) {
+        // the learning lanes (explorer and random control) are never filtered: a filtered baseline would not be random
+        if !crate::learning::is_shadow(style) && !learning_lane {
             if let Some(why) = self.learner.cur.gate(style, &lm_x) {
                 self.block(style, p, "LEARNED_SCORE", &why);
                 return Err("LEARNED_SCORE".into());
@@ -1191,7 +1193,7 @@ impl Trader {
                 self.learner.record_features(pos.id, style, &feats);
                 self.learner.cur.record_entry(pos.id, style, now, mode.name(), &lm_x);
                 if !crate::learning::is_shadow(style) {
-                    self.label(crate::labels::Coin { mint: p.mint.clone(), symbol: p.symbol.clone(), creator: p.creator.clone(), curve: p.curve_key.clone() }, pos.id);
+                    self.label(crate::labels::Coin { mint: p.mint.clone(), symbol: p.symbol.clone(), creator: p.creator.clone(), curve: p.curve_key.clone() }, pos.id, decided_ms);
                 }
                 if self.lane_cfg(style).exits.reserve_stops.is_some() {
                     lane.reserves.lock().unwrap().insert(pos.id, (curve.real_sol, curve.real_sol));
@@ -3076,6 +3078,25 @@ mod tests {
         let row = view.lanes.iter().find(|l| l.lane == c).expect("shown in the leaderboard");
         assert_eq!((row.board.trades, row.vs_control), (40, None));
         assert!(view.variants_tried > 20 && view.variants_note.contains("by luck"), "{}", view.variants_note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_learned_filter_never_blocks_the_random_control() {
+        let dir = std::env::temp_dir().join(format!("ct-control-gate-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        // a validated filter that turns every entry away
+        let st = serde_json::json!({"strictness": 0.5, "on": true, "since_refit": 0, "freeze_refits": 0, "filter_on": true, "tau": 2.0, "hist": vec![0; 200], "refits": 1, "started_ms": 1});
+        db.kv_set("lm.state", &st.to_string());
+        db.kv_set("lm.model", &serde_json::to_string(&{ let mut m = crate::curriculum::OnlineModel::default(); m.n = 500; m }).unwrap());
+        let mut c = test_cfg();
+        c.mode = crate::config::Mode::Paper;
+        c.learning_mode.enabled = true;
+        let (t, _h) = mk(c, db, &dir);
+        assert!(t.learner.cur.gate("momentum", &[0.0; crate::curriculum::NF]).is_some(), "the filter is on");
+        let control = t.try_enter("random-control", &pick()).await;
+        assert_ne!(control.as_ref().err().map(String::as_str), Some("LEARNED_SCORE"), "{control:?}");
+        assert_eq!(t.try_enter("momentum", &pick()).await.err().as_deref(), Some("LEARNED_SCORE"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

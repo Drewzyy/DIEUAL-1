@@ -1123,6 +1123,7 @@ impl Curriculum {
         self.db.with_conn(|c| {
             let a = c.execute("DELETE FROM lm_samples WHERE ts < ?", params![cutoff]).unwrap_or(0);
             let b = c.execute("DELETE FROM lm_samples WHERE position_id IN (SELECT position_id FROM lm_samples ORDER BY ts DESC LIMIT -1 OFFSET ?)", params![lm.max_sample_rows as i64]).unwrap_or(0);
+            let _ = c.execute("DELETE FROM labels WHERE ts < ?", params![cutoff]);
             let d = c.execute("DELETE FROM lm_changes WHERE ts < ?", params![now - 365 * 86_400_000]).unwrap_or(0);
             a + b + d
         })
@@ -1512,6 +1513,19 @@ mod tests {
         init(&db);
         let left: i64 = db.with_conn(|cn| cn.query_row("SELECT COUNT(*) FROM lm_samples", [], |r| r.get(0)).unwrap());
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_refit_with_only_rejected_coins_holds_the_dial_and_the_filter_off() {
+        let mut seed = 5u64;
+        let rows = synth(400, &mut seed);
+        let (db, cur, _c) = db_with(&rows, "rejected");
+        db.with_conn(|cn| {
+            let _ = cn.execute("UPDATE lm_samples SET position_id = -position_id", []);
+        });
+        let rep = cur.refit(10_000).unwrap();
+        assert_eq!((rep.holdout, rep.auc, rep.decision.as_str()), (0, None, "hold"));
+        assert!(cur.gate("momentum", &rows[0].0).is_none());
     }
 
     #[test]

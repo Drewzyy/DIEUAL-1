@@ -29,6 +29,7 @@ pub const MAX_TRADES: u64 = 400;
 /// Generous size of one trade on the stream.
 pub const BYTES_PER_TRADE: f64 = 4_000.0;
 const SPEND_KEY: &str = "labels.spend";
+const FEED_GAP: &str = "feed gap";
 
 fn credits_for(trades: u64) -> f64 {
     trades as f64 * BYTES_PER_TRADE / 1e6 * crate::credits::CREDITS_PER_MB
@@ -85,17 +86,18 @@ pub fn end_ms(cfg: &Config, decided_ms: i64) -> i64 {
     decided_ms + 2 * delay_ms(cfg) + crate::config::STANDARD_HOLD_SECS as i64 * 1000 + 2_000
 }
 
-/// The standard outcome of buying at `decided_ms` (filled one paper delay later): (why it closed, net return). None when the
+/// The standard outcome of buying at `decided_ms` (filled one paper delay later): (why it closed, net return, when). None when the
 /// buy could not be priced or would have been refused.
-pub fn judge(cfg: &Config, coin: &Coin, trades: &[Trade], decided_ms: i64) -> Option<(String, f64)> {
+pub fn judge(cfg: &Config, coin: &Coin, trades: &[Trade], decided_ms: i64) -> Option<(String, f64, i64)> {
     let msg = FeedMsg { mint: coin.mint.clone(), symbol: coin.symbol.clone(), trader_public_key: coin.creator.clone(), bonding_curve_key: coin.curve.clone(), ..Default::default() };
-    crate::backtest::standard_trade(cfg, &msg, trades, decided_ms, delay_ms(cfg)).map(|t| (t.reason, t.ret))
+    crate::backtest::standard_trade(cfg, &msg, trades, decided_ms, delay_ms(cfg)).map(|t| (t.reason, t.ret, t.exit_ms))
 }
 
 impl Trader {
     /// Start a label. `rejected` is why the coin was turned away (None for an entry). False when learning is off or the day's
     /// share of the budget has no room for it.
-    pub fn label_start(self: &Arc<Self>, coin: Coin, sample_id: i64, rejected: bool) -> Option<Job> {
+    /// One label per coin at a time: lanes that entered the same coin would give the model near-identical rows.
+    pub fn label_start(self: &Arc<Self>, coin: Coin, sample_id: i64, rejected: bool, decided_ms: i64) -> Option<Job> {
         if !self.learner.cur.active() || self.credit_level() != crate::credits::Level::Normal {
             return None;
         }
@@ -115,7 +117,7 @@ impl Trader {
             if g.day != day {
                 (g.day, g.spent, g.started) = (day, 0.0, 0);
             }
-            if g.active.values().sum::<u32>() >= MAX_CONCURRENT || g.started >= MAX_PER_DAY || g.spent + reserve > cap + 1e-9 {
+            if g.active.contains_key(&coin.mint) || g.active.values().sum::<u32>() >= MAX_CONCURRENT || g.started >= MAX_PER_DAY || g.spent + reserve > cap + 1e-9 {
                 return None;
             }
             g.spent += reserve;
@@ -125,7 +127,7 @@ impl Trader {
         }
         self.hold_feed(&coin.mint, &coin.curve);
         let last_count = self.feed.store.life_light(&coin.mint, now).map(|l| l.trades as u64).unwrap_or(0);
-        Some(Job { coin, sample_id, decided_ms: now, reserved: reserve, day, last_count, seen: 0, paid: 0 })
+        Some(Job { coin, sample_id, decided_ms, reserved: reserve, day, last_count, seen: 0, paid: 0 })
     }
 
     /// One look at a running label. None = keep watching, Some(Ok) = the window is over, Some(Err) = the data cannot be trusted.
@@ -151,14 +153,21 @@ impl Trader {
         }
         let since = self.feed.connected_since_ms.load(std::sync::atomic::Ordering::Relaxed);
         if !self.feed.connected.load(std::sync::atomic::Ordering::Relaxed) || since > job.decided_ms {
-            return Some(Err("feed gap"));
+            return Some(Err(FEED_GAP));
         }
         (now >= end_ms(&self.cfg, job.decided_ms)).then_some(Ok(()))
     }
 
     /// Judge and store a label, teach the model, give the feed back and settle the budget.
     pub fn label_finish(self: &Arc<Self>, job: Job, ended: Result<(), &'static str>, now: i64) {
-        let result = ended.and_then(|()| judge(&self.cfg, &job.coin, &self.feed.store.snapshot(&job.coin.mint), job.decided_ms).ok_or("no fill"));
+        let judged = || judge(&self.cfg, &job.coin, &self.feed.store.snapshot(&job.coin.mint), job.decided_ms);
+        // A cut-off (graduated, too many trades, budget) must not decide which coins get a label, or the fast winners go missing: an
+        // exit that had already happened still counts. After a feed gap nothing does.
+        let result = match ended {
+            Ok(()) => judged().ok_or("no fill"),
+            Err(why) if why != FEED_GAP => judged().filter(|j| j.2 <= now).ok_or(why),
+            Err(why) => Err(why),
+        };
         self.release_feed(&job.coin.mint);
         {
             let mut g = self.labeller.st.lock().unwrap();
@@ -174,7 +183,7 @@ impl Trader {
             }
         }
         let (outcome, ret, censored) = match &result {
-            Ok((why, ret)) => (Some(why.clone()), Some(*ret), None),
+            Ok((why, ret, _)) => (Some(why.clone()), Some(*ret), None),
             Err(why) => (None, None, Some(*why)),
         };
         let mint = job.coin.mint.clone();
@@ -188,17 +197,18 @@ impl Trader {
             }
         });
         match result {
-            Ok((_, ret)) => {
+            Ok((_, ret, _)) => {
                 self.learner.cur.on_label(job.sample_id, ret, now);
             }
             Err(_) => self.learner.cur.drop_sample(job.sample_id),
         }
     }
 
-    /// Start a label and watch it in the background.
-    pub fn label(self: &Arc<Self>, coin: Coin, sample_id: i64) {
-        if let Some(job) = self.label_start(coin, sample_id, sample_id < 0) {
-            self.label_watch(job);
+    /// Label an entry in the background. Without room for it, its sample is dropped.
+    pub fn label(self: &Arc<Self>, coin: Coin, sample_id: i64, decided_ms: i64) {
+        match self.label_start(coin, sample_id, false, decided_ms) {
+            Some(job) => self.label_watch(job),
+            None => self.learner.cur.drop_sample(sample_id),
         }
     }
 
@@ -212,7 +222,8 @@ impl Trader {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let now = now_ms();
                 if let Some(ended) = me.label_tick(&mut job, now) {
-                    me.label_finish(job, ended, now);
+                    // the replay is real work: off the runtime the exit loops share
+                    let _ = tokio::task::spawn_blocking(move || me.label_finish(job, ended, now)).await;
                     return;
                 }
             }
@@ -229,7 +240,7 @@ impl Trader {
             let _ = c.execute("INSERT INTO labels(ts,mint,rejected) VALUES(?,?,?)", params![now, coin.mint, reason]);
             c.last_insert_rowid()
         });
-        match self.label_start(coin, -id, true) {
+        match self.label_start(coin, -id, true, now) {
             Some(job) => {
                 self.learner.cur.record_entry(-id, "rejected", now, self.market_mode().name(), x);
                 self.label_watch(job);
@@ -281,11 +292,11 @@ mod tests {
             judge(&c, &coin("m"), &t, at).unwrap()
         };
         // the price goes with the square of v_sol
-        let (why, ret) = run(45.0);
+        let (why, ret, _) = run(45.0);
         assert!(ret > 0.5, "{why} {ret}");
-        let (why2, ret2) = run(25.0);
+        let (why2, ret2, _) = run(25.0);
         assert!(ret2 < -0.3 && why2 != why, "{why2} {ret2}");
-        let (why3, ret3) = run(32.0);
+        let (why3, ret3, _) = run(32.0);
         assert!(ret3 < 0.0 && ret3 > -0.1 && why3 != why && why3 != why2, "{why3} {ret3}");
     }
 
@@ -296,8 +307,9 @@ mod tests {
         let mint = (0..).map(|i| format!("m{i}")).find(|m| crate::strategies::mint_draws(&format!("label:{m}")).0 < REJECT_SAMPLE).unwrap();
         t.label_rejected(coin(&mint), "score below 60", &x);
         let id: i64 = db.with_conn(|c| c.query_row("SELECT id FROM labels WHERE rejected='score below 60'", [], |r| r.get(0)).unwrap());
-        // outside a runtime nothing is watched: run the same steps by hand
-        let mut job = t.label_start(coin(&mint), -id, true).unwrap();
+        // outside a runtime nothing is watched: drop that job and run the same steps by hand
+        t.labeller.st.lock().unwrap().active.clear();
+        let mut job = t.label_start(coin(&mint), -id, true, now_ms()).unwrap();
         t.learner.cur.record_entry(-id, "rejected", job.decided_ms, "normal", &x);
         let at = job.decided_ms;
         t.feed.store.add(trade(&mint, at - 10, 32.0, 1));
@@ -319,7 +331,7 @@ mod tests {
         let one = credits_for(MAX_TRADES);
         let mut jobs = vec![];
         for i in 0..200 {
-            match t.label_start(coin(&format!("a{i}")), i + 1, false) {
+            match t.label_start(coin(&format!("a{i}")), i + 1, false, now_ms()) {
                 Some(j) => jobs.push(j),
                 None => break,
             }
@@ -328,7 +340,7 @@ mod tests {
         assert!(jobs.len() as f64 * one <= cap);
         // rejected coins stop at their part, so entries keep the rest
         let reject_room = (cap * REJECT_PART / one) as usize;
-        assert!(jobs.len() > reject_room && t.label_start(coin("r"), -1, true).is_none());
+        assert!(jobs.len() > reject_room && t.label_start(coin("r"), -1, true, now_ms()).is_none());
         // a coin that trades too much is cut off and its sample dropped
         let mut job = jobs.pop().unwrap();
         t.learner.cur.record_entry(job.sample_id, "momentum", 1, "normal", &[0.0; crate::curriculum::NF]);
@@ -346,4 +358,26 @@ mod tests {
         let saved: (i64, f64, u32) = serde_json::from_str(&db.kv_get(SPEND_KEY).unwrap()).unwrap();
         assert!(saved.1 > 0.0 && saved.1 <= cap);
     }
+
+    #[test]
+    fn an_exit_that_happened_before_a_cut_off_still_counts() {
+        let (t, db) = mk(cfg());
+        let run = |id: i64, after: f64, cut: &'static str| {
+            let m = format!("g{id}");
+            let mut job = t.label_start(coin(&m), id, false, now_ms()).unwrap();
+            assert!(t.label_start(coin(&m), id + 100, false, now_ms()).is_none(), "one label per coin");
+            let at = job.decided_ms;
+            t.learner.cur.record_entry(id, "momentum", at, "normal", &[0.0; crate::curriculum::NF]);
+            t.feed.store.add(trade(&m, at - 10, 32.0, 1));
+            t.feed.store.add(trade(&m, at + 5_000, after, 2));
+            t.label_tick(&mut job, at + 6_000);
+            t.label_finish(job, Err(cut), at + 20_000);
+            db.with_conn(|c| c.query_row("SELECT y FROM lm_samples WHERE position_id=?", [id], |r| r.get::<_, i64>(0)).ok())
+        };
+        assert_eq!(run(1, 45.0, "the coin left the curve"), Some(1), "take profit before graduating");
+        assert_eq!(run(2, 45.0, "too many trades for the budget"), Some(1));
+        assert_eq!(run(3, 33.0, "the coin left the curve"), None, "still open: censored");
+        assert_eq!(run(4, 45.0, FEED_GAP), None);
+    }
+
 }
