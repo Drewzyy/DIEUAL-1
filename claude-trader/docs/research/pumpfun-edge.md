@@ -18,9 +18,9 @@ Tags: FIX (wrong today), NEW, EXTEND, TUNE.
 
 Three separate problems, found by reading the code. Test each with a unit test, then rerun the Lab on stored recordings and compare.
 
-a. Sells are optimistic in a crash. `engine/src/paper.rs` `sell` measures slippage as `gross` against `curve.price()` of the curve read AFTER the delay. That is only our own price impact, so a 30% drop during the 400 to 1200 ms delay never trips the 15% cap. `buy` does compare with the quoted price. A live sell carries a minimum output set at decision time and would revert, pay fees and retry. How: pass the decision price into `Executor::sell` (`exec.rs`, `paper.rs`, caller `trader.rs` `sell_piece`), compare the fill with it, and refill the quote on each retry. Also apply to `backtest.rs` and `twins.rs`. Expected: paper stop-loss results get worse, and closer to live.
+a. Sells are optimistic in a crash. `engine/src/paper.rs` `sell` measures slippage as `gross` against `curve.price()` of the curve read AFTER the delay. That is only our own price impact, so a 30% drop during the 400 to 1200 ms delay never trips the 15% cap. `buy` does compare with the quoted price. A live sell carries a minimum output set at decision time and would revert, pay fees and retry. How: pass the decision price into `Executor::sell` (`exec.rs`, `paper.rs`, caller `trader.rs` `sell_piece`), compare the fill with it, and refill the quote on each retry. The replays differ: `backtest.rs` does delay the sell but has no slippage cap, and `twins.rs` sells at once with no delay, cap or failure, so twin results are more optimistic still. Expected: paper stop-loss results get worse, and closer to live.
 
-b. Sells are pessimistic because our own buy is missing from the curve. A paper buy never changes the observed reserves (`trader.rs` `current_curve` returns chain data only), so the sell walks a curve that does not hold our SOL. On a flat market the round trip then returns about size times (1 - 2 x size / virtual SOL). A real round trip on a flat curve would return the full size before fees, so at 30 virtual SOL paper loses about 0.7% too much at 0.1 SOL and 1.7% too much at 0.25 SOL. It also makes `exits.rs` see every position slightly under water from the start, so stops fire a little early. How: give the sell quote a curve with the position added back (`Curve::buy` of the position's SOL-in before `sell`, remaining tokens only). One helper in `curve.rs`, used by `paper.rs`, the price passed to `exits::evaluate`, `twins.rs` and `backtest.rs`. Expected: all lanes improve by roughly this amount, with no change in real edge.
+b. Sells are pessimistic because our own buy is missing from the curve. A paper buy never changes the observed reserves (`trader.rs` `current_curve` returns chain data only), so the sell walks a curve that does not hold our SOL. On a flat market the round trip then returns about size times (1 - 2 x size / virtual SOL). A real round trip on a flat curve would return the full size before fees, so at 30 virtual SOL paper loses about 0.7% too much at 0.1 SOL and 1.7% too much at 0.25 SOL. It also makes `exits.rs` see every position slightly under water from the start, so stops fire a little early. How: before quoting a sell, move the observed curve to where it would be with our remaining tokens bought: v_tokens2 = v_tokens - tokens_remaining, v_sol2 = v_sol x v_tokens / v_tokens2, then sell into (v_sol2, v_tokens2). This also handles partial sells. It assumes other traders would have traded the same token amounts without us. One helper in `curve.rs`, used by `paper.rs`, the price passed to `exits::evaluate`, `twins.rs` (`sell` and its price) and `backtest.rs` (`run_position_core`), which all sell into the observed curve today. Expected: all lanes improve by roughly this amount, with no change in real edge.
 
 c. Latency. Run every Lab comparison at more delays than 1000 and 2500 ms (`config.json` `lab.delaysMs`, add 400 and 5000). A rule that only works at the shortest delay should be rejected. No source gave a measured Solana memecoin landing delay.
 
@@ -29,6 +29,10 @@ c. Latency. Run every Lab comparison at more delays than 1000 and 2500 ms (`conf
 What: `curriculum.rs` learns only from positions taken, a few dozen to a few hundred a day, chosen by the current gates. The recorder (`recorder.rs`) already stores far more coins. Give every recorded coin a fixed set of decision points (for example age 60 s, 180 s, 600 s, and curve progress 10%, 25%, 50%) and at each one store (features, outcome). Outcome = "triple barrier": which comes first, +X% or -Y% or T seconds, computed with the real fee model and delay. Also store max rise, max fall and final net return.
 
 Why: more samples, including the coins the bot refused, so it can measure what each gate costs or saves. `learning.rs` near-miss tracking already does this for one gate at a time; this does it for everything.
+
+The catch: rejected coins are unsubscribed (`trader.rs` `release_feed`, called from many places in `engine.rs`), so their recording stops at rejection and there is nothing to label. Unless the feed runs in all-trades mode, keep a random sample of rejected coins subscribed for the label horizon, inside the Helius daily budget (`credits.rs`). Recordings also lack holder, RugCheck, X and metadata features, so train this model on trade-derived features only (or log the others at decision time); feeding it blanks that are filled in live would mislead it.
+
+Expected: much faster learning; no win rate gain by itself. Effort is at the high end of medium.
 
 How: new `engine/src/labels.rs` that reuses `backtest.rs` (`run_position_core`, `curve_at`) and `curriculum::vectorize`; new table in `db.rs`; run it in the low-priority background like the Lab. Train in time order and leave a gap (at least T) between train and test so outcomes do not leak. Recordings skip coins with feed gaps already.
 
@@ -39,6 +43,8 @@ Kill test: if a model trained on all coins cannot beat "buy at random" on the ne
 What: a paper lane that buys a random coin that passed the hard Scam Shield checks, at a random age in the same window as the real lanes, with the same size and a fixed standard exit. Every lane is then shown as "lane minus control" over the same hours.
 
 Why: without it, a good day in the market looks like a good rule. `explorer` is not random in this sense (it has its own entry conditions). With 22 lanes plus twins, also state in the leaderboard how many variants were tried, and require a second, later holdout before calling any lane good (or tighten the bootstrap bound, for example 99% when picking the best of many).
+
+Expected: no direct win rate gain; fewer false winners.
 
 How: `strategies.rs` or `setups.rs` (seeded `curve::Rng`), `backtest.rs` `LANES`, `leaderboard.rs`, `stats.rs`.
 
@@ -54,29 +60,31 @@ Confirmed correct: the bonding curve fee of 1.25% (0.95 protocol + 0.30 creator)
 
 Why: in `curriculum.rs` the 32 features have no launch-group numbers, and the label is "net profit under whatever exit that lane uses" with no lane or exit feature. A coin can be a "win" for one lane and a "loss" for another with identical features. Code.
 
-How: (a) with item 2, use one standard exit for the label; otherwise add lane family as a feature. (b) Add from data already computed in `shield/launch.rs`, `shield/rules.rs` and `signals.rs`: launch-group supply %, launch-group pull SOL, creation-slot buys, top-3 buyer share of SOL, spread of trade sizes, creator sold %, seconds since creation, and volume growth (last window over first window). (c) Bump `FEATURE_VERSION`; this throws away the saved model, so retrain from the item 2 table at once.
+How: (a) with item 2, use one standard exit for the label; otherwise add lane family as a feature. (b) Add from data already computed in `shield/launch.rs`, `shield/rules.rs` and `signals.rs`: launch-group supply %, launch-group pull SOL, creation-slot buys, top-3 buyer share of SOL, spread of trade sizes, creator sold %, and volume growth (last window over first window). (c) Bump `FEATURE_VERSION`; this throws away the saved model, so retrain from the item 2 table at once.
 
 Support: a study of early rug prediction used only the first five minutes of trading (arXiv 2608.20271, snippet). The MELT dataset paper builds 122 pre-migration features around bundles and early concentration (arXiv 2602.13480, snippet). Neither gives a number I could verify.
 
-### 6. Test whether "more buys than sells" is the wrong way round (TUNE, effort small)
+Expected: better ranking of coins if the features carry signal; unknown until the holdout.
 
-Own analysis of 28,327 launches (27 Jul to 25 Sep 2026, Erin-Blockchain dataset, CC BY 4.0). Share of coins whose highest price between minute 15 and hour 5 was at least 2x the minute-15 price:
+### 6. Test an upper limit on buys over sells (TUNE, effort small, weak evidence)
+
+Own analysis of the Erin-Blockchain dataset (28,327 launches, 27 Jul to 25 Sep 2026, CC BY 4.0), with a serious data problem found while checking it: in 37% of rows buy volume is at least 10 times sell volume, and in 36% to 69% of rows (depending on the SOL price, which the file does not give: 400 to 80 USD assumed) net buying is more than the roughly 85 SOL a bonding curve can absorb. The data card says AMM trades are excluded, so either that is wrong or the buy and sell fields are. Do not trust the raw table.
+
+With the impossible rows removed (SOL price assumed 150 USD, 13,131 rows left), share of coins whose peak between minute 15 and hour 5 was at least 2x the minute-15 price:
 
 | buys/sells count, first 5 min | launches | reached 2x | first half | second half |
 |---|---|---|---|---|
-| under 1.1 | 2,300 | 31.2% | 33.3% | 28.8% |
-| 1.1 to 1.5 | 6,112 | 30.4% | 34.5% | 26.5% |
-| 1.5 to 2 | 3,689 | 32.7% | 36.7% | 28.5% |
-| 2 to 3 | 4,168 | 25.5% | 30.0% | 22.6% |
-| 3 and up | 12,058 | 23.4% | 24.4% | 22.3% |
+| under 1.1 | 1,591 | 33.5% | 33.6% | 33.3% |
+| 1.1 to 1.5 | 4,394 | 31.7% | 34.8% | 27.8% |
+| 1.5 to 2 | 2,708 | 33.9% | 38.3% | 28.5% |
+| 2 to 3 | 1,579 | 31.4% | 36.1% | 25.3% |
+| 3 and up | 2,859 | 23.1% | 23.1% | 22.8% |
 
-The first-15-minute counts and volume ratios point the same way. Volume growth helps: coins whose 15-minute volume was under 1.05x their 5-minute volume reached 2x 18.0% of the time, against 34.1% for 3x or more.
+At 80 and 250 USD per SOL the 3-and-up group is also the worst. Below 3 there is no useful difference, so requiring 2 or more (as the momentum entry and attention lanes do) neither helps nor hurts here, but very one-sided buying is worse. Volume growth over minutes 5 to 15 shows little effect after filtering, except that coins whose volume stopped (under 1.05x, only about 200 rows) did badly.
 
-Our momentum entry and attention lanes require a ratio of 2 or more. A memelaunch graduation dataset (own reading of its published table) also found more early traders and a faster early price jump went with worse first-hour survival.
+Other limits: only coins already near $15,000 market cap at minute 15; the label is a peak price, not money you could take; its entry is later than ours; removing high net buying also removes many graduated coins; nothing was checked against chain.
 
-Limits, which are serious: the data only includes coins already near $15,000 market cap at minute 15; the label is a peak price, not money you could take; its entry time is later than ours; and I did not verify the data against chain. Treat it as a hypothesis only.
-
-How: add Lab variants with `minBuySellRatio` 1.2 and an upper cap (for example 1.1 to 2.0), and a "volume still growing" gate, in `picker.rs` and `setups.rs`. Do not change defaults until the holdout agrees. Kill test: capped version not better than current on the newest 30% of recordings.
+Expected: possibly a small gain from skipping one-sided launches. How: add a Lab variant with an upper cap of 3 on the ratio in `picker.rs` and `setups.rs`. Kill test: capped version not better than current on the newest 30% of recordings.
 
 ### 7. Exit when the launch group sells (NEW exit rule, effort small to medium)
 
@@ -84,7 +92,9 @@ What: sell when wallets that bought in the creation slot or the next one start s
 
 Why: `exits.rs` already sells on any creator sell, whale sells and three big sells in 10 s. The launch group is measured at entry (`shield/launch.rs`) but not watched afterwards. Studies describe bundles as the main insider profit source (Bitquery, snippet: developers and bundles made at least 18 times what snipers made) and most sharp collapses on the curve as one selling wallet, often the creator, within tens of seconds (arXiv 2610.41597, snippet).
 
-Blind spot: Bitquery reports that since July 2026 bundled wallets often pass tokens to other wallets that do the selling (snippet). Trade events do not show transfers, so creator-sell and launch-group checks can be dodged. Log how often a collapse happens with no flagged seller, to measure this.
+Blind spot: a secondary summary of the Bitquery work says that since July 2026 bundled wallets often pass tokens to other wallets that do the selling (snippet, not checked on Bitquery itself). Trade events do not show transfers, so creator-sell and launch-group checks can be dodged. Log how often a collapse happens with no flagged seller, to measure this.
+
+Expected: smaller losses on some collapses; a sell within seconds may still be too late.
 
 How: keep the launch-group wallet set on `position.rs`, check in `exits::evaluate`, add as a twin exit first (`twins.rs`, `backtest.rs` `ExitSet`). Kill test: twin with this exit does not beat the lane's own exit over 100 or more trades.
 
@@ -92,12 +102,17 @@ How: keep the launch-group wallet set on `position.rs`, check in `exits::evaluat
 
 `twins.rs` sells every still-open twin when the real position closes and marks it truncated. That favors exits that act early, as the file itself says. How: keep following twins until their own exit or a fixed horizon (the feed and curve data are already there while the coin is watched), or compute exit comparisons from the item 2 recordings instead, where nothing is cut.
 
+Expected: a fairer choice of exit; no direct win rate change.
+
 ### 9. Speed to graduation and launch concentration as measured vetoes (EXTEND, effort small)
 
 - In a 1-in-32 sample of launches (30 Oct to 5 Nov 2026, avasis-ai, a vendor's free sample) the median graduation time was 36 s and 52% of graduations took under 60 s. Coins where 60% or more of supply was bought in the first 2 slots graduated 91% of the time (75 coins). Own analysis.
-- In 4,834 pump.fun graduates (memelaunch, 16 Oct to 30 Nov 2026), fast graduations did worse afterwards: graduating under 60 s after mint, 23% stayed above -50% after one hour, against 31% for the rest.
+- In 4,834 pump.fun graduates (memelaunch, 16 Oct to 30 Nov 2026), fast graduations did worse afterwards. Across all launchpads in that set (93% pump.fun), coins graduating under 60 s after mint stayed above -50% after one hour 23% of the time, against 31% for the rest.
+- The two sets disagree sharply on how common graduation under 60 s is (52% against 14%). memelaunch finds coins through Jupiter's top lists, so its sample may be biased.
 
 So "graduated" is not "good". For `grad-confirm` and `deep-sprint`, log seconds since creation and launch-group supply for every trade and twin-test a minimum coin age. The existing 40% launch-group block (`shield/launch.rs`) already covers part of this. Do not use graduation as a learning label.
+
+Expected: fewer bundled coins in the two lanes; effect size unknown.
 
 ### 10. Keep the post-graduation lane off (no work)
 
@@ -108,6 +123,8 @@ memelaunch, 5,193 graduates, first price seen about 30 s after graduation: media
 - `engine.rs` reads the pump `Global` fee fields once at start. News reports say a 1% Block0 fee started 2026-12-04 (snippet), while the official docs commit of 2026-11-28 said the rate was 0 "until further notice". The engine takes the live value, so this is handled, but re-read it every hour or so. It only affects buys in a coin's creation slot, which no lane makes.
 - `pump.rs` `decode_trade_event` can also read `fee_basis_points` (byte 161) and `creator_fee_basis_points` (byte 209) from each event (offsets worked out from the official IDL; verify against a live event). Use as a drift alarm: warn if observed fees differ from the model.
 - New official features to check against the parser: fees now stay in the curve account on v3 trades (make sure real SOL is read from the reserve field, never from account lamports), and a v3 buy that completes a curve emits an extra `PostCompleteBuyEvent` (matters only at graduation).
+
+Expected: no win rate change; protects against paper results silently drifting from the chain.
 
 ### 12. Small things, mostly "do not"
 
@@ -145,7 +162,7 @@ Judged on the search listing (name, description, age, stars), not on a code audi
 | repo | reason |
 |---|---|
 | willho/fingerprinter-dataset | ships a 428 MB database dump; restoring an unknown dump can execute code |
-| Solid-Sea/pump-gold-dataset | features are totals over a coin's whole life (they leak the outcome) and the source data is not published |
+| Solid-Sea/pump-gold-dataset | features are totals over a coin's whole life (they leak the outcome); the source dataset is not named and full scripts are only on request |
 | 0xfnzero/solana-program-idls | same owner as SDKs the SPEC bans as dependencies; the official IDLs cover our need |
 | Dennim89/pumpfun-stream | 0 stars, new account, nothing we do not already have |
 | BaileyOnBlockchain/Gary-solana-sniper-bot | sniper bot that trades with a wallet key |
