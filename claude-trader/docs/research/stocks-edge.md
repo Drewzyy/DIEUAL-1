@@ -17,10 +17,10 @@ Constraints that apply to every item: long only, one entry per lane per symbol p
 
 ### 1. BUG: whole share rounding disables parts of the engine
 
-- **What [code]:** `ledger::size_shares` floors to whole shares. Defaults are $10,000 cash and `size_pct` 10, so one position is about $1,000. SPY was about $730 on 2026-12-21 and QQQ about $650 on 2026-12-07 [snippet].
+- **What [code], at default settings:** `ledger::size_shares` floors to whole shares. Defaults are $10,000 cash and `size_pct` 10, so one position is about $1,000. SPY was about $730 on 2026-12-21 and QQQ about $650 on 2026-12-07 [snippet].
   - Regular session entries are exactly 1 share.
   - Extended hours use half size (about $500), which floors to 0, so `ext_buy_fill` returns nothing. **The pre-market and after hours lanes cannot trade SPY or QQQ at all.** The tests pass because they use prices near $100.
-  - Pattern vote "reduce" (0.5x) floors 1 share to 0, so it acts as "skip". "Boost" (1.25x) floors back to 1, so it does nothing.
+  - Once the pattern vote is active (it is shadow until the gate passes), "reduce" (0.5x) floors 1 share to 0, so it acts as "skip". "Boost" (1.25x) floors back to 1, so it does nothing.
   - If equity drops below about 10 times the share price, the regular lanes stop trading that symbol too.
   - The 10% size cap always binds before `risk_pct` 0.5, so risk based sizing never has any effect.
 - **Why it matters:** missing trades and a vote that cannot be measured. Every learning number built on size is distorted.
@@ -37,6 +37,7 @@ Constraints that apply to every item: long only, one entry per lane per symbol p
   - The bootstrap (`stats::bootstrap_mean_ci`) resamples days independently, so clustered regimes make the range too narrow.
   - It reruns every week on nearly the same days. Repeated looks will sooner or later pass by luck.
   - Lanes themselves have no gate, and 11 lanes times several exit twins is already dozens of trials.
+- **Also [code]:** `symbol_room` holds all lanes to 50% of equity in one symbol and each takes about 10%. After about 5 open SPY positions, later lanes are blocked in `LANES` list order, so lane results depend on that order. Score every lane at a fixed notional in a shadow ledger outside cash and the symbol cap.
 - **How:** (a) add a per lane scorecard in net and gross bps per trade, live and replay kept apart; (b) gate on lane entries with and without the vote; (c) use a block bootstrap (blocks of about 5 to 10 days) in `stats.rs`; (d) require the verdict to hold on days after it first turned active; (e) count trials and apply a multiple testing correction (deflated Sharpe, or Hansen's SPA test) before calling any lane good; (f) set `COST_PCT` from `SlipModel`.
 - **Source [snippet]:** Deflated Sharpe https://papers.ssrn.com/abstract=2460551 ; Probability of Backtest Overfitting https://papers.ssrn.com/abstract=2326253 ; SPA test https://bashtage.github.io/arch/doc/multiple-comparison/generated/arch.bootstrap.SPA.html
 - **Impact:** high (stops the app from learning noise). **Effort:** medium.
@@ -58,7 +59,7 @@ Constraints that apply to every item: long only, one entry per lane per symbol p
   - Replay feeds regular session minutes only, so extended lanes never replay and gap and go falls back from the pre-market high to the 5 minute range.
   - `regime_of` uses that day's high, low and close. It is a hindsight label: fine for reporting, never usable as an entry filter.
   - `pick_day` favours weak and rare regimes, so raw replay averages are not representative.
-- **How:** fill replay entries at the next minute's open; weight replay results back by regime frequency in any summary; show replay and live apart; store the quoted spread at entry and exit, and report each lane at 0.5, 2 and 4 bps slippage. Do not lower the 2 bps default until Alpaca paper fills show what is real.
+- **How:** fill replay entries at the next minute's open; weight replay results back by regime frequency in any summary; show replay and live apart (`synth_quote` adds a 2 bps spread on top of slippage, so replay costs about 6 bps round trip against roughly 4.5 to 5 live); store the quoted spread at entry and exit, and report each lane at 0.5, 2 and 4 bps slippage. Do not lower the 2 bps default until Alpaca paper fills show what is real.
 - **Source:** code.
 - **Impact:** medium to high. **Effort:** small to medium.
 
@@ -66,13 +67,14 @@ Constraints that apply to every item: long only, one entry per lane per symbol p
 
 - **What:** a lane that buys SPY/QQQ at a random or fixed minute with the same stop, size and exits, plus the plain 9:30 to 15:55 return for each day. A lane is interesting only if it beats both after costs.
 - **Why:** long only lanes can look good just because the market rose. Long run studies find most of SPY's gain came overnight, not intraday [snippet] https://github.com/NafizNoor1/overnight-anomaly (unreviewed; an ES futures source found the opposite).
-- **How:** one entry in `lanes.rs` `LANES` with a seeded minute per day; excess over control in the scorecard from item 2.
+- **How:** one entry in `lanes.rs` `LANES` with a seeded minute per day (`Snap` has no date today, so add it for the seed). Run it, and any new lane, as a shadow position outside cash and the symbol cap, or it will crowd out other lanes; excess over control in the scorecard from item 2.
 - **Impact:** medium to high for learning. **Effort:** small.
 
-### 6. EDGE to test: "noise area" intraday momentum (one new lane, shadow first)
+### 6. EDGE to measure: "noise area" intraday momentum (one new lane, shadow only; do item 4 first)
 
 - **What:** Zarattini, Aziz, Barbon, "Beat the Market". The band is the usual absolute move from the open at that time of day over the last 14 days. Outside the band is treated as trend. Checks every 30 minutes; a long exits when price falls below the higher of the upper band and VWAP, else at the close [snippet, plus memory for the check times]. Before coding, read the paper for the gap adjustment to the band.
 - **Evidence:** paper reports 19.6% a year, Sharpe 1.33, 2007 to early 2024, net of costs, long and short with volatility sizing [snippet] https://concretumgroup.com/beat-the-market-an-effective-intraday-momentum-strategy-for-sp500-etf-spy/ . An independent replication reports Sharpe 1.34 in sample but 0.39 out of sample (May 2024 to March 2026, 9.4% total against 29.5% buy and hold) [snippet] https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7290621 . A second replication also reports an edge that survives small slippage, weaker when the variant is reselected [snippet] https://github.com/giovannibrusco/zarattini-2024-momentum-spy .
+- **Cost warning:** the replications cited assume about $0.001 to $0.005 per share of slippage [snippet]. This engine charges 2 bps, about 15 cents per side on SPY at $730, the same standard used below to reject ORB. The strategy's profit per trade in bps was not found, so it may not clear this engine's cost. The 2 bps default largely decides the verdict on every lane, so calibrate it (item 4) first.
 - **How:** band table from minute history in `indicators.rs` (`core` live data: extend `runtime::load_profiles`, which fetches 16 calendar days, to at least 25); a `noise-area` lane in `lanes.rs`; move the position stop at each half hour in `core.rs`. Long only drops the short half of the published result.
 - **Why still worth it:** best documented candidate on exactly this symbol, rules are simple and fixed, few free parameters.
 - **Impact:** unknown, could be zero. **Effort:** medium.
@@ -81,7 +83,7 @@ Constraints that apply to every item: long only, one entry per lane per symbol p
 
 - **What:** `spy-last-half` uses only the first half hour return (Gao, Han, Li, Zhou 2018, 1993 to 2013, out of sample R squared about 1.2%, stronger on volatile and news days) [snippet] https://econpapers.repec.org/RePEc:eee:jfinec:v:129:y:2018:i:2:p:394-414 . Baltussen, Da, Lammers, Martens (2021) find the return from the previous close to 15:30 predicts the last 30 minutes across 60+ futures, linked to option and leveraged ETF hedging, data to 2020 [snippet] https://pure.eur.nl/en/publications/hedging-demand-and-market-intraday-momentum/ .
 - **Caution:** one practitioner post finds the effect flat in every year since 2022 [snippet, weak] https://dev.to/firmtape/intraday-momentum-is-dead-in-the-0dte-era-we-measured-it-on-1085-spx-sessions-43g0 . A summary puts the effect at about 4 bps after a 1% morning [snippet], below this engine's cost.
-- **How:** record both predictors at entry and test variants as `twins` (first half hour; rest of day; both positive). Let this lane exit 1 minute before the close instead of 5 (`ledger.rs` `check_exit_with` already takes an override).
+- **How:** `twins` cannot do this: they copy an entry that already happened and change only the exit, and the lane enters only when the first half hour is positive. Instead log both predictors and the last half hour return for every day (an offline pass over stored minute bars, then live), or add separate shadow entries. Let this lane exit 1 minute before the close instead of 5 (`ledger.rs` `check_exit_with` already takes an override).
 - **Impact:** low, measure only. **Effort:** small.
 
 ### 8. LEARNING: record what was known at entry
@@ -94,18 +96,18 @@ Constraints that apply to every item: long only, one entry per lane per symbol p
 ### 9. DATA: check how far the free IEX feed drifts from the full market
 
 - **What:** live lanes use IEX (a few percent of US volume; IEX reports about 4% including off exchange [snippet] https://www.marketsmedia.com/iex-is-fastest-growing-equities-exchange/ ). The free plan can read full market (SIP) history older than 15 minutes [snippet] https://docs.alpaca.markets/us/docs/market-data-faq .
-- **How:** a nightly job in `history.rs` that compares the day's IEX and SIP opening range, VWAP, day high and signal times, and stores the differences. Pattern memory history is SIP while live is IEX [code]; its volume ratios are like for like, but VWAP distance and range features can differ.
+- **How:** a nightly job in `history.rs` that compares the day's IEX and SIP opening range, VWAP, day high and signal times, and stores the differences. Pattern memory history prefers SIP (falling back to IEX) while live is IEX [code]; its volume ratios are like for like, but VWAP distance and range features can differ.
 - **Impact:** medium (tells you which signals to distrust). **Effort:** medium.
 
-### 10. BUG, small: dividends look like gaps
+### 10. BUG, small: dividends lower the measured gap
 
-- **What [code]:** bars are requested with `adjustment=split`. On SPY ex dividend days the open sits lower by the dividend (roughly 0.25% [memory]), which is large against the 0.4% gap threshold.
-- **How:** `alpaca.rs` `bars_feed`: use `adjustment=all` for daily bars [memory: check the parameter in Alpaca's docs].
+- **What [code]:** bars are requested with `adjustment=split`. On SPY ex dividend days the open sits lower by the dividend (roughly 0.25% [memory]), against a 0.4% gap threshold. The gap reads too low, so the long only gap lane misses trades; it does not take false ones.
+- **How:** keep `split` adjustment and subtract the dividend from the previous close on ex dividend days only (a small dated table). Do not switch the daily bars to `adjustment=all`: replay and scenario building compare the daily previous close with split adjusted minute opens, so back adjusted dailies would create large false gaps in old days.
 - **Impact:** low. **Effort:** small.
 
 ## Order of work
 
-1, 3, 5 and 10 are small and safe. Then 2 and 4. Only then 6 and 7, so the new lane is judged by the better scorecard.
+1, 3 and 5 are small and safe. Then 4 and 2. Only then 6 and 7, so they are judged with calibrated costs and the better scorecard.
 
 ## Reference repos (read only; do not run or copy code)
 
