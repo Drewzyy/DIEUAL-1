@@ -33,6 +33,33 @@ pub fn bootstrap_mean_ci(xs: &[f64], resamples: u32, seed: u64) -> Option<(f64, 
     Some((mean(xs), at(0.025), at(0.975)))
 }
 
+/// Like `bootstrap_mean_ci`, but draws runs of `block` neighbouring values (a moving block bootstrap), for a series in time order
+/// whose neighbours are alike. Returns (mean, low, high); None with fewer than two blocks of data.
+pub fn block_bootstrap_mean_ci(xs: &[f64], block: usize, resamples: u32, seed: u64) -> Option<(f64, f64, f64)> {
+    let (n, block) = (xs.len(), block.max(1));
+    if n < 2 * block || resamples < 100 {
+        return None;
+    }
+    let mut rng = Rng::new(seed);
+    let starts = n - block + 1;
+    let mut means: Vec<f64> = (0..resamples)
+        .map(|_| {
+            let (mut s, mut k) = (0.0, 0);
+            while k < n {
+                let a = (rng.f64() * starts as f64) as usize % starts;
+                for x in &xs[a..a + block.min(n - k)] {
+                    s += x;
+                    k += 1;
+                }
+            }
+            s / n as f64
+        })
+        .collect();
+    means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = |q: f64| means[(((means.len() - 1) as f64) * q).round() as usize];
+    Some((mean(xs), at(0.025), at(0.975)))
+}
+
 /// Is this list of per-trade returns good enough to promote: at least `min_n` trades, mean above 0, lower 95% bound above 0.
 /// Returns the verdict and a plain sentence with the numbers (returns are fractions: 0.02 = +2%).
 pub fn holdout_verdict(returns: &[f64], min_n: u32, resamples: u32) -> (bool, String) {
@@ -67,6 +94,15 @@ mod tests {
         // a constant sample has a zero-width range
         let c = bootstrap_mean_ci(&[0.01; 30], 500, 1).unwrap();
         assert!((c.1 - 0.01).abs() < 1e-12 && (c.2 - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn blocks_give_a_wider_range_when_good_and_bad_days_come_in_runs() {
+        let xs: Vec<f64> = (0..200).map(|i| if (i / 10) % 2 == 0 { 0.02 } else { -0.01 }).collect();
+        let a = bootstrap_mean_ci(&xs, 2000, 7).unwrap();
+        let b = block_bootstrap_mean_ci(&xs, 10, 2000, 7).unwrap();
+        assert!(b.2 - b.1 > 1.5 * (a.2 - a.1), "{a:?} {b:?}");
+        assert!(block_bootstrap_mean_ci(&xs[..9], 5, 2000, 7).is_none());
     }
 
     #[test]

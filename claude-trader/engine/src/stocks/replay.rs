@@ -251,6 +251,17 @@ impl DayRun {
         let mut s = settings.clone();
         s.enabled = true;
         s.twins = false;
+        // every lane trades as if it were alone: a very large pretend account with the same dollar size per trade, and no limit
+        // that one lane's positions could use up for another
+        const BIG: f64 = 1e9;
+        s.size_pct = s.size_pct * s.start_cash / BIG;
+        s.start_cash = BIG;
+        s.account = super::ledger::AccountKind::Margin;
+        s.risk_pct = 100.0;
+        s.max_symbol_pct = 100.0;
+        s.max_open_per_lane = usize::MAX;
+        s.max_open_total = usize::MAX;
+        s.paper_unlimited = true;
         // the daily swing lane holds positions for days, which one replayed day cannot show: it is not replayed
         s.lanes.insert("rsi2-daily".into(), false);
         let syms: Vec<String> = s.focus.symbols.iter().map(|x| x.to_ascii_uppercase()).collect();
@@ -400,6 +411,7 @@ pub const VIX_PROXY: &str = "VIXY";
 /// Store a finished day: the trades go to the replay ledger (never to the real one) and the day's summary row is written.
 pub fn record(store: &MemStore, run: &mut DayRun, ts: i64, speed: f64) -> DayResult {
     let r = run.result();
+    store.drop_replay_day(run.day); // a day replayed again counts once
     for t in &r.trades {
         store.add_trade(t);
     }
@@ -455,6 +467,24 @@ mod tests {
         assert_eq!(st.replay_days().len(), 1);
         // every position was closed at the end of the day
         assert!(r.trades.iter().all(|t| t.exit_ms >= t.entry_ms));
+    }
+
+    #[test]
+    fn lanes_do_not_compete_in_replay_and_a_repeated_day_counts_once() {
+        let st = seeded_store();
+        let lanes_with = |s: &Settings| {
+            let mut run = DayRun::new(&st, s, D, "rally", BTreeMap::new()).unwrap();
+            while run.step() {}
+            let r = record(&st, &mut run, 1, 60.0);
+            r.trades.iter().map(|t| (t.lane.clone(), t.entry_ms)).collect::<std::collections::BTreeSet<_>>()
+        };
+        let roomy = lanes_with(&settings());
+        let n = st.trade_count("replay");
+        let mut tight = settings();
+        tight.max_symbol_pct = 1.0;
+        tight.max_open_total = 1;
+        assert_eq!(lanes_with(&tight), roomy, "live account limits do not reach the replay");
+        assert_eq!(st.trade_count("replay"), n, "the same day again replaces its rows");
     }
 
     #[test]

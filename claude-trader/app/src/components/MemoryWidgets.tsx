@@ -101,7 +101,7 @@ export function PatternMemoryCard({ engine }: { engine: EngineState }) {
           </div>
         );
       })}
-      <div className="hint" style={{ ...wrap, marginTop: 8 }}>Pattern matching often finds noise. The vote is applied to paper trades only after a check on days it never saw says it helps; until then it is only shown. {v.eventNote}</div>
+      <div className="hint" style={{ ...wrap, marginTop: 8 }}>Pattern matching often finds noise. The vote is applied to paper trades only after a check on replayed lane trades says it helps; until then it is only shown. {v.eventNote}</div>
     </section>
   );
 }

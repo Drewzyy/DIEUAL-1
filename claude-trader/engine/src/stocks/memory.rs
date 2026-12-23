@@ -111,13 +111,8 @@ pub struct Memory {
 impl Memory {
     pub fn new(path: Option<&str>) -> Memory {
         let store = path.and_then(|p| MemStore::open(p).ok()).map(Arc::new);
-        let verdict = store.as_ref().and_then(|s| s.meta_get("verdict")).and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()).map(|v| Verdict {
-            status: v["status"].as_str().unwrap_or("shadow").into(),
-            reason: v["reason"].as_str().unwrap_or("").into(),
-            test_days: v["testDays"].as_u64().unwrap_or(0) as u32,
-            mean_gain: v["meanGain"].as_f64().unwrap_or(0.0),
-            ts: v["ts"].as_i64().unwrap_or(0),
-        });
+        // a verdict of an older test is thrown away, so the check runs again
+        let verdict = store.as_ref().and_then(|s| s.meta_get("verdict")).and_then(|j| serde_json::from_str::<Verdict>(&j).ok()).filter(|v| v.current());
         Memory { store, indexes: Mutex::new(BTreeMap::new()), dirty: AtomicBool::new(true), progress: Default::default(), verdict: Mutex::new(verdict), tt: Mutex::new(TtState::default()), live: Mutex::new(BTreeMap::new()), heavy: AtomicBool::new(false), warming: AtomicBool::new(false), ctx_cache: Mutex::new(None), bad_days: Mutex::new(HashSet::new()), db: Mutex::new(None), stop: AtomicBool::new(false), battery: Mutex::new((0, None)), view_cache: Mutex::new((0, String::new())), want_check: AtomicBool::new(false), want_load: AtomicBool::new(false) }
     }
 
@@ -276,25 +271,20 @@ impl Memory {
         }
     }
 
-    /// Run the walk forward check now (CPU heavy: call from a blocking thread).
-    pub fn validate_now(&self, syms: &[String], years: u32, now: i64) -> Verdict {
+    /// Run the weekly check now, on the lane trades of the replayed days.
+    pub fn validate_now(&self, syms: &[String], _years: u32, now: i64) -> Verdict {
         let Some(store) = &self.store else { return Verdict::shadow("The memory file could not be opened.") };
-        self.heavy.store(true, Ordering::SeqCst);
-        let mut verdicts = vec![];
-        let mut trades = store.trades("replay");
-        trades.extend(store.trades("live"));
-        for s in syms {
-            let rows = store.load_scen(s, 0);
-            let Some(idx) = self.index(s, years) else { continue };
-            verdicts.push(validate::run(&idx, &rows, &trades, now));
+        // how common each kind of day is among all stored days, to undo replay's preference for weak and rare ones
+        let natural = syms.first().map(|s| {
+            let have: HashSet<i32> = store.bar_days(s).into_iter().collect();
+            validate::natural_shares(replay::candidates(&store.get_daily(s), &have).into_iter().map(|c| c.1))
+        });
+        let key = format!("gateSince:{}:{}", validate::GATE_VERSION, super::store::REPLAY_MODEL);
+        let since = store.meta_get(&key).and_then(|x| x.parse().ok());
+        let (v, since) = validate::run(&store.trades("replay"), &store.trades("live"), &natural.unwrap_or_default(), since, now);
+        if let Some(d) = since {
+            store.meta_set(&key, &d.to_string());
         }
-        self.heavy.store(false, Ordering::SeqCst);
-        // every symbol must pass for the vote to be applied
-        let v = match verdicts.iter().find(|v| !v.active()) {
-            Some(bad) => bad.clone(),
-            None => verdicts.into_iter().next().unwrap_or_else(|| Verdict::shadow("No scenarios stored yet.")),
-        };
-        let v = Verdict { ts: now, ..v };
         store.meta_set("verdict", &serde_json::to_string(&v).unwrap_or_default());
         *self.verdict.lock().unwrap() = Some(v.clone());
         v
@@ -632,23 +622,25 @@ mod tests {
         assert!(!m.vote_active(&s));
         assert!(m.needs_validation(1_000));
         let v = m.validate_now(&["SPY".into()], 10, 1_000);
-        assert!(!v.active() && v.reason.contains("No scenarios"), "{v:?}");
+        assert!(!v.active() && v.reason.contains("Not enough"), "{v:?}");
         // too little history to test at all: look again after 6 hours, not after a week
         assert!(!m.needs_validation(1_000 + 3_600_000));
         assert!(m.needs_validation(1_000 + 7 * 3_600_000));
         // a real result lasts a week
-        *m.verdict.lock().unwrap() = Some(Verdict { status: "shadow".into(), reason: String::new(), test_days: 100, mean_gain: 0.0, ts: 1_000 });
+        *m.verdict.lock().unwrap() = Some(Verdict { test_days: 100, ts: 1_000, ..Verdict::shadow("") });
         assert!(!m.needs_validation(1_000 + 6 * 86_400_000));
         assert!(m.needs_validation(1_000 + 8 * 86_400_000));
-        *m.verdict.lock().unwrap() = Some(Verdict { status: "active".into(), reason: String::new(), test_days: 100, mean_gain: 0.1, ts: 1_000 });
+        *m.verdict.lock().unwrap() = Some(Verdict { status: "active".into(), test_days: 100, mean_gain: 0.1, ts: 1_000, ..Verdict::shadow("") });
         assert!(m.vote_active(&s));
         let mut off = s.clone();
         off.memory.vote = false;
         assert!(!m.vote_active(&off), "the setting can switch the vote off");
-        // a restart keeps the verdict
-        let st = MemStore::open(":memory:").unwrap();
-        st.meta_set("verdict", r#"{"status":"active","reason":"x","testDays":90,"meanGain":0.2,"ts":5}"#);
-        let _ = st;
+        // a verdict saved by the old test is not trusted after a restart
+        let path = std::env::temp_dir().join(format!("ct-pm-verdict-{}.sqlite", std::process::id()));
+        let p = path.to_string_lossy().to_string();
+        MemStore::open(&p).unwrap().meta_set("verdict", r#"{"status":"active","reason":"x","testDays":90,"meanGain":0.2,"ts":5}"#);
+        assert!(!Memory::new(Some(&p)).vote_active(&s));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -43,7 +43,7 @@ export function MemorySettings() {
       </div>
       <div className="s-item">
         <div className="s-head"><span className="s-label">Let the strategies consult the pattern vote</span><span className="s-ctl">{sw("Pattern vote", mem?.vote ?? true, (b) => ({ memory: { vote: b } }))}</span></div>
-        <div className="s-help">The vote is always computed and shown. It changes paper trade sizes only after a check on days it never saw says it beats not voting, repeated every week. Until then it stays in shadow.</div>
+        <div className="s-help">The vote is always computed and shown. It changes paper trade sizes only after a weekly check on the lane trades of replayed days, after costs, says it clearly helps. Until then it stays in shadow.</div>
       </div>
       <div className="s-item">
         <div className="s-head"><span className="s-label">Years of history to keep</span><span className="s-ctl"><input aria-label="Years of history" style={{ width: 80 }} defaultValue={mem?.retentionYears ?? 10} key={mem?.retentionYears} onBlur={(e) => { const n = Number(e.target.value); if (Number.isFinite(n)) void send({ memory: { retentionYears: n } }); }} /></span></div>

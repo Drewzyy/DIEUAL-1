@@ -13,8 +13,8 @@ pub const HALF_LIFE_DAYS: f64 = 730.0;
 pub const PURGE_DAYS: i32 = 3;
 pub const MIN_ROWS: usize = 400;
 pub const MIN_ESS: f64 = 15.0;
-/// Round trip cost of a trade in percent (a small spread and slippage for an index fund).
-pub const COST_PCT: f32 = 0.03;
+/// The paper ledger's round trip on SPY and QQQ in percent: slippage on both sides (`SlipModel::core_etf_bps`), the spread and fees.
+pub const COST_PCT: f32 = 0.05;
 pub const MAX_ROWS: usize = 600_000;
 const SLOT_WINDOW: i32 = 12;
 /// How much each number counts in the distance. News is 0 because history has no news. The regime numbers count more.

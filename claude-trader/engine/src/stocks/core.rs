@@ -717,7 +717,9 @@ impl Core {
         let mut want = ledger::size_shares(eq, bp, q.ask, sig.stop, self.settings.size_pct * mult, self.settings.risk_pct * mult);
         // the pattern vote: always recorded with the trade, applied only when the walk forward check passed
         let vote = self.votes.get(&sig.symbol).copied();
-        if self.vote_active {
+        // never for the swing lane: it is not replayed, so the check has nothing to say about it
+        let applied = self.vote_active && !sig.swing;
+        if applied {
             if let Some(v) = vote {
                 // a boost may not push past the cash or the room left in this symbol
                 want = ledger::round_shares((want * v.size_mult()).min(bp / q.ask));
@@ -732,7 +734,7 @@ impl Core {
         if !self.cash.debit(fill.price * fill.shares) {
             return false;
         }
-        let features = serde_json::json!({"rvol": snap.rvol.map(fnum), "gapPct": snap.gap_pct.map(fnum), "vwapDistPct": snap.vwap.map(|v| fnum((fill.price / v - 1.0) * 100.0)), "spreadBps": fnum(snap.spread_bps), "minute": snap.minute, "news": snap.news.map(|n| fnum(n.score)), "inPlay": snap.in_play, "vote": vote.map(|v| v.text()), "voteApplied": self.vote_active}).to_string();
+        let features = serde_json::json!({"rvol": snap.rvol.map(fnum), "gapPct": snap.gap_pct.map(fnum), "vwapDistPct": snap.vwap.map(|v| fnum((fill.price / v - 1.0) * 100.0)), "spreadBps": fnum(snap.spread_bps), "minute": snap.minute, "news": snap.news.map(|n| fnum(n.score)), "inPlay": snap.in_play, "vote": vote.map(|v| v.text()), "voteApplied": applied}).to_string();
         let mut p = Position { id: 0, lane: sig.lane.clone(), symbol: sig.symbol.clone(), shares: fill.shares, entry_ms: now, entry_px: fill.price, stop: sig.stop, target: sig.target, trail: sig.trail, high_water: fill.price, time_stop_ms: sig.time_limit_min.map(|m| now + m * 60_000), swing: sig.swing, features, last_px: q.bid };
         p.id = self.db_insert(&p, &sig.why);
         self.entered.insert((sig.lane.clone(), sig.symbol.clone()));

@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 use std::sync::Mutex;
 
 pub const FILE: &str = "pattern-memory.sqlite";
+/// How replay trades are made. Rows of an older kind stay in the file but count nowhere. 2: lanes no longer share money or symbol room.
+pub const REPLAY_MODEL: i64 = 2;
 
 pub fn pack(raw: &[u8]) -> Vec<u8> {
     let mut e = ZlibEncoder::new(Vec::new(), Compression::new(6));
@@ -99,19 +101,37 @@ pub struct TradeRec {
 }
 
 /// Changes to stored data, tracked with PRAGMA user_version. Add new steps at the end, never edit a released one.
-const MIGRATIONS: &[&str] = &[
+type Migration = fn(&Connection) -> rusqlite::Result<()>;
+
+fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {
+    let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?"), params![col], |r| r.get(0))?;
+    if n == 0 {
+        c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+    }
+    Ok(())
+}
+
+const MIGRATIONS: &[Migration] = &[
     // 1: the event calendar was wrong from 2025 on, and stored patterns carry an event flag: drop them so they are built again
     // from the stored minute bars (day 20089 is 2025-01-01)
-    "DELETE FROM scen WHERE day >= 20089;",
+    |c| c.execute_batch("DELETE FROM scen WHERE day >= 20089;"),
+    // 2: replay rows say how they were made
+    |c| {
+        add_column(c, "trade_log", "model", "INTEGER NOT NULL DEFAULT 1")?;
+        add_column(c, "replay_days", "model", "INTEGER NOT NULL DEFAULT 1")
+    },
 ];
 
 fn migrate(c: &Connection) -> Result<(), String> {
     let cur: usize = c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| format!("pattern memory version: {e}"))?;
     for (i, step) in MIGRATIONS.iter().enumerate().skip(cur) {
-        c.execute_batch(&format!("BEGIN; {step} PRAGMA user_version={}; COMMIT;", i + 1)).map_err(|e| {
-            let _ = c.execute_batch("ROLLBACK");
-            format!("pattern memory update {}: {e}", i + 1)
-        })?;
+        c.execute_batch("BEGIN")
+            .and_then(|_| step(c))
+            .and_then(|_| c.execute_batch(&format!("PRAGMA user_version={}; COMMIT", i + 1)))
+            .map_err(|e| {
+                let _ = c.execute_batch("ROLLBACK");
+                format!("pattern memory update {}: {e}", i + 1)
+            })?;
     }
     Ok(())
 }
@@ -249,16 +269,23 @@ impl MemStore {
     pub fn add_trade(&self, t: &TradeRec) {
         self.with(|c| {
             let _ = c.execute(
-                "INSERT INTO trade_log(src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![t.src, t.day, t.lane, t.symbol, t.entry_ms, t.exit_ms, t.entry_px, t.exit_px, t.shares, t.fees, t.pnl, t.ret, t.reason, t.vote, t.regime],
+                "INSERT INTO trade_log(src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime,model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![t.src, t.day, t.lane, t.symbol, t.entry_ms, t.exit_ms, t.entry_px, t.exit_px, t.shares, t.fees, t.pnl, t.ret, t.reason, t.vote, t.regime, REPLAY_MODEL],
             );
+        });
+    }
+
+    /// Forget the replayed trades of one day, before that day is recorded again.
+    pub fn drop_replay_day(&self, day: i32) {
+        self.with(|c| {
+            let _ = c.execute("DELETE FROM trade_log WHERE src='replay' AND day=?", params![day]);
         });
     }
 
     pub fn trades(&self, src: &str) -> Vec<TradeRec> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime FROM trade_log WHERE src=? ORDER BY day, exit_ms").unwrap();
-            st.query_map(params![src], |r| {
+            let mut st = c.prepare("SELECT src,day,lane,symbol,entry_ms,exit_ms,entry_px,exit_px,shares,fees,pnl,ret,reason,vote,regime FROM trade_log WHERE src=? AND (src<>'replay' OR model=?) ORDER BY day, exit_ms").unwrap();
+            st.query_map(params![src, REPLAY_MODEL], |r| {
                 Ok(TradeRec { src: r.get(0)?, day: r.get(1)?, lane: r.get(2)?, symbol: r.get(3)?, entry_ms: r.get(4)?, exit_ms: r.get(5)?, entry_px: r.get(6)?, exit_px: r.get(7)?, shares: r.get(8)?, fees: r.get(9)?, pnl: r.get(10)?, ret: r.get(11)?, reason: r.get(12)?, vote: r.get::<_, Option<String>>(13)?.unwrap_or_default(), regime: r.get::<_, Option<String>>(14)?.unwrap_or_default() })
             })
             .map(|x| x.flatten().collect())
@@ -269,26 +296,26 @@ impl MemStore {
     /// (lane, trades, wins, pnl) of one source, best pnl first.
     pub fn lane_stats(&self, src: &str) -> Vec<(String, u32, u32, f64)> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT lane, COUNT(*), SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END), COALESCE(SUM(pnl),0) FROM trade_log WHERE src=? GROUP BY lane ORDER BY 4 DESC").unwrap();
-            st.query_map(params![src], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|x| x.flatten().collect()).unwrap_or_default()
+            let mut st = c.prepare("SELECT lane, COUNT(*), SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END), COALESCE(SUM(pnl),0) FROM trade_log WHERE src=? AND (src<>'replay' OR model=?) GROUP BY lane ORDER BY 4 DESC").unwrap();
+            st.query_map(params![src, REPLAY_MODEL], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|x| x.flatten().collect()).unwrap_or_default()
         })
     }
 
     pub fn trade_count(&self, src: &str) -> i64 {
-        self.with(|c| c.query_row("SELECT COUNT(*) FROM trade_log WHERE src=?", params![src], |r| r.get(0)).unwrap_or(0))
+        self.with(|c| c.query_row("SELECT COUNT(*) FROM trade_log WHERE src=? AND (src<>'replay' OR model=?)", params![src, REPLAY_MODEL], |r| r.get(0)).unwrap_or(0))
     }
 
     pub fn add_replay_day(&self, day: i32, ts: i64, regime: &str, trades: u32, wins: u32, pnl: f64, speed: f64) {
         self.with(|c| {
-            let _ = c.execute("INSERT OR REPLACE INTO replay_days(day,ts,regime,trades,wins,pnl,speed) VALUES(?,?,?,?,?,?,?)", params![day, ts, regime, trades, wins, pnl, speed]);
+            let _ = c.execute("INSERT OR REPLACE INTO replay_days(day,ts,regime,trades,wins,pnl,speed,model) VALUES(?,?,?,?,?,?,?,?)", params![day, ts, regime, trades, wins, pnl, speed, REPLAY_MODEL]);
         });
     }
 
     /// (day, regime, trades, wins, pnl) for every replayed day.
     pub fn replay_days(&self) -> Vec<(i32, String, u32, u32, f64)> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT day, COALESCE(regime,''), trades, wins, pnl FROM replay_days ORDER BY day").unwrap();
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|x| x.flatten().collect()).unwrap_or_default()
+            let mut st = c.prepare("SELECT day, COALESCE(regime,''), trades, wins, pnl FROM replay_days WHERE model=? ORDER BY day").unwrap();
+            st.query_map(params![REPLAY_MODEL], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|x| x.flatten().collect()).unwrap_or_default()
         })
     }
 }
